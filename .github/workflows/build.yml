@@ -91,17 +91,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          shopt -s globstar nullglob
-          ASSETS=(release-assets/**/*.jar)
+          mapfile -t ASSETS < <(find release-assets -type f -name '*.jar' ! -name '*-sources.jar' | sort)
           if [ ${#ASSETS[@]} -eq 0 ]; then
             echo "No release JAR assets found in release-assets/"
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
+          printf 'Release assets:\n'
+          printf ' - %s\n' "${ASSETS[@]}"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --draft \
               --verify-tag \
               --title "VibesInDev $TAG" \
               --generate-notes
           fi
+
+          # Allow uploads.github.com time to replicate a newly created release and retry transient 404s
+          sleep 3
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$TAG" "${ASSETS[@]}" --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to upload release assets after 5 attempts."
+              exit 1
+            fi
+            echo "Upload attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+
+          gh release edit "$TAG" --draft=false

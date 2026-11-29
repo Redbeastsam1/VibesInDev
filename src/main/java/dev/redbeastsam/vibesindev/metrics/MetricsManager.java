@@ -4,8 +4,6 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class MetricsManager {
-  @SuppressWarnings("unused")
-  private final VibesInDevPlugin plugin;
   private final AtomicLong tracksRequested = new AtomicLong();
   private final AtomicLong tracksPlayed = new AtomicLong();
   private final AtomicLong tracksCompleted = new AtomicLong();
@@ -16,9 +14,7 @@ public final class MetricsManager {
   private final AtomicLong ffmpegFailures = new AtomicLong();
   private final AtomicLong disconnects = new AtomicLong();
 
-  public MetricsManager(VibesInDevPlugin plugin) {
-    this.plugin = plugin;
-  }
+  public MetricsManager(VibesInDevPlugin plugin) {}
 
   public void incrementTracksRequested() {
     tracksRequested.incrementAndGet();

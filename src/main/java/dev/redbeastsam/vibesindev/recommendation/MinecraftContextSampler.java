@@ -25,7 +25,6 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
  * </ul>
  */
 public final class MinecraftContextSampler implements Listener {
-  @SuppressWarnings("unused")
   private final VibesInDevPlugin plugin;
   private final Map<UUID, Long> lastCombatTimes = new ConcurrentHashMap<>();
 

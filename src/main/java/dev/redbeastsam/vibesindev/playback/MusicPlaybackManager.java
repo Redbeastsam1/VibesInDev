@@ -6,7 +6,6 @@ import dev.redbeastsam.vibesindev.party.MusicParty;
 import dev.redbeastsam.vibesindev.recommendation.RankedPick;
 import dev.redbeastsam.vibesindev.util.RateLimiter;
 import java.nio.file.Path;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;

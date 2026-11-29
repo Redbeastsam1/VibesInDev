@@ -1,26 +1,16 @@
 package dev.redbeastsam.vibesindev.command;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
-import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
-import dev.redbeastsam.vibesindev.party.MusicPartyManager;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import net.md_5.bungee.api.chat.ClickEvent;
-import net.md_5.bungee.api.chat.HoverEvent;
-import net.md_5.bungee.api.chat.TextComponent;
-import net.md_5.bungee.api.chat.hover.content.Text;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
-import org.bukkit.command.CommandSender;
-import org.bukkit.entity.Player;
-
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
+import org.bukkit.entity.Player;
 
 public final class MusicCommand implements CommandExecutor, TabCompleter {
   private final VibesInDevPlugin plugin;

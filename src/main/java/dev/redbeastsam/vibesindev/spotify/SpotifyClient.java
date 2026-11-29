@@ -1,35 +1,20 @@
 package dev.redbeastsam.vibesindev.spotify;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.audio.YtDlpManager;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.UUID;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.ChatColor;
@@ -42,13 +27,9 @@ public final class SpotifyClient {
 
   public record SpotifyArtistSummary(String id, String name, List<String> genres) {}
 
-    private static final String ACCOUNTS_URL = "https://accounts.spotify.com";
   private static final String API_URL = "https://api.spotify.com/v1";
 
   private final VibesInDevPlugin plugin;
-
-  @SuppressWarnings("unused")
-  private final YtDlpManager ytDlp;
   private final HttpClient http;
   private final SpotifyHttp spotifyHttp = new SpotifyHttp();
   private static final Map<String, String> KNOWN_ARTIST_IDS = new ConcurrentHashMap<>();
@@ -85,7 +66,6 @@ public final class SpotifyClient {
 
   public SpotifyClient(VibesInDevPlugin plugin, YtDlpManager ytDlp) {
     this.plugin = plugin;
-    this.ytDlp = ytDlp;
     this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     clientId = plugin.getConfig().getString("spotify.client-id", "");
     clientSecret = plugin.getConfig().getString("spotify.client-secret", "");

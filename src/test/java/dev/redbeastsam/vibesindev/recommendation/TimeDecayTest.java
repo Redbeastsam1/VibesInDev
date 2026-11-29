@@ -193,8 +193,7 @@ public class TimeDecayTest {
     when(config.getBoolean("cache.cleanup-enabled", true)).thenReturn(true);
     when(plugin.getConfig()).thenReturn(config);
 
-    TrackCache cache = new TrackCache(plugin);
-    try {
+    try (TrackCache cache = new TrackCache(plugin)) {
       UUID playerUuid = UUID.randomUUID();
       long now = 1700000000000L;
 
@@ -223,8 +222,6 @@ public class TimeDecayTest {
       assertEquals(0.8, snapshot.affinities().get("daft punk"), 0.001);
       assertNotNull(snapshot.affinityTimestamps());
       assertEquals(now, snapshot.affinityTimestamps().get("daft punk"));
-    } finally {
-      cache.shutdown();
     }
   }
 }

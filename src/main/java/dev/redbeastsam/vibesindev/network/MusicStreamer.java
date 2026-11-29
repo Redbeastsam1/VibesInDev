@@ -83,7 +83,6 @@ final class MusicStreamer {
             player.getUniqueId(),
             streamId,
             track,
-            file,
             channel,
             chunkSize,
             totalChunks,
@@ -533,9 +532,6 @@ final class MusicStreamer {
     private final UUID playerId;
     private final UUID streamId;
     private final Track track;
-
-    @SuppressWarnings("unused")
-    private final Path file;
     private final FileChannel channel;
     private final int chunkSize;
     private final int totalChunks;
@@ -552,7 +548,6 @@ final class MusicStreamer {
         UUID playerId,
         UUID streamId,
         Track track,
-        Path file,
         FileChannel channel,
         int chunkSize,
         int totalChunks,
@@ -560,7 +555,6 @@ final class MusicStreamer {
       this.playerId = playerId;
       this.streamId = streamId;
       this.track = track;
-      this.file = file;
       this.channel = channel;
       this.chunkSize = chunkSize;
       this.totalChunks = totalChunks;

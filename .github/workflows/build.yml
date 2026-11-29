@@ -78,47 +78,54 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: VibesInDev-Server-Plugin
-          path: release-assets
+          path: release-assets/server
 
       - name: Download Client Mod Artifact
         uses: actions/download-artifact@v4
         with:
           name: VibesInDev-Fabric-Mod
-          path: release-assets
+          path: release-assets/client
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          mapfile -t ASSETS < <(find release-assets -type f -name '*.jar' ! -name '*-sources.jar' | sort)
-          if [ ${#ASSETS[@]} -eq 0 ]; then
-            echo "No release JAR assets found in release-assets/"
+          VERSION="${TAG#v}"
+          mkdir -p release-assets/final
+
+          SERVER_JAR="$(find release-assets/server -maxdepth 1 -type f -name '*.jar' | head -n 1)"
+          CLIENT_JAR="$(find release-assets/client -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' | head -n 1)"
+
+          if [ -z "$SERVER_JAR" ] || [ -z "$CLIENT_JAR" ]; then
+            echo "Missing expected JARs (server='$SERVER_JAR', client='$CLIENT_JAR')"
             exit 1
           fi
+
+          cp "$SERVER_JAR" "release-assets/final/VibesInDev-${VERSION}.jar"
+          cp "$CLIENT_JAR" "release-assets/final/VibesInDev-Client-Fabric-${VERSION}.jar"
+
+          ASSETS=(
+            "release-assets/final/VibesInDev-${VERSION}.jar"
+            "release-assets/final/VibesInDev-Client-Fabric-${VERSION}.jar"
+          )
+
           printf 'Release assets:\n'
           printf ' - %s\n' "${ASSETS[@]}"
 
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --draft \
+          # Clean up any leftover draft releases for this tag/title from earlier failed runs
+          while IFS= read -r draft_tag; do
+            if [ -n "$draft_tag" ]; then
+              echo "Deleting stale draft release: $draft_tag"
+              gh release delete "$draft_tag" --yes || true
+            fi
+          done < <(gh release list --limit 20 --json tagName,isDraft,name --jq ".[] | select(.isDraft and (.tagName == \"$TAG\" or .name == \"VibesInDev $TAG\")) | .tagName")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
               --verify-tag \
               --title "VibesInDev $TAG" \
               --generate-notes
           fi
-
-          # Allow uploads.github.com time to replicate a newly created release and retry transient 404s
-          sleep 3
-          for attempt in 1 2 3 4 5; do
-            if gh release upload "$TAG" "${ASSETS[@]}" --clobber; then
-              break
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "Failed to upload release assets after 5 attempts."
-              exit 1
-            fi
-            echo "Upload attempt $attempt failed; retrying in 5s..."
-            sleep 5
-          done
-
-          gh release edit "$TAG" --draft=false

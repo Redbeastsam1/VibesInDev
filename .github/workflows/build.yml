@@ -16,23 +16,18 @@ jobs:
     name: Build Server Plugin (Spigot/Paper)
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up JDK 25
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: 'microsoft'
           cache: maven
 
       - name: Build & Test with Maven
-        run: |
-          chmod +x ./mvnw
-          ./mvnw clean package
+        run: chmod +x ./mvnw && ./mvnw clean package
 
-      - name: Upload Server Jar
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: VibesInDev-Server-Plugin
           path: target/VibesInDev-*.jar
@@ -41,11 +36,9 @@ jobs:
     name: Build Client Mod (Fabric)
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up JDK 25
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: 'microsoft'
@@ -56,12 +49,16 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew build -x test
+          for f in build/libs/vibesindev-*.jar; do
+            if [[ "$f" != *-sources.jar ]]; then
+              cp "$f" "${f/vibesindev-/VibesInDev-Client-Fabric-}"
+            fi
+          done
 
-      - name: Upload Client Mod Jar
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: VibesInDev-Fabric-Mod
-          path: client/build/libs/vibesindev-*.jar
+          path: client/build/libs/VibesInDev-Client-Fabric-*.jar
 
   release:
     name: Publish GitHub Release
@@ -71,61 +68,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Download Server Plugin Artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: VibesInDev-Server-Plugin
-          path: release-assets/server
+          path: release-assets
+          merge-multiple: true
 
-      - name: Download Client Mod Artifact
-        uses: actions/download-artifact@v4
+      - uses: softprops/action-gh-release@v2
         with:
-          name: VibesInDev-Fabric-Mod
-          path: release-assets/client
-
-      - name: Create or Update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          VERSION="${TAG#v}"
-          mkdir -p release-assets/final
-
-          SERVER_JAR="$(find release-assets/server -maxdepth 1 -type f -name '*.jar' | head -n 1)"
-          CLIENT_JAR="$(find release-assets/client -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' | head -n 1)"
-
-          if [ -z "$SERVER_JAR" ] || [ -z "$CLIENT_JAR" ]; then
-            echo "Missing expected JARs (server='$SERVER_JAR', client='$CLIENT_JAR')"
-            exit 1
-          fi
-
-          cp "$SERVER_JAR" "release-assets/final/VibesInDev-${VERSION}.jar"
-          cp "$CLIENT_JAR" "release-assets/final/VibesInDev-Client-Fabric-${VERSION}.jar"
-
-          ASSETS=(
-            "release-assets/final/VibesInDev-${VERSION}.jar"
-            "release-assets/final/VibesInDev-Client-Fabric-${VERSION}.jar"
-          )
-
-          printf 'Release assets:\n'
-          printf ' - %s\n' "${ASSETS[@]}"
-
-          # Clean up any leftover draft releases for this tag/title from earlier failed runs
-          while IFS= read -r draft_tag; do
-            if [ -n "$draft_tag" ]; then
-              echo "Deleting stale draft release: $draft_tag"
-              gh release delete "$draft_tag" --yes || true
-            fi
-          done < <(gh release list --limit 20 --json tagName,isDraft,name --jq ".[] | select(.isDraft and (.tagName == \"$TAG\" or .name == \"VibesInDev $TAG\")) | .tagName")
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --verify-tag \
-              --title "VibesInDev $TAG" \
-              --generate-notes
-          fi
+          name: VibesInDev ${{ github.ref_name }}
+          files: release-assets/*.jar
+          generate_release_notes: true

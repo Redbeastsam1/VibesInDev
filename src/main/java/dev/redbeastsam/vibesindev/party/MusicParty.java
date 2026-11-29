@@ -63,7 +63,7 @@ public final class MusicParty {
   // MEMBERS
   // ============================================================
 
-  public boolean addMember(UUID player) {
+  public synchronized boolean addMember(UUID player) {
     if (members.contains(player)) {
       return false;
     }
@@ -73,23 +73,23 @@ public final class MusicParty {
     return true;
   }
 
-  public boolean removeMember(UUID player) {
+  public synchronized boolean removeMember(UUID player) {
     return members.remove(player);
   }
 
-  public boolean hasMember(UUID player) {
+  public synchronized boolean hasMember(UUID player) {
     return members.contains(player);
   }
 
-  public List<UUID> getMembers() {
+  public synchronized List<UUID> getMembers() {
     return Collections.unmodifiableList(new ArrayList<>(members));
   }
 
-  public int getMemberCount() {
+  public synchronized int getMemberCount() {
     return members.size();
   }
 
-  public boolean isEmpty() {
+  public synchronized boolean isEmpty() {
     return members.isEmpty();
   }
 
@@ -97,7 +97,7 @@ public final class MusicParty {
   // QUEUE
   // ============================================================
 
-  public void enqueue(Track track) {
+  public synchronized void enqueue(Track track) {
     if (track == null) {
       return;
     }
@@ -106,14 +106,67 @@ public final class MusicParty {
       throw new IllegalStateException("Party queue is full (maximum " + maxQueueSize + " tracks).");
     }
 
-    queue.addLast(track);
+    insertTrack(track);
   }
 
-  public Track dequeue() {
+  public synchronized Track dequeue() {
     return queue.pollFirst();
   }
 
-  public Track peekNext() {
+  /**
+   * Advances the party queue, handling repeat modes and shuffle uniformly for both natural track
+   * completion and manual skips.
+   */
+  public synchronized Track advance(boolean naturalCompletion) {
+    if (naturalCompletion && repeatMode == RepeatMode.ONE && currentTrack != null) {
+      return currentTrack;
+    }
+
+    Track next = queue.pollFirst();
+
+    if (repeatMode == RepeatMode.ALL && currentTrack != null) {
+      if (next != null) {
+        insertTrack(currentTrack);
+      } else if (naturalCompletion) {
+        next = currentTrack;
+      }
+    }
+
+    if (next != null && shuffle && queue.size() > 1) {
+      promoteRandomHead();
+    }
+
+    return next;
+  }
+
+  private void insertTrack(Track track) {
+    if (shuffle && !queue.isEmpty()) {
+      // Keep index 0 undisturbed so peekNext()/preloading and queue display stay accurate.
+      List<Track> list = new ArrayList<>(queue);
+      int pos = 1 + java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size());
+      list.add(pos, track);
+      queue.clear();
+      queue.addAll(list);
+    } else {
+      queue.addLast(track);
+    }
+  }
+
+  private void promoteRandomHead() {
+    if (queue.size() <= 1) {
+      return;
+    }
+    List<Track> list = new ArrayList<>(queue);
+    int pickedIndex = java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size());
+    if (pickedIndex != 0) {
+      Track chosen = list.remove(pickedIndex);
+      list.add(0, chosen);
+      queue.clear();
+      queue.addAll(list);
+    }
+  }
+
+  public synchronized Track peekNext() {
     if (repeatMode == RepeatMode.ONE) {
       return currentTrack;
     }
@@ -124,29 +177,29 @@ public final class MusicParty {
     return next;
   }
 
-  public Track peekQueue() {
+  public synchronized Track peekQueue() {
     return queue.peekFirst();
   }
 
-  public List<Track> getQueue() {
+  public synchronized List<Track> getQueue() {
     return Collections.unmodifiableList(new ArrayList<>(queue));
   }
 
-  public int getQueueSize() {
+  public synchronized int getQueueSize() {
     return queue.size();
   }
 
-  public void clearQueue() {
+  public synchronized void clearQueue() {
     queue.clear();
   }
 
-  public void pushFront(Track track) {
+  public synchronized void pushFront(Track track) {
     if (track != null) {
       queue.addFirst(track);
     }
   }
 
-  public void addHistory(Track track) {
+  public synchronized void addHistory(Track track) {
     if (track == null) {
       return;
     }
@@ -156,15 +209,15 @@ public final class MusicParty {
     }
   }
 
-  public Track previous() {
+  public synchronized Track previous() {
     return history.pollLast();
   }
 
-  public List<Track> getHistory() {
+  public synchronized List<Track> getHistory() {
     return Collections.unmodifiableList(new ArrayList<>(history));
   }
 
-  public void clearHistory() {
+  public synchronized void clearHistory() {
     history.clear();
   }
 
@@ -208,36 +261,39 @@ public final class MusicParty {
   // SHUFFLE
   // ============================================================
 
-  public boolean isShuffle() {
+  public synchronized boolean isShuffle() {
     return shuffle;
   }
 
-  public void setShuffle(boolean shuffle) {
+  public synchronized void setShuffle(boolean shuffle) {
+    boolean wasEnabled = this.shuffle;
     this.shuffle = shuffle;
+
+    if (shuffle && !wasEnabled && queue.size() > 1) {
+      List<Track> list = new ArrayList<>(queue);
+      Collections.shuffle(list);
+      queue.clear();
+      queue.addAll(list);
+    }
   }
 
   // ============================================================
   // REPEAT
   // ============================================================
 
-  public RepeatMode getRepeatMode() {
+  public synchronized RepeatMode getRepeatMode() {
     return repeatMode;
   }
 
-  public void setRepeatMode(RepeatMode repeatMode) {
-    if (repeatMode == null) {
-      repeatMode = RepeatMode.OFF;
-      return;
-    }
-
-    this.repeatMode = repeatMode;
+  public synchronized void setRepeatMode(RepeatMode repeatMode) {
+    this.repeatMode = (repeatMode == null) ? RepeatMode.OFF : repeatMode;
   }
 
   // ============================================================
-  // REMOVE NEXT TRACK
+  // REMOVE / MOVE QUEUE TRACK
   // ============================================================
 
-  public boolean removeFromQueue(int index) {
+  public synchronized boolean removeFromQueue(int index) {
     if (index < 0 || index >= queue.size()) {
       return false;
     }
@@ -257,6 +313,19 @@ public final class MusicParty {
     }
 
     return false;
+  }
+
+  public synchronized boolean moveInQueue(int from, int to) {
+    if (from < 0 || from >= queue.size() || to < 0 || to >= queue.size()) {
+      return false;
+    }
+
+    List<Track> list = new ArrayList<>(queue);
+    Track track = list.remove(from);
+    list.add(to, track);
+    queue.clear();
+    queue.addAll(list);
+    return true;
   }
 
   // ============================================================

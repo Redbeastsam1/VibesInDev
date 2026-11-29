@@ -169,18 +169,42 @@ public final class HistoryMenu implements Listener {
       int index = page * PAGE_SIZE + (slot - 9);
       if (index < history.size()) {
         Track t = history.get(index);
+        dev.redbeastsam.vibesindev.party.MusicParty party =
+            plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (shift) {
           // Add to queue
           try {
-            plugin.queues().enqueue(player.getUniqueId(), t);
-            player.sendMessage(ChatColor.GREEN + "Added to queue: " + ChatColor.WHITE + t.title());
+            if (party != null) {
+              if (!party.isOwner(player.getUniqueId())) {
+                player.sendMessage(
+                    ChatColor.RED + "Only the party owner can modify the party queue.");
+                return;
+              }
+              party.enqueue(t);
+              player.sendMessage(
+                  ChatColor.GREEN + "Added to party queue: " + ChatColor.WHITE + t.title());
+            } else {
+              plugin.queues().enqueue(player.getUniqueId(), t);
+              player.sendMessage(
+                  ChatColor.GREEN + "Added to queue: " + ChatColor.WHITE + t.title());
+            }
           } catch (IllegalStateException e) {
             player.sendMessage(ChatColor.RED + "Queue is full.");
           }
         } else {
-          // Replay immediately
-          player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
-          plugin.playback().playInput(player, t.sourceUrl());
+          // Replay track directly (supports both URLs and cached Spotify tracks)
+          if (party != null) {
+            if (!party.isOwner(player.getUniqueId())) {
+              player.sendMessage(
+                  ChatColor.RED + "Only the party owner can control party playback.");
+              return;
+            }
+            player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
+            plugin.playback().playParty(player, t);
+          } else {
+            player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
+            plugin.playback().playNow(player, t);
+          }
         }
       }
       refreshLater(player, page);
@@ -198,16 +222,31 @@ public final class HistoryMenu implements Listener {
       }
       case 49 -> {
         // Queue all history tracks
+        dev.redbeastsam.vibesindev.party.MusicParty party =
+            plugin.parties().getPartyByPlayer(player.getUniqueId());
+        if (party != null && !party.isOwner(player.getUniqueId())) {
+          player.sendMessage(ChatColor.RED + "Only the party owner can modify the party queue.");
+          return;
+        }
         int queued = 0;
         for (Track t : history) {
           try {
-            plugin.queues().enqueue(player.getUniqueId(), t);
+            if (party != null) {
+              party.enqueue(t);
+            } else {
+              plugin.queues().enqueue(player.getUniqueId(), t);
+            }
             queued++;
           } catch (IllegalStateException e) {
             break; // queue full
           }
         }
-        player.sendMessage(ChatColor.GREEN + "Added " + queued + " tracks from history to queue.");
+        player.sendMessage(
+            ChatColor.GREEN
+                + "Added "
+                + queued
+                + " tracks from history to "
+                + (party != null ? "party queue." : "queue."));
         refreshLater(player, page);
       }
       case 52 -> {

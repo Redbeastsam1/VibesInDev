@@ -39,27 +39,62 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
   private final Set<UUID> supportedPlayers = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<UUID, Float> volumes = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<UUID, Boolean> autoplayStates = new ConcurrentHashMap<>();
-  private final java.io.File settingsFile;
-  private final org.bukkit.configuration.file.YamlConfiguration settingsConfig;
+  private final ConcurrentHashMap<UUID, Long> recentReconnects = new ConcurrentHashMap<>();
+  private final java.util.concurrent.atomic.AtomicBoolean savePending =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+  private final java.util.concurrent.atomic.AtomicBoolean saveScheduled =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+  private final Object settingsWriteLock = new Object();
+  private final java.io.File legacySettingsFile;
+  private final java.io.File settingsJsonFile;
   private final MusicStreamer streamer;
   private MusicPlaybackManager playback;
 
   public MusicNetworkManager(VibesInDevPlugin plugin) {
     this.plugin = plugin;
     this.streamer = new MusicStreamer(this);
-    this.settingsFile = new java.io.File(plugin.getDataFolder(), "player_settings.yml");
-    this.settingsConfig = new org.bukkit.configuration.file.YamlConfiguration();
+    this.legacySettingsFile = new java.io.File(plugin.getDataFolder(), "player_settings.yml");
+    this.settingsJsonFile = new java.io.File(plugin.getDataFolder(), "player_settings.json");
     loadSettings();
   }
 
   private void loadSettings() {
-    if (!settingsFile.exists()) {
+    if (settingsJsonFile.exists()) {
+      try {
+        String raw = java.nio.file.Files.readString(settingsJsonFile.toPath(), StandardCharsets.UTF_8);
+        com.google.gson.JsonObject root =
+            com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+        if (root.has("volumes") && root.get("volumes").isJsonObject()) {
+          for (var entry : root.getAsJsonObject("volumes").entrySet()) {
+            try {
+              volumes.put(UUID.fromString(entry.getKey()), entry.getValue().getAsFloat());
+            } catch (Exception ignored) {
+            }
+          }
+        }
+        if (root.has("autoplay") && root.get("autoplay").isJsonObject()) {
+          for (var entry : root.getAsJsonObject("autoplay").entrySet()) {
+            try {
+              autoplayStates.put(UUID.fromString(entry.getKey()), entry.getValue().getAsBoolean());
+            } catch (Exception ignored) {
+            }
+          }
+        }
+        return;
+      } catch (Exception e) {
+        plugin.getLogger().warning("Could not load player_settings.json: " + e.getMessage());
+      }
+    }
+
+    if (!legacySettingsFile.exists()) {
       return;
     }
     try {
-      settingsConfig.load(settingsFile);
+      org.bukkit.configuration.file.YamlConfiguration legacyConfig =
+          new org.bukkit.configuration.file.YamlConfiguration();
+      legacyConfig.load(legacySettingsFile);
       org.bukkit.configuration.ConfigurationSection sec =
-          settingsConfig.getConfigurationSection("volumes");
+          legacyConfig.getConfigurationSection("volumes");
       if (sec != null) {
         for (String key : sec.getKeys(false)) {
           try {
@@ -71,7 +106,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
         }
       }
       org.bukkit.configuration.ConfigurationSection autoplaySec =
-          settingsConfig.getConfigurationSection("autoplay");
+          legacyConfig.getConfigurationSection("autoplay");
       if (autoplaySec != null) {
         for (String key : autoplaySec.getKeys(false)) {
           try {
@@ -87,28 +122,60 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     }
   }
 
-  public synchronized void saveSettings() {
+  private void scheduleSaveSettings() {
+    savePending.set(true);
+    if (saveScheduled.compareAndSet(false, true)) {
+      plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::drainSaveSettings);
+    }
+  }
+
+  private void drainSaveSettings() {
     try {
-      if (!settingsFile.exists()) {
-        settingsFile.getParentFile().mkdirs();
-        settingsFile.createNewFile();
+      while (savePending.getAndSet(false)) {
+        saveSettings();
       }
-      for (java.util.Map.Entry<UUID, Float> entry : volumes.entrySet()) {
-        settingsConfig.set("volumes." + entry.getKey().toString(), entry.getValue());
+    } finally {
+      saveScheduled.set(false);
+      if (savePending.get() && saveScheduled.compareAndSet(false, true)) {
+        try {
+          plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::drainSaveSettings);
+        } catch (Exception ignored) {
+          saveScheduled.set(false);
+        }
       }
-      for (java.util.Map.Entry<UUID, Boolean> entry : autoplayStates.entrySet()) {
-        settingsConfig.set("autoplay." + entry.getKey().toString(), entry.getValue());
+    }
+  }
+
+  public void saveSettings() {
+    synchronized (settingsWriteLock) {
+      try {
+        Path path = settingsJsonFile.toPath();
+        if (path.getParent() != null) {
+          java.nio.file.Files.createDirectories(path.getParent());
+        }
+        com.google.gson.JsonObject root = new com.google.gson.JsonObject();
+        com.google.gson.JsonObject volObj = new com.google.gson.JsonObject();
+        for (java.util.Map.Entry<UUID, Float> entry : volumes.entrySet()) {
+          volObj.addProperty(entry.getKey().toString(), entry.getValue());
+        }
+        com.google.gson.JsonObject autoObj = new com.google.gson.JsonObject();
+        for (java.util.Map.Entry<UUID, Boolean> entry : autoplayStates.entrySet()) {
+          autoObj.addProperty(entry.getKey().toString(), entry.getValue());
+        }
+        root.add("volumes", volObj);
+        root.add("autoplay", autoObj);
+        java.nio.file.Files.writeString(
+            path, new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(root), StandardCharsets.UTF_8);
+      } catch (java.io.IOException e) {
+        plugin.getLogger().warning("Could not save player_settings.json: " + e.getMessage());
       }
-      settingsConfig.save(settingsFile);
-    } catch (java.io.IOException e) {
-      plugin.getLogger().warning("Could not save player_settings.yml: " + e.getMessage());
     }
   }
 
   /** Persists the autoplay preference for a player and saves settings asynchronously. */
   public void setAutoplay(UUID playerUuid, boolean enabled) {
     autoplayStates.put(playerUuid, enabled);
-    plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::saveSettings);
+    scheduleSaveSettings();
   }
 
   /** Returns the persisted autoplay preference, defaulting to the config value. */
@@ -122,6 +189,8 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
   }
 
   public void enable() {
+    validateConfig();
+
     plugin.getServer().getMessenger().registerOutgoingPluginChannel(plugin, CHANNEL);
 
     plugin.getServer().getMessenger().registerIncomingPluginChannel(plugin, CHANNEL, this);
@@ -131,10 +200,39 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     plugin.getLogger().info("Minecraft music networking enabled on " + CHANNEL);
   }
 
+  /** Validates network configuration values and logs warnings for out-of-range settings. */
+  public void validateConfig() {
+    if (plugin.getConfig() == null) {
+      return;
+    }
+    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 4096);
+    if (chunkSize < 4096 || chunkSize > 262144) {
+      plugin
+          .getLogger()
+          .warning(
+              "Configured network.chunk-size-bytes ("
+                  + chunkSize
+                  + ") is out of range [4096..262144]; streams will use 4096 bytes.");
+    }
+  }
+
+  /** Returns the configured chunk size clamped/validated to [4096..262144], defaulting to 4096. */
+  public int getValidatedChunkSizeBytes() {
+    if (plugin.getConfig() == null) {
+      return 4096;
+    }
+    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 4096);
+    if (chunkSize < 4096 || chunkSize > 262144) {
+      return 4096;
+    }
+    return chunkSize;
+  }
+
   public void disable() {
     saveSettings();
     streamer.stopAll();
     supportedPlayers.clear();
+    recentReconnects.clear();
 
     plugin.getServer().getMessenger().unregisterIncomingPluginChannel(plugin, CHANNEL, this);
 
@@ -305,7 +403,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
 
     sendVolume(player, volume);
 
-    plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::saveSettings);
+    scheduleSaveSettings();
 
     return volume;
   }
@@ -628,10 +726,27 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
           && currentTrack != null
           && (session.getState() == dev.redbeastsam.vibesindev.playback.PlaybackState.PLAYING
               || session.getState() == dev.redbeastsam.vibesindev.playback.PlaybackState.PAUSED)) {
+        long positionMs = session.getPositionMs();
+        byte status =
+            (session.getState() == dev.redbeastsam.vibesindev.playback.PlaybackState.PAUSED)
+                ? (byte) 2
+                : (byte) 1;
+
+        long now = System.currentTimeMillis();
+        Long lastHandled = recentReconnects.get(playerId);
+        if (lastHandled != null && (now - lastHandled) < 3000L) {
+          if (sendQueryReply) {
+            sendReconnectStatus(player, status, positionMs, currentTrack, party);
+          }
+          return;
+        }
+        recentReconnects.put(playerId, now);
+
         if (party.isAutoPaused()) {
           party.setAutoPaused(false);
           party.setPaused(false);
           session.setState(dev.redbeastsam.vibesindev.playback.PlaybackState.PLAYING);
+          status = (byte) 1;
           plugin
               .getLogger()
               .info(
@@ -646,12 +761,6 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
                   + org.bukkit.ChatColor.GREEN
                   + "Party music automatically resumed from where you left off!");
         }
-
-        long positionMs = session.getPositionMs();
-        byte status =
-            (session.getState() == dev.redbeastsam.vibesindev.playback.PlaybackState.PAUSED)
-                ? (byte) 2
-                : (byte) 1;
 
         if (sendQueryReply) {
           sendReconnectStatus(player, status, positionMs, currentTrack, party);
@@ -766,11 +875,21 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     plugin.metrics().incrementDisconnects();
 
     UUID playerId = event.getPlayer().getUniqueId();
+    recentReconnects.remove(playerId);
 
+    streamer.stopOnQuit(event.getPlayer());
     supportedPlayers.remove(playerId);
 
-    // Keep persistent volume across disconnects - do not remove!
+    if (playback != null) {
+      playback.onPlayerQuit(playerId);
+    }
+    if (plugin.recommendations() != null) {
+      plugin.recommendations().onPlayerQuit(playerId);
+    }
+    if (plugin.playlistsMenu() != null) {
+      plugin.playlistsMenu().onPlayerQuit(playerId);
+    }
 
-    streamer.stop(event.getPlayer());
+    // Keep persistent volume across disconnects - do not remove!
   }
 }

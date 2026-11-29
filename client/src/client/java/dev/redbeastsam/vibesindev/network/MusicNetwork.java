@@ -1,5 +1,7 @@
 package dev.redbeastsam.vibesindev.network;
 
+
+import dev.redbeastsam.vibesindev.VibesInDev;
 import dev.redbeastsam.vibesindev.audio.MusicAudioPlayer;
 import dev.redbeastsam.vibesindev.audio.MusicStreamBuffer;
 import java.io.ByteArrayInputStream;
@@ -8,6 +10,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.UUID;
+import net.fabricmc.fabric.api.client.networking.v1.ClientConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
@@ -46,16 +49,25 @@ public final class MusicNetwork {
      * so it keeps rebuilding the decoder forever.
      */
     ClientPlayConnectionEvents.DISCONNECT.register(
-        (handler, client) -> {
-          System.out.println(
-              "[VibesInDev] Server connection closed. " + "Stopping local music playback.");
+        (handler, client) -> stopAllOnDisconnect(client, "Server connection closed."));
 
-          client.execute(
-              () -> {
-                MusicAudioPlayer.stop();
-                MusicStreamBuffer.stopCurrent();
-              });
-        });
+    // Also stop local playback when switching servers behind a proxy (play -> configuration).
+    ClientConfigurationConnectionEvents.START.register(
+        (handler, client) -> stopAllOnDisconnect(client, "Reconfiguring server connection."));
+  }
+
+  private static void stopAllOnDisconnect(Minecraft client, String reason) {
+    VibesInDev.LOGGER.info(reason + " Stopping local music playback.");
+
+    // Abort async decoder and wake blocked stream readers immediately before main-thread cleanup.
+    MusicAudioPlayer.abortAsync();
+    MusicStreamBuffer.stopCurrent();
+
+    if (client.isSameThread()) {
+      MusicAudioPlayer.stop();
+    } else {
+      client.execute(MusicAudioPlayer::stop);
+    }
   }
 
   public static void sendHello() {
@@ -69,7 +81,7 @@ public final class MusicNetwork {
 
       ClientPlayNetworking.send(new MusicPayload(bytes.toByteArray()));
 
-      System.out.println("[VibesInDev] Sent Fabric client HELLO.");
+      VibesInDev.LOGGER.info("Sent Fabric client HELLO.");
     } catch (IOException e) {
       throw new RuntimeException("Could not create VibesInDev HELLO payload.", e);
     }
@@ -96,12 +108,10 @@ public final class MusicNetwork {
         case OP_SYNC -> handleSync(data);
         case OP_RECONNECT_STATUS -> handleReconnectStatus(data);
 
-        default -> System.out.println("[VibesInDev] Unknown music packet opcode: " + opcode);
+        default -> VibesInDev.LOGGER.info("Unknown music packet opcode: " + opcode);
       }
     } catch (Exception e) {
-      System.err.println("[VibesInDev] Failed to process music packet: " + e.getMessage());
-
-      e.printStackTrace();
+      VibesInDev.LOGGER.error("Failed to process music packet", e);
     }
   }
 
@@ -116,7 +126,7 @@ public final class MusicNetwork {
             | ((data[3] & 0xFF) << 8)
             | (data[4] & 0xFF);
 
-    System.out.println("[VibesInDev] Server HELLO_ACK received. Protocol " + version);
+    VibesInDev.LOGGER.info("Server HELLO_ACK received. Protocol " + version);
 
     // Ask the server if any music is currently playing in our party
     sendReconnectQuery();
@@ -143,13 +153,11 @@ public final class MusicNetwork {
     in.readFully(artistBytes);
     String artist = new String(artistBytes, java.nio.charset.StandardCharsets.UTF_8);
 
-    System.out.println(
-        "[VibesInDev] MUSIC START: " + title + " - " + artist + " (" + durationSeconds + "s)");
+    VibesInDev.LOGGER.info("MUSIC START: " + title + " - " + artist + " (" + durationSeconds + "s)");
 
-    System.out.println(
-        "[VibesInDev] Stream size: " + totalBytes + " bytes, " + totalChunks + " chunks.");
+    VibesInDev.LOGGER.info("Stream size: " + totalBytes + " bytes, " + totalChunks + " chunks.");
 
-    System.out.println("[VibesInDev] Server chunk size: " + chunkSize);
+    VibesInDev.LOGGER.info("Server chunk size: " + chunkSize);
 
     MusicStreamBuffer.begin(streamId, totalBytes, title, artist);
   }
@@ -232,7 +240,7 @@ public final class MusicNetwork {
 
     MusicStreamBuffer.end(streamId);
 
-    System.out.println("[VibesInDev] MUSIC END packet received.");
+    VibesInDev.LOGGER.info("MUSIC END packet received.");
   }
 
   private static void handleStop(byte[] data) throws IOException {
@@ -249,7 +257,7 @@ public final class MusicNetwork {
               MusicStreamBuffer.stop(streamId);
             });
 
-    System.out.println("[VibesInDev] MUSIC STOP packet received.");
+    VibesInDev.LOGGER.info("MUSIC STOP packet received.");
   }
 
   private static void handlePause(byte[] data) throws IOException {
@@ -267,7 +275,7 @@ public final class MusicNetwork {
 
     Minecraft.getInstance().execute(MusicAudioPlayer::pause);
 
-    System.out.println("[VibesInDev] MUSIC PAUSE packet received.");
+    VibesInDev.LOGGER.info("MUSIC PAUSE packet received.");
   }
 
   private static void handleResume(byte[] data) throws IOException {
@@ -285,7 +293,7 @@ public final class MusicNetwork {
 
     Minecraft.getInstance().execute(MusicAudioPlayer::resume);
 
-    System.out.println("[VibesInDev] MUSIC RESUME packet received.");
+    VibesInDev.LOGGER.info("MUSIC RESUME packet received.");
   }
 
   private static void handleVolume(byte[] data) throws IOException {
@@ -298,7 +306,7 @@ public final class MusicNetwork {
 
     Minecraft.getInstance().execute(() -> MusicAudioPlayer.setVolume(volume));
 
-    System.out.println("[VibesInDev] Volume changed to " + Math.round(volume * 100.0F) + "%");
+    VibesInDev.LOGGER.info("Volume changed to " + Math.round(volume * 100.0F) + "%");
   }
 
   private static void handleSeek(byte[] data) throws IOException {
@@ -319,7 +327,7 @@ public final class MusicNetwork {
     // Seek: stop current playback and resume from the requested position
     Minecraft.getInstance().execute(() -> MusicAudioPlayer.seekTo(positionMs));
 
-    System.out.println("[VibesInDev] MUSIC SEEK to " + positionMs + "ms received.");
+    VibesInDev.LOGGER.info("MUSIC SEEK to " + positionMs + "ms received.");
   }
 
   private static void handleSync(byte[] data) throws IOException {
@@ -336,8 +344,7 @@ public final class MusicNetwork {
     byte state = in.readByte();
     long positionMs = in.readLong();
 
-    System.out.println(
-        "[VibesInDev] SYNC: session="
+    VibesInDev.LOGGER.info("SYNC: session="
             + sessionId
             + " track="
             + trackId
@@ -382,8 +389,7 @@ public final class MusicNetwork {
     Minecraft minecraft = Minecraft.getInstance();
     if (minecraft.getConnection() != null) {
       ClientPlayNetworking.send(new MusicPayload(packet));
-      System.out.println(
-          "[VibesInDev] Sent playback-finished signal to server for stream " + streamId);
+      VibesInDev.LOGGER.info("Sent playback-finished signal to server for stream " + streamId);
     }
   }
 
@@ -392,7 +398,7 @@ public final class MusicNetwork {
     Minecraft mc = Minecraft.getInstance();
     if (mc.getConnection() != null) {
       ClientPlayNetworking.send(new MusicPayload(new byte[] {OP_RECONNECT_QUERY}));
-      System.out.println("[VibesInDev] Sent party music reconnect query to server.");
+      VibesInDev.LOGGER.info("Sent party music reconnect query to server.");
     }
   }
 
@@ -422,8 +428,7 @@ public final class MusicNetwork {
       in.readFully(ownerBytes);
       String owner = new String(ownerBytes, java.nio.charset.StandardCharsets.UTF_8);
 
-      System.out.println(
-          "[VibesInDev] Active party music found on reconnect! Resuming: "
+      VibesInDev.LOGGER.info("Active party music found on reconnect! Resuming: "
               + title
               + " - "
               + artist
@@ -435,7 +440,7 @@ public final class MusicNetwork {
               + positionMs
               + "ms");
     } else {
-      System.out.println("[VibesInDev] No active party music on reconnect.");
+      VibesInDev.LOGGER.info("No active party music on reconnect.");
     }
   }
 }

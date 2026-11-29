@@ -83,9 +83,6 @@ public final class VibesInDevPlugin extends JavaPlugin {
     if (spotifyEnabled) {
       spotify = new SpotifyClient(this, ytDlp);
       getServer().getPluginManager().registerEvents(new SpotifyAuthBookListener(this), this);
-      if (recommendations != null) {
-        getServer().getPluginManager().registerEvents(recommendations, this);
-      }
     }
 
     sources = new MusicSourceManager(ytDlp, spotify);
@@ -97,6 +94,7 @@ public final class VibesInDevPlugin extends JavaPlugin {
      */
     playback = new MusicPlaybackManager(this);
     recommendations = new RecommendationManager(this);
+    getServer().getPluginManager().registerEvents(recommendations, this);
 
     network.setPlaybackManager(playback);
 
@@ -158,6 +156,10 @@ public final class VibesInDevPlugin extends JavaPlugin {
 
     if (recommendations != null) {
       recommendations.shutdown();
+    }
+
+    if (cache != null) {
+      cache.shutdown();
     }
   }
 

@@ -146,7 +146,11 @@ public final class QueueMenu implements Listener {
         item(
             Material.REPEATER,
             repeatColor(repeatName) + "Repeat: " + repeatName,
-            List.of(ChatColor.GRAY + "Click to cycle: OFF → TRACK → QUEUE")));
+            List.of(
+                ChatColor.GRAY
+                    + (party != null
+                        ? "Click to cycle: OFF → ONE → ALL"
+                        : "Click to cycle: OFF → TRACK → QUEUE"))));
 
     // Slot 46: prev page
     if (page > 0) {
@@ -340,8 +344,8 @@ public final class QueueMenu implements Listener {
   private ChatColor repeatColor(String mode) {
     return switch (mode) {
       case "OFF" -> ChatColor.GRAY;
-      case "TRACK" -> ChatColor.YELLOW;
-      case "QUEUE" -> ChatColor.GREEN;
+      case "TRACK", "ONE" -> ChatColor.YELLOW;
+      case "QUEUE", "ALL" -> ChatColor.GREEN;
       default -> ChatColor.GREEN;
     };
   }

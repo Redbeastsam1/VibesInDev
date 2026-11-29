@@ -21,6 +21,6 @@ public final class VibesInDevClient implements ClientModInitializer {
     // Send HELLO handshake when joining a server
     ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> MusicNetwork.sendHello());
 
-    System.out.println("[VibesInDev] Fabric client initialized.");
+    VibesInDev.LOGGER.info("Fabric client initialized.");
   }
 }

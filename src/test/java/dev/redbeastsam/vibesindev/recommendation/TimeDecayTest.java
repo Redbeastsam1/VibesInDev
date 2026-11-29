@@ -194,33 +194,37 @@ public class TimeDecayTest {
     when(plugin.getConfig()).thenReturn(config);
 
     TrackCache cache = new TrackCache(plugin);
-    UUID playerUuid = UUID.randomUUID();
-    long now = 1700000000000L;
+    try {
+      UUID playerUuid = UUID.randomUUID();
+      long now = 1700000000000L;
 
-    String affinitiesJson = "{\"daft punk\":0.8}";
-    String genresJson = "{\"electronic\":1.0}";
-    String dislikesJson = "{}";
-    String lineageJson = "{}";
-    long lastSync = now;
-    String genreMassJson = "{\"play\":{\"electronic\":1.0}}";
-    String affinityTsJson = "{\"daft punk\":" + now + "}";
+      String affinitiesJson = "{\"daft punk\":0.8}";
+      String genresJson = "{\"electronic\":1.0}";
+      String dislikesJson = "{}";
+      String lineageJson = "{}";
+      long lastSync = now;
+      String genreMassJson = "{\"play\":{\"electronic\":1.0}}";
+      String affinityTsJson = "{\"daft punk\":" + now + "}";
 
-    // Save with affinity timestamps
-    cache.saveTasteProfile(
-        playerUuid,
-        affinitiesJson,
-        genresJson,
-        dislikesJson,
-        lineageJson,
-        lastSync,
-        genreMassJson,
-        affinityTsJson);
+      // Save with affinity timestamps
+      cache.saveTasteProfile(
+          playerUuid,
+          affinitiesJson,
+          genresJson,
+          dislikesJson,
+          lineageJson,
+          lastSync,
+          genreMassJson,
+          affinityTsJson);
 
-    // Load and verify snapshot
-    TrackCache.TasteProfileSnapshot snapshot = cache.loadTasteProfile(playerUuid);
-    assertNotNull(snapshot);
-    assertEquals(0.8, snapshot.affinities().get("daft punk"), 0.001);
-    assertNotNull(snapshot.affinityTimestamps());
-    assertEquals(now, snapshot.affinityTimestamps().get("daft punk"));
+      // Load and verify snapshot
+      TrackCache.TasteProfileSnapshot snapshot = cache.loadTasteProfile(playerUuid);
+      assertNotNull(snapshot);
+      assertEquals(0.8, snapshot.affinities().get("daft punk"), 0.001);
+      assertNotNull(snapshot.affinityTimestamps());
+      assertEquals(now, snapshot.affinityTimestamps().get("daft punk"));
+    } finally {
+      cache.shutdown();
+    }
   }
 }

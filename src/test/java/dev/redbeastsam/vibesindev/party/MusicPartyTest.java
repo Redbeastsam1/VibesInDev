@@ -63,4 +63,63 @@ class MusicPartyTest {
     assertEquals(0, party.getHistory().size());
     assertNull(party.previous());
   }
+
+  @Test
+  void testSetRepeatModeNullDefaultsToOff() {
+    party.setRepeatMode(MusicParty.RepeatMode.ALL);
+    assertEquals(MusicParty.RepeatMode.ALL, party.getRepeatMode());
+
+    party.setRepeatMode(null);
+    assertEquals(MusicParty.RepeatMode.OFF, party.getRepeatMode());
+  }
+
+  @Test
+  void testAdvanceRepeatAllRequeuesCurrentTrackOnNaturalAndManualAdvance() {
+    Track t1 = new Track("1", "Song 1", "Artist", 100L, "url1");
+    Track t2 = new Track("2", "Song 2", "Artist", 100L, "url2");
+    Track t3 = new Track("3", "Song 3", "Artist", 100L, "url3");
+
+    party.setRepeatMode(MusicParty.RepeatMode.ALL);
+    party.setCurrentTrack(t1);
+    party.enqueue(t2);
+    party.enqueue(t3);
+
+    // Manual skip (naturalCompletion = false) advances to t2 and re-enqueues t1
+    Track next = party.advance(false);
+    assertEquals(t2, next);
+    assertEquals(java.util.List.of(t3, t1), party.getQueue());
+
+    // Natural completion advances to t3 and re-enqueues t2
+    party.setCurrentTrack(t2);
+    Track nextNatural = party.advance(true);
+    assertEquals(t3, nextNatural);
+    assertEquals(java.util.List.of(t1, t2), party.getQueue());
+  }
+
+  @Test
+  void testAdvanceRepeatOneRepeatsOnlyOnNaturalCompletion() {
+    Track t1 = new Track("1", "Song 1", "Artist", 100L, "url1");
+    Track t2 = new Track("2", "Song 2", "Artist", 100L, "url2");
+
+    party.setRepeatMode(MusicParty.RepeatMode.ONE);
+    party.setCurrentTrack(t1);
+    party.enqueue(t2);
+
+    assertEquals(t1, party.advance(true));
+    assertEquals(t2, party.advance(false));
+  }
+
+  @Test
+  void testEnqueueWithShuffleKeepsHeadStable() {
+    Track t1 = new Track("1", "Song 1", "Artist", 100L, "url1");
+    party.enqueue(t1);
+    party.setShuffle(true);
+
+    for (int i = 2; i <= 10; i++) {
+      party.enqueue(new Track("" + i, "Song " + i, "Artist", 100L, "url" + i));
+    }
+
+    assertEquals(t1, party.peekQueue());
+    assertEquals(10, party.getQueueSize());
+  }
 }

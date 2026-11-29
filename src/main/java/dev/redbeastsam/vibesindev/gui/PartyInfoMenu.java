@@ -12,6 +12,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemFlag;
@@ -164,6 +165,14 @@ public final class PartyInfoMenu implements Listener {
       handleInfoClick(player, event.getRawSlot());
     } else if (holder instanceof PartyConfirmHolder confirm) {
       handleConfirmClick(player, confirm.target(), event.getRawSlot());
+    }
+  }
+
+  @EventHandler
+  public void onDrag(InventoryDragEvent event) {
+    InventoryHolder holder = event.getView().getTopInventory().getHolder();
+    if (holder instanceof PartyInfoHolder || holder instanceof PartyConfirmHolder) {
+      event.setCancelled(true);
     }
   }
 

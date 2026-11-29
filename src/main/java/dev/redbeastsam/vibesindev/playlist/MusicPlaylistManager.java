@@ -3,10 +3,13 @@ package dev.redbeastsam.vibesindev.playlist;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
 import java.io.File;
-import java.io.IOException;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -17,8 +20,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 
 public final class MusicPlaylistManager {
   private final VibesInDevPlugin plugin;
-  private final File file;
-  private YamlConfiguration config;
+  private final File legacyFile;
 
   // UUID -> (playlistName lowercase -> CustomPlaylist)
   private final Map<UUID, Map<String, CustomPlaylist>> playlists = new ConcurrentHashMap<>();
@@ -27,94 +29,246 @@ public final class MusicPlaylistManager {
 
   public MusicPlaylistManager(VibesInDevPlugin plugin) {
     this.plugin = plugin;
-    this.file = new File(plugin.getDataFolder(), "playlists.yml");
+    this.legacyFile = new File(plugin.getDataFolder(), "playlists.yml");
+    initTables();
     load();
+    migrateLegacyYamlIfPresent();
+  }
+
+  private void initTables() {
+    if (plugin.cache() == null) {
+      return;
+    }
+    try (Connection conn = plugin.cache().getConnection();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS user_playlists ("
+              + "player_uuid TEXT NOT NULL, "
+              + "playlist_key TEXT NOT NULL, "
+              + "name TEXT NOT NULL, "
+              + "created_at INTEGER NOT NULL, "
+              + "PRIMARY KEY (player_uuid, playlist_key)"
+              + ")");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS playlist_tracks ("
+              + "player_uuid TEXT NOT NULL, "
+              + "playlist_key TEXT NOT NULL, "
+              + "position INTEGER NOT NULL, "
+              + "track_id TEXT NOT NULL, "
+              + "title TEXT NOT NULL, "
+              + "artist TEXT NOT NULL, "
+              + "duration INTEGER NOT NULL, "
+              + "source_url TEXT, "
+              + "PRIMARY KEY (player_uuid, playlist_key, position), "
+              + "FOREIGN KEY (player_uuid, playlist_key) "
+              + "REFERENCES user_playlists(player_uuid, playlist_key) ON DELETE CASCADE"
+              + ")");
+      stmt.execute(
+          "CREATE INDEX IF NOT EXISTS idx_playlist_tracks_lookup "
+              + "ON playlist_tracks(player_uuid, playlist_key, position)");
+    } catch (SQLException e) {
+      plugin.getLogger().severe("Failed to initialize playlist tables: " + e.getMessage());
+    }
   }
 
   public synchronized void load() {
     playlists.clear();
-    if (!file.exists()) {
-      config = new YamlConfiguration();
+    if (plugin.cache() == null) {
       return;
     }
 
-    config = YamlConfiguration.loadConfiguration(file);
+    try (Connection conn = plugin.cache().getConnection()) {
+      try (PreparedStatement ps =
+              conn.prepareStatement(
+                  "SELECT player_uuid, playlist_key, name, created_at FROM user_playlists");
+          ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          try {
+            UUID uuid = UUID.fromString(rs.getString("player_uuid"));
+            String key = rs.getString("playlist_key");
+            String name = rs.getString("name");
+            long createdAt = rs.getLong("created_at");
+            playlists
+                .computeIfAbsent(uuid, k -> new ConcurrentHashMap<>())
+                .put(key, new CustomPlaylist(name, createdAt, new ArrayList<>()));
+          } catch (IllegalArgumentException ignored) {
+          }
+        }
+      }
+
+      try (PreparedStatement ps =
+              conn.prepareStatement(
+                  "SELECT player_uuid, playlist_key, track_id, title, artist, duration, source_url "
+                      + "FROM playlist_tracks ORDER BY player_uuid, playlist_key, position ASC");
+          ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          try {
+            UUID uuid = UUID.fromString(rs.getString("player_uuid"));
+            String key = rs.getString("playlist_key");
+            Map<String, CustomPlaylist> userMap = playlists.get(uuid);
+            if (userMap == null) continue;
+            CustomPlaylist pl = userMap.get(key);
+            if (pl == null) continue;
+            pl.tracks()
+                .add(
+                    new Track(
+                        rs.getString("track_id"),
+                        rs.getString("title"),
+                        rs.getString("artist"),
+                        rs.getLong("duration"),
+                        rs.getString("source_url")));
+          } catch (IllegalArgumentException ignored) {
+          }
+        }
+      }
+    } catch (SQLException e) {
+      plugin.getLogger().severe("Failed to load playlists from SQLite: " + e.getMessage());
+    }
+  }
+
+  private void migrateLegacyYamlIfPresent() {
+    if (!legacyFile.exists()) {
+      return;
+    }
+
+    YamlConfiguration config = YamlConfiguration.loadConfiguration(legacyFile);
+    int migratedCount = 0;
+
     for (String uuidStr : config.getKeys(false)) {
       try {
         UUID uuid = UUID.fromString(uuidStr);
         ConfigurationSection userSec = config.getConfigurationSection(uuidStr);
         if (userSec == null) continue;
 
-        Map<String, CustomPlaylist> userMap = new ConcurrentHashMap<>();
+        Map<String, CustomPlaylist> userMap =
+            playlists.computeIfAbsent(uuid, k -> new ConcurrentHashMap<>());
         for (String plKey : userSec.getKeys(false)) {
           ConfigurationSection plSec = userSec.getConfigurationSection(plKey);
           if (plSec == null) continue;
 
           String name = plSec.getString("name", plKey);
           long createdAt = plSec.getLong("created-at", System.currentTimeMillis());
-          List<?> rawTracks = plSec.getList("tracks");
           List<Track> tracks = new ArrayList<>();
 
-          if (rawTracks != null) {
-            for (Object obj : rawTracks) {
-              if (obj instanceof Map<?, ?> m) {
-                String id = String.valueOf(m.get("id"));
-                String title = String.valueOf(m.get("title"));
-                String artist = String.valueOf(m.get("artist"));
-                long duration = 0L;
-                Object durObj = m.get("duration");
-                if (durObj instanceof Number n) {
-                  duration = n.longValue();
-                }
-                String url = String.valueOf(m.get("url"));
-                tracks.add(new Track(id, title, artist, duration, url));
-              }
-            }
+          List<Map<?, ?>> trackList = plSec.getMapList("tracks");
+          for (Map<?, ?> map : trackList) {
+            String id = String.valueOf(map.get("id"));
+            String title = String.valueOf(map.get("title"));
+            String artist = String.valueOf(map.get("artist"));
+            Object durObj = map.get("duration");
+            long duration = (durObj instanceof Number num) ? num.longValue() : 0L;
+            Object urlObj = map.get("url");
+            String url = urlObj != null ? String.valueOf(urlObj) : null;
+            tracks.add(new Track(id, title, artist, duration, url));
           }
-          userMap.put(name.toLowerCase(Locale.ROOT), new CustomPlaylist(name, createdAt, tracks));
+
+          String key = plKey.toLowerCase(Locale.ROOT);
+          CustomPlaylist pl = new CustomPlaylist(name, createdAt, tracks);
+          userMap.putIfAbsent(key, pl);
+          upsertPlaylistInDb(uuid, key, pl);
+          migratedCount++;
         }
-        playlists.put(uuid, userMap);
       } catch (Exception e) {
         plugin
             .getLogger()
-            .warning(
-                "[VibesInDev] Error loading playlist section: " + uuidStr + " - " + e.getMessage());
+            .warning("Error migrating playlist section " + uuidStr + ": " + e.getMessage());
       }
+    }
+
+    File backup = new File(legacyFile.getParentFile(), "playlists.yml.migrated");
+    if (legacyFile.renameTo(backup)) {
+      plugin
+          .getLogger()
+          .info(
+              "Migrated "
+                  + migratedCount
+                  + " playlists from playlists.yml to SQLite (backup: playlists.yml.migrated).");
+    }
+  }
+
+  private void upsertPlaylistInDb(UUID player, String key, CustomPlaylist playlist) {
+    if (plugin.cache() == null) {
+      return;
+    }
+    try (Connection conn = plugin.cache().getConnection()) {
+      boolean oldAutoCommit = conn.getAutoCommit();
+      conn.setAutoCommit(false);
+      try {
+        try (PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO user_playlists (player_uuid, playlist_key, name, created_at) "
+                    + "VALUES (?, ?, ?, ?) "
+                    + "ON CONFLICT(player_uuid, playlist_key) DO UPDATE SET "
+                    + "name = excluded.name, created_at = excluded.created_at")) {
+          ps.setString(1, player.toString());
+          ps.setString(2, key);
+          ps.setString(3, playlist.name());
+          ps.setLong(4, playlist.createdAt());
+          ps.executeUpdate();
+        }
+
+        try (PreparedStatement del =
+            conn.prepareStatement(
+                "DELETE FROM playlist_tracks WHERE player_uuid = ? AND playlist_key = ?")) {
+          del.setString(1, player.toString());
+          del.setString(2, key);
+          del.executeUpdate();
+        }
+
+        try (PreparedStatement ins =
+            conn.prepareStatement(
+                "INSERT INTO playlist_tracks "
+                    + "(player_uuid, playlist_key, position, track_id, title, artist, duration, source_url) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+          List<Track> tracks = playlist.tracks();
+          for (int i = 0; i < tracks.size(); i++) {
+            Track t = tracks.get(i);
+            ins.setString(1, player.toString());
+            ins.setString(2, key);
+            ins.setInt(3, i);
+            ins.setString(4, t.id());
+            ins.setString(5, t.title());
+            ins.setString(6, t.artist());
+            ins.setLong(7, t.durationSeconds());
+            ins.setString(8, t.sourceUrl());
+            ins.addBatch();
+          }
+          ins.executeBatch();
+        }
+
+        conn.commit();
+      } catch (SQLException e) {
+        conn.rollback();
+        throw e;
+      } finally {
+        conn.setAutoCommit(oldAutoCommit);
+      }
+    } catch (SQLException e) {
+      plugin.getLogger().severe("Failed to save playlist '" + playlist.name() + "': " + e.getMessage());
+    }
+  }
+
+  private void deletePlaylistInDb(UUID player, String key) {
+    if (plugin.cache() == null) {
+      return;
+    }
+    try (Connection conn = plugin.cache().getConnection();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "DELETE FROM user_playlists WHERE player_uuid = ? AND playlist_key = ?")) {
+      ps.setString(1, player.toString());
+      ps.setString(2, key);
+      ps.executeUpdate();
+    } catch (SQLException e) {
+      plugin.getLogger().severe("Failed to delete playlist '" + key + "': " + e.getMessage());
     }
   }
 
   public synchronized void save() {
-    if (config == null) {
-      config = new YamlConfiguration();
-    }
-
     for (Map.Entry<UUID, Map<String, CustomPlaylist>> userEntry : playlists.entrySet()) {
-      String uuidStr = userEntry.getKey().toString();
-      config.set(uuidStr, null); // Clear existing user section
-
-      for (CustomPlaylist pl : userEntry.getValue().values()) {
-        String path = uuidStr + "." + pl.name().toLowerCase(Locale.ROOT);
-        config.set(path + ".name", pl.name());
-        config.set(path + ".created-at", pl.createdAt());
-
-        List<Map<String, Object>> trackList = new ArrayList<>();
-        for (Track t : pl.tracks()) {
-          Map<String, Object> map = new LinkedHashMap<>();
-          map.put("id", t.id());
-          map.put("title", t.title());
-          map.put("artist", t.artist());
-          map.put("duration", t.durationSeconds());
-          map.put("url", t.sourceUrl());
-          trackList.add(map);
-        }
-        config.set(path + ".tracks", trackList);
+      for (Map.Entry<String, CustomPlaylist> plEntry : userEntry.getValue().entrySet()) {
+        upsertPlaylistInDb(userEntry.getKey(), plEntry.getKey(), plEntry.getValue());
       }
-    }
-
-    try {
-      config.save(file);
-    } catch (IOException e) {
-      plugin.getLogger().severe("[VibesInDev] Failed to save playlists.yml: " + e.getMessage());
     }
   }
 
@@ -126,14 +280,18 @@ public final class MusicPlaylistManager {
     Map<String, CustomPlaylist> userMap =
         playlists.computeIfAbsent(player, k -> new ConcurrentHashMap<>());
     String key = name.toLowerCase(Locale.ROOT).trim();
-    userMap.put(
-        key, new CustomPlaylist(name.trim(), System.currentTimeMillis(), new ArrayList<>(tracks)));
+    CustomPlaylist pl =
+        new CustomPlaylist(name.trim(), System.currentTimeMillis(), new ArrayList<>(tracks));
+    userMap.put(key, pl);
     if (plugin.recommendations() != null) {
       for (Track t : tracks) {
         plugin.recommendations().recordPlaylistAdd(player, t);
       }
     }
-    plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::save);
+    plugin
+        .getServer()
+        .getScheduler()
+        .runTaskAsynchronously(plugin, () -> upsertPlaylistInDb(player, key, pl));
     return true;
   }
 
@@ -171,10 +329,10 @@ public final class MusicPlaylistManager {
     String key = name.toLowerCase(Locale.ROOT).trim();
     CustomPlaylist removed = userMap.remove(key);
     if (removed != null) {
-      if (config != null) {
-        config.set(player.toString() + "." + key, null);
-      }
-      plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::save);
+      plugin
+          .getServer()
+          .getScheduler()
+          .runTaskAsynchronously(plugin, () -> deletePlaylistInDb(player, key));
       return true;
     }
     return false;

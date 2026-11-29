@@ -595,6 +595,9 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     sessionSpotifyHinted.remove(playerUuid);
     activeImpressionIds.remove(playerUuid);
     lastAutoplayPicks.remove(playerUuid);
+    if (contextSampler != null) {
+      contextSampler.onPlayerQuit(playerUuid);
+    }
   }
 
   public void onPartyDisband(UUID partyUuid) {

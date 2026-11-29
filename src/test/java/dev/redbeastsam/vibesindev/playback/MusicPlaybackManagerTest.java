@@ -1,5 +1,6 @@
 package dev.redbeastsam.vibesindev.playback;
 
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -187,5 +188,59 @@ class MusicPlaybackManagerTest {
 
     // Verify networkManager.stream is NEVER called because the track is stale
     verify(networkManager, never()).stream(eq(player), eq(requestedTrack), any());
+  }
+
+  @Test
+  void testPartyCompletionWatchdog_ForceAdvancesStalledTrackPastDurationPlus30s() {
+    dev.redbeastsam.vibesindev.party.MusicPartyManager partyManager =
+        mock(dev.redbeastsam.vibesindev.party.MusicPartyManager.class);
+    when(plugin.parties()).thenReturn(partyManager);
+
+    dev.redbeastsam.vibesindev.party.MusicParty party =
+        new dev.redbeastsam.vibesindev.party.MusicParty(playerId, 100);
+    Track currentTrack = new Track("t1", "Stalled Song", "Artist", 60L, "url1");
+    Track nextTrack = new Track("t2", "Next Song", "Artist", 120L, "url2");
+    party.enqueue(nextTrack);
+    party.setCurrentTrack(currentTrack);
+
+    when(partyManager.getAllParties()).thenReturn(java.util.List.of(party));
+    when(partyManager.getPartyByPlayer(playerId)).thenReturn(party);
+    when(server.getPlayer(playerId)).thenReturn(player);
+    when(player.isOnline()).thenReturn(true);
+    when(networkManager.isSupported(player)).thenReturn(true);
+    when(cache.hasAudio(anyString())).thenReturn(false);
+    when(plugin.ytDlp()).thenReturn(ytDlp);
+    when(ytDlp.downloadAudio(any(Track.class), any())).thenReturn(new CompletableFuture<>());
+
+    // Start current track via partyPlay so a PLAYING PlaybackSession is created on sync main thread
+    java.nio.file.Path fakeAudio = java.nio.file.Path.of("t1.ogg");
+    when(cache.hasAudio("t1")).thenReturn(true);
+    when(cache.audio("t1")).thenReturn(fakeAudio);
+    when(networkManager.stream(player, currentTrack, fakeAudio)).thenReturn(true);
+    org.bukkit.scheduler.BukkitScheduler scheduler = server.getScheduler();
+    doAnswer(
+            inv -> {
+              Runnable task = inv.getArgument(1);
+              task.run();
+              return null;
+            })
+        .when(scheduler)
+        .runTask(eq(plugin), any(Runnable.class));
+
+    party.clearCurrentTrack();
+    playbackManager.playParty(player, currentTrack);
+    PlaybackSession session = playbackManager.getSession(party.getPartyId());
+    assertNotNull(session);
+    assertEquals(PlaybackState.PLAYING, session.getState());
+
+    // Simulate position before timeout (75s < 60s + 30s) -> should NOT advance
+    session.seek(75_000L);
+    playbackManager.checkPartyCompletionWatchdog();
+    assertEquals(currentTrack, party.getCurrentTrack());
+
+    // Simulate position past duration + 30s (95s >= 90s) -> should force-advance to nextTrack
+    session.seek(95_000L);
+    playbackManager.checkPartyCompletionWatchdog();
+    assertEquals(nextTrack, party.getCurrentTrack());
   }
 }

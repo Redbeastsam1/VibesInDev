@@ -66,6 +66,13 @@ public final class MinecraftContextSampler implements Listener {
     }
   }
 
+  /** Clears transient combat tracking when a player disconnects. */
+  public void onPlayerQuit(UUID playerUuid) {
+    if (playerUuid != null) {
+      lastCombatTimes.remove(playerUuid);
+    }
+  }
+
   public boolean isInCombat(UUID playerUuid, long windowMs) {
     if (playerUuid == null) return false;
     Long last = lastCombatTimes.get(playerUuid);

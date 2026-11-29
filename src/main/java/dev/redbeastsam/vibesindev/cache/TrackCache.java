@@ -24,7 +24,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-public final class TrackCache {
+public final class TrackCache implements AutoCloseable {
   public record TasteProfileSnapshot(
       Map<String, Double> affinities,
       Map<String, Double> genres,
@@ -91,6 +91,10 @@ public final class TrackCache {
   private final Path raw;
   private final VibesInDevPlugin plugin;
   private final String dbUrl;
+  private static final int MAX_POOL_SIZE = 4;
+  private final java.util.concurrent.ConcurrentLinkedDeque<Connection> connectionPool =
+      new java.util.concurrent.ConcurrentLinkedDeque<>();
+  private volatile boolean poolClosed = false;
   private static final long CLEANUP_COOLDOWN_MS = 5 * 60 * 1000L;
   private volatile long lastCleanupCheck = 0;
 
@@ -276,12 +280,104 @@ public final class TrackCache {
     }
   }
 
-  private Connection getConnection() throws SQLException {
-    return DriverManager.getConnection(dbUrl);
+  public Connection getConnection() throws SQLException {
+    Connection physical = null;
+    while (!poolClosed) {
+      Connection candidate = connectionPool.pollFirst();
+      if (candidate == null) {
+        break;
+      }
+      try {
+        if (!candidate.isClosed()) {
+          physical = candidate;
+          break;
+        }
+      } catch (SQLException ignored) {
+        // Discard broken connection
+      }
+    }
+
+    if (physical == null) {
+      physical = DriverManager.getConnection(dbUrl);
+      try (Statement pragmaStmt = physical.createStatement()) {
+        pragmaStmt.execute("PRAGMA busy_timeout = 5000;");
+        pragmaStmt.execute("PRAGMA foreign_keys = ON;");
+      } catch (SQLException ignored) {
+      }
+    }
+
+    final Connection rawConn = physical;
+    final boolean[] returned = {false};
+
+    return (Connection)
+        java.lang.reflect.Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> {
+              String name = method.getName();
+              if ("close".equals(name) && (args == null || args.length == 0)) {
+                if (!returned[0]) {
+                  returned[0] = true;
+                  if (!poolClosed && connectionPool.size() < MAX_POOL_SIZE) {
+                    try {
+                      if (!rawConn.isClosed()) {
+                        if (!rawConn.getAutoCommit()) {
+                          rawConn.rollback();
+                          rawConn.setAutoCommit(true);
+                        }
+                        connectionPool.offerFirst(rawConn);
+                        return null;
+                      }
+                    } catch (SQLException ignored) {
+                    }
+                  }
+                  rawConn.close();
+                }
+                return null;
+              }
+              if ("isClosed".equals(name) && (args == null || args.length == 0)) {
+                return returned[0] || rawConn.isClosed();
+              }
+              try {
+                return method.invoke(rawConn, args);
+              } catch (java.lang.reflect.InvocationTargetException ite) {
+                throw ite.getCause();
+              }
+            });
+  }
+
+  @Override
+  public void close() {
+    shutdown();
+  }
+
+  public void shutdown() {
+    poolClosed = true;
+    Connection conn;
+    while ((conn = connectionPool.pollFirst()) != null) {
+      try {
+        if (!conn.isClosed()) {
+          conn.close();
+        }
+      } catch (SQLException ignored) {
+      }
+    }
+  }
+
+  private void logInfo(String message) {
+    if (plugin != null && plugin.getLogger() != null) {
+      plugin.getLogger().info(message);
+    }
+  }
+
+  private void logWarning(String message) {
+    if (plugin != null && plugin.getLogger() != null) {
+      plugin.getLogger().warning(message);
+    }
   }
 
   private void validateCache() {
-    System.out.println("[VibesInDev] Validating cache database...");
+    logInfo("Validating cache database...");
     int cleaned = 0;
 
     // 1. Clear raw directory (failed/partial downloads)
@@ -297,7 +393,7 @@ public final class TrackCache {
         }
       }
     } catch (IOException e) {
-      System.err.println("[VibesInDev] Failed to clear raw directory: " + e.getMessage());
+      logWarning("Failed to clear raw directory: " + e.getMessage());
     }
 
     // 2. Validate audio and DB consistency
@@ -376,10 +472,8 @@ public final class TrackCache {
             }
           }
           if (!corruptIds.isEmpty()) {
-            System.out.println(
-                "[VibesInDev] Purged "
-                    + corruptIds.size()
-                    + " corrupted/stale Spotify cache entries.");
+            logInfo(
+                "Purged " + corruptIds.size() + " corrupted/stale Spotify cache entries.");
           }
         }
       }
@@ -397,12 +491,11 @@ public final class TrackCache {
         }
       }
     } catch (IOException | SQLException e) {
-      System.err.println("[VibesInDev] Failed to validate audio cache: " + e.getMessage());
+      logWarning("Failed to validate audio cache: " + e.getMessage());
     }
 
     if (cleaned > 0) {
-      System.out.println(
-          "[VibesInDev] Cache validation complete. Cleaned " + cleaned + " invalid/partial files.");
+      logInfo("Cache validation complete. Cleaned " + cleaned + " invalid/partial files.");
     }
 
     cleanupOldTracks(null);
@@ -546,7 +639,7 @@ public final class TrackCache {
             long size = Files.size(audioFile);
             Files.deleteIfExists(audioFile);
             totalSizeBytes -= size;
-            System.out.println("[VibesInDev] Removed old cached track to save space: " + id);
+            logInfo("Removed old cached track to save space: " + id);
           }
 
           try (PreparedStatement deletePs =
@@ -557,7 +650,7 @@ public final class TrackCache {
         }
       }
     } catch (IOException | SQLException e) {
-      System.err.println("[VibesInDev] Could not clean music cache: " + e.getMessage());
+      logWarning("Could not clean music cache: " + e.getMessage());
     }
   }
 
@@ -568,8 +661,8 @@ public final class TrackCache {
     try {
       Files.deleteIfExists(file);
     } catch (IOException e) {
-      System.err.println(
-          "[VibesInDev] Could not delete temporary raw audio: "
+      logWarning(
+          "Could not delete temporary raw audio: "
               + file.getFileName().toString()
               + " — "
               + e.getMessage());

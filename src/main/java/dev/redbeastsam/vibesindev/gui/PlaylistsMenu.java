@@ -48,6 +48,13 @@ public final class PlaylistsMenu implements Listener {
     this.plugin = plugin;
   }
 
+  /** Clears cached inventory slot mappings when a player disconnects. */
+  public void onPlayerQuit(UUID playerId) {
+    if (playerId != null) {
+      slotPlaylistMap.remove(playerId);
+    }
+  }
+
   public void open(Player player) {
     PlaylistsHolder holder = new PlaylistsHolder();
     Inventory inv = Bukkit.createInventory(holder, 54, TITLE);

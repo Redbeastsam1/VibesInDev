@@ -155,121 +155,157 @@ public class ArtistLineageEnricher {
         : "";
   }
 
-  /** MusicBrainz enricher with 1 req/sec polite rate limit. */
+  private CompletableFuture<Void> acquireMusicBrainzSlot() {
+    long delayMs = reserveMusicBrainzDelayMs();
+    if (delayMs <= 0L) {
+      return CompletableFuture.completedFuture(null);
+    }
+    Executor delayed = CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS, executor);
+    return CompletableFuture.runAsync(() -> {}, delayed);
+  }
+
+  private long reserveMusicBrainzDelayMs() {
+    while (true) {
+      long now = System.currentTimeMillis();
+      long prev = lastMusicBrainzRequest.get();
+      long scheduled = Math.max(now, prev + MUSICBRAINZ_RATE_LIMIT_MS);
+      if (lastMusicBrainzRequest.compareAndSet(prev, scheduled)) {
+        return Math.max(0L, scheduled - now);
+      }
+    }
+  }
+
+  /** MusicBrainz enricher with 1 req/sec polite rate limit (non-blocking). */
   public CompletableFuture<List<TrackCache.ArtistRelation>> fetchMusicBrainzRelations(
       String normArtist, String rawArtist) {
     if (musicBrainzOverride != null) {
       return musicBrainzOverride.apply(normArtist);
     }
 
-    return CompletableFuture.supplyAsync(
-        () -> {
-          try {
-            // Rate limit: 1 request per second
-            long last = lastMusicBrainzRequest.get();
-            long now = System.currentTimeMillis();
-            long diff = now - last;
-            if (diff < MUSICBRAINZ_RATE_LIMIT_MS) {
+    return acquireMusicBrainzSlot()
+        .thenApplyAsync(
+            ignored -> {
               try {
-                Thread.sleep(MUSICBRAINZ_RATE_LIMIT_MS - diff);
-              } catch (InterruptedException ignored) {
-              }
-            }
-            lastMusicBrainzRequest.set(System.currentTimeMillis());
+                String query =
+                    URLEncoder.encode("artist:\"" + rawArtist + "\"", StandardCharsets.UTF_8);
+                String url =
+                    "https://musicbrainz.org/ws/2/artist?query=" + query + "&limit=1&fmt=json";
 
-            String query =
-                URLEncoder.encode("artist:\"" + rawArtist + "\"", StandardCharsets.UTF_8);
-            String url = "https://musicbrainz.org/ws/2/artist?query=" + query + "&limit=1&fmt=json";
+                HttpRequest request =
+                    HttpRequest.newBuilder()
+                        .uri(URI.create(url))
+                        .header("User-Agent", USER_AGENT)
+                        .header("Accept", "application/json")
+                        .timeout(Duration.ofSeconds(5))
+                        .GET()
+                        .build();
 
-            HttpRequest request =
-                HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("User-Agent", USER_AGENT)
-                    .header("Accept", "application/json")
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response =
-                httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-              return Collections.<TrackCache.ArtistRelation>emptyList();
-            }
-
-            JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-            if (!root.has("artists") || !root.get("artists").isJsonArray()) {
-              return Collections.<TrackCache.ArtistRelation>emptyList();
-            }
-
-            JsonArray artists = root.getAsJsonArray("artists");
-            if (artists.isEmpty()) return Collections.<TrackCache.ArtistRelation>emptyList();
-
-            JsonObject firstArtist = artists.get(0).getAsJsonObject();
-            String mbid = firstArtist.has("id") ? firstArtist.get("id").getAsString() : null;
-            if (mbid == null || mbid.isBlank())
-              return Collections.<TrackCache.ArtistRelation>emptyList();
-
-            // Now query relationships for this mbid
-            // Wait another 1s for rate limit
-            Thread.sleep(MUSICBRAINZ_RATE_LIMIT_MS);
-            lastMusicBrainzRequest.set(System.currentTimeMillis());
-
-            String relUrl =
-                "https://musicbrainz.org/ws/2/artist/" + mbid + "?inc=artist-rels&fmt=json";
-            HttpRequest relReq =
-                HttpRequest.newBuilder()
-                    .uri(URI.create(relUrl))
-                    .header("User-Agent", USER_AGENT)
-                    .header("Accept", "application/json")
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-
-            HttpResponse<String> relResp =
-                httpClient.send(relReq, HttpResponse.BodyHandlers.ofString());
-            if (relResp.statusCode() != 200) {
-              return Collections.<TrackCache.ArtistRelation>emptyList();
-            }
-
-            JsonObject relRoot = JsonParser.parseString(relResp.body()).getAsJsonObject();
-            List<TrackCache.ArtistRelation> results = new ArrayList<>();
-            long nowTs = System.currentTimeMillis();
-
-            if (relRoot.has("relations") && relRoot.get("relations").isJsonArray()) {
-              for (JsonElement el : relRoot.getAsJsonArray("relations")) {
-                if (el.isJsonObject()) {
-                  JsonObject rel = el.getAsJsonObject();
-                  String type = rel.has("type") ? rel.get("type").getAsString() : "";
-                  // Band members, is person, spin-offs
-                  if (rel.has("artist") && rel.get("artist").isJsonObject()) {
-                    JsonObject targetArtist = rel.getAsJsonObject("artist");
-                    String targetName =
-                        targetArtist.has("name") ? targetArtist.get("name").getAsString() : "";
-                    String targetNorm = ArtistNames.normalize(targetName);
-                    if (!targetNorm.isEmpty() && !targetNorm.equals(normArtist)) {
-                      results.add(
-                          new TrackCache.ArtistRelation(
-                              normArtist, targetNorm, type, 1.0, "musicbrainz", nowTs));
-                    }
-                  }
+                HttpResponse<String> response =
+                    httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() != 200) {
+                  return null;
                 }
+
+                JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
+                if (!root.has("artists") || !root.get("artists").isJsonArray()) {
+                  return null;
+                }
+
+                JsonArray artists = root.getAsJsonArray("artists");
+                if (artists.isEmpty()) return null;
+
+                JsonObject firstArtist = artists.get(0).getAsJsonObject();
+                return firstArtist.has("id") ? firstArtist.get("id").getAsString() : null;
+              } catch (Exception e) {
+                throw new CompletionException(e);
               }
-            }
-            return results;
-          } catch (Exception e) {
-            if (plugin != null) {
-              plugin
-                  .getLogger()
-                  .fine(
-                      "[VibesInDev] MusicBrainz enricher error for "
-                          + rawArtist
-                          + ": "
-                          + e.getMessage());
-            }
-            return Collections.<TrackCache.ArtistRelation>emptyList();
-          }
-        },
-        executor);
+            },
+            executor)
+        .thenCompose(
+            mbid -> {
+              if (mbid == null || mbid.isBlank()) {
+                return CompletableFuture.completedFuture(
+                    Collections.<TrackCache.ArtistRelation>emptyList());
+              }
+              return acquireMusicBrainzSlot()
+                  .thenApplyAsync(
+                      ignored -> {
+                        try {
+                          String relUrl =
+                              "https://musicbrainz.org/ws/2/artist/"
+                                  + mbid
+                                  + "?inc=artist-rels&fmt=json";
+                          HttpRequest relReq =
+                              HttpRequest.newBuilder()
+                                  .uri(URI.create(relUrl))
+                                  .header("User-Agent", USER_AGENT)
+                                  .header("Accept", "application/json")
+                                  .timeout(Duration.ofSeconds(5))
+                                  .GET()
+                                  .build();
+
+                          HttpResponse<String> relResp =
+                              httpClient.send(relReq, HttpResponse.BodyHandlers.ofString());
+                          if (relResp.statusCode() != 200) {
+                            return Collections.<TrackCache.ArtistRelation>emptyList();
+                          }
+
+                          JsonObject relRoot =
+                              JsonParser.parseString(relResp.body()).getAsJsonObject();
+                          List<TrackCache.ArtistRelation> results = new ArrayList<>();
+                          long nowTs = System.currentTimeMillis();
+
+                          if (relRoot.has("relations")
+                              && relRoot.get("relations").isJsonArray()) {
+                            for (JsonElement el : relRoot.getAsJsonArray("relations")) {
+                              if (el.isJsonObject()) {
+                                JsonObject rel = el.getAsJsonObject();
+                                String type =
+                                    rel.has("type") ? rel.get("type").getAsString() : "";
+                                if (rel.has("artist") && rel.get("artist").isJsonObject()) {
+                                  JsonObject targetArtist = rel.getAsJsonObject("artist");
+                                  String targetName =
+                                      targetArtist.has("name")
+                                          ? targetArtist.get("name").getAsString()
+                                          : "";
+                                  String targetNorm = ArtistNames.normalize(targetName);
+                                  if (!targetNorm.isEmpty() && !targetNorm.equals(normArtist)) {
+                                    results.add(
+                                        new TrackCache.ArtistRelation(
+                                            normArtist,
+                                            targetNorm,
+                                            type,
+                                            1.0,
+                                            "musicbrainz",
+                                            nowTs));
+                                  }
+                                }
+                              }
+                            }
+                          }
+                          return results;
+                        } catch (Exception e) {
+                          throw new CompletionException(e);
+                        }
+                      },
+                      executor);
+            })
+        .exceptionally(
+            e -> {
+              if (plugin != null) {
+                Throwable cause = (e instanceof CompletionException && e.getCause() != null)
+                    ? e.getCause()
+                    : e;
+                plugin
+                    .getLogger()
+                    .fine(
+                        "[VibesInDev] MusicBrainz enricher error for "
+                            + rawArtist
+                            + ": "
+                            + cause.getMessage());
+              }
+              return Collections.<TrackCache.ArtistRelation>emptyList();
+            });
   }
 
   /** Last.fm artist.getSimilar enricher. Match score is parsed as weight (0.0 to 1.0). */

@@ -87,4 +87,23 @@ class MusicNetworkManagerTest {
     assertFalse(networkManager.isPlaying(player));
     assertFalse(networkManager.isPaused(player));
   }
+
+  @Test
+  void testDisconnects_InvokesQuitCleanupHooks() {
+    dev.redbeastsam.vibesindev.playback.MusicPlaybackManager playback =
+        mock(dev.redbeastsam.vibesindev.playback.MusicPlaybackManager.class);
+    dev.redbeastsam.vibesindev.recommendation.RecommendationManager recommendations =
+        mock(dev.redbeastsam.vibesindev.recommendation.RecommendationManager.class);
+    dev.redbeastsam.vibesindev.gui.PlaylistsMenu playlistsMenu =
+        mock(dev.redbeastsam.vibesindev.gui.PlaylistsMenu.class);
+    when(plugin.recommendations()).thenReturn(recommendations);
+    when(plugin.playlistsMenu()).thenReturn(playlistsMenu);
+    networkManager.setPlaybackManager(playback);
+
+    networkManager.onPlayerQuit(new PlayerQuitEvent(player, "Quit"));
+
+    verify(playback).onPlayerQuit(playerId);
+    verify(recommendations).onPlayerQuit(playerId);
+    verify(playlistsMenu).onPlayerQuit(playerId);
+  }
 }

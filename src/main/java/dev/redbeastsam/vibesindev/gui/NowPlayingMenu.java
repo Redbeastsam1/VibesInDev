@@ -104,9 +104,10 @@ public final class NowPlayingMenu implements Listener {
 
     boolean playing =
         (party != null)
-            ? (party.getCurrentTrack() != null && !party.isPaused())
+            ? (party.getCurrentTrack() != null)
             : (session != null
                 && (session.getState() == PlaybackState.PLAYING
+                    || session.getState() == PlaybackState.PAUSED
                     || session.getState() == PlaybackState.PREPARING)
                 && plugin.network().isPlaying(player));
     boolean paused = (party != null) ? party.isPaused() : plugin.network().isPaused(player);
@@ -182,16 +183,27 @@ public final class NowPlayingMenu implements Listener {
     }
 
     // --- Repeat (22), Shuffle (23) ---
-    RepeatMode repeat = plugin.queues().getRepeatMode(player.getUniqueId());
-    ChatColor repeatColor = repeatColor(repeat);
+    String repeatName;
+    boolean shuffle;
+    if (party != null) {
+      repeatName = party.getRepeatMode().name();
+      shuffle = party.isShuffle();
+    } else {
+      repeatName = plugin.queues().getRepeatMode(player.getUniqueId()).name();
+      shuffle = plugin.queues().isShuffle(player.getUniqueId());
+    }
+    ChatColor repeatColor = repeatColor(repeatName);
     inv.setItem(
         22,
         item(
             Material.REPEATER,
-            repeatColor + "Repeat: " + repeat.name(),
-            List.of(ChatColor.GRAY + "Click to cycle: OFF → TRACK → QUEUE")));
+            repeatColor + "Repeat: " + repeatName,
+            List.of(
+                ChatColor.GRAY
+                    + (party != null
+                        ? "Click to cycle: OFF → ONE → ALL"
+                        : "Click to cycle: OFF → TRACK → QUEUE"))));
 
-    boolean shuffle = plugin.queues().isShuffle(player.getUniqueId());
     inv.setItem(
         23,
         item(
@@ -201,17 +213,20 @@ public final class NowPlayingMenu implements Listener {
 
     // --- Autoplay (24) ---
     if (plugin.recommendations() != null) {
-      boolean autoplay = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
+      boolean autoplay =
+          (party != null)
+              ? plugin.recommendations().isPartyAutoplayEnabled(party.getPartyId())
+              : plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
       inv.setItem(
           24,
           item(
               autoplay ? Material.LIME_DYE : Material.GRAY_DYE,
               (autoplay ? ChatColor.GREEN : ChatColor.GRAY)
-                  + "Autoplay: "
+                  + (party != null ? "Party Autoplay: " : "Autoplay: ")
                   + (autoplay ? "ON" : "OFF"),
               List.of(
                   ChatColor.GRAY + "Automatically play recommended music",
-                  ChatColor.GRAY + "when your queue is empty.",
+                  ChatColor.GRAY + "when the queue is empty.",
                   "",
                   autoplay
                       ? ChatColor.GREEN + "Click to disable"
@@ -362,33 +377,107 @@ public final class NowPlayingMenu implements Listener {
         refreshLater(top, player);
       }
       case 22 -> {
-        // Cycle repeat: OFF → TRACK → QUEUE → OFF
-        RepeatMode current = plugin.queues().getRepeatMode(player.getUniqueId());
-        RepeatMode next =
-            switch (current) {
-              case OFF -> RepeatMode.TRACK;
-              case TRACK -> RepeatMode.QUEUE;
-              case QUEUE -> RepeatMode.OFF;
-            };
-        plugin.queues().setRepeatMode(player.getUniqueId(), next);
-        player.sendMessage(ChatColor.GREEN + "Repeat mode: " + next.name());
+        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+        if (party != null) {
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can change repeat mode.");
+            return;
+          }
+          MusicParty.RepeatMode next =
+              switch (party.getRepeatMode()) {
+                case OFF -> MusicParty.RepeatMode.ONE;
+                case ONE -> MusicParty.RepeatMode.ALL;
+                case ALL -> MusicParty.RepeatMode.OFF;
+              };
+          party.setRepeatMode(next);
+          String repeatMsg =
+              ChatColor.LIGHT_PURPLE
+                  + "[Party] "
+                  + ChatColor.GREEN
+                  + player.getName()
+                  + " set repeat to "
+                  + ChatColor.WHITE
+                  + next.name()
+                  + ChatColor.GREEN
+                  + ".";
+          player.sendMessage(repeatMsg);
+          plugin.playback().broadcastToParty(party, repeatMsg, player.getUniqueId());
+        } else {
+          // Cycle repeat: OFF → TRACK → QUEUE → OFF
+          RepeatMode current = plugin.queues().getRepeatMode(player.getUniqueId());
+          RepeatMode next =
+              switch (current) {
+                case OFF -> RepeatMode.TRACK;
+                case TRACK -> RepeatMode.QUEUE;
+                case QUEUE -> RepeatMode.OFF;
+              };
+          plugin.queues().setRepeatMode(player.getUniqueId(), next);
+          player.sendMessage(ChatColor.GREEN + "Repeat mode: " + next.name());
+        }
         refreshLater(top, player);
       }
       case 23 -> {
-        boolean was = plugin.queues().isShuffle(player.getUniqueId());
-        plugin.queues().setShuffle(player.getUniqueId(), !was);
-        player.sendMessage(ChatColor.GREEN + "Shuffle: " + (!was ? "ON" : "OFF"));
+        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+        if (party != null) {
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can change shuffle.");
+            return;
+          }
+          boolean enabled = !party.isShuffle();
+          party.setShuffle(enabled);
+          String shuffleMsg =
+              ChatColor.LIGHT_PURPLE
+                  + "[Party] "
+                  + ChatColor.GREEN
+                  + player.getName()
+                  + (enabled ? " enabled shuffle." : " disabled shuffle.");
+          player.sendMessage(shuffleMsg);
+          plugin.playback().broadcastToParty(party, shuffleMsg, player.getUniqueId());
+        } else {
+          boolean was = plugin.queues().isShuffle(player.getUniqueId());
+          plugin.queues().setShuffle(player.getUniqueId(), !was);
+          player.sendMessage(ChatColor.GREEN + "Shuffle: " + (!was ? "ON" : "OFF"));
+        }
         refreshLater(top, player);
       }
       case 24 -> {
         if (plugin.recommendations() != null) {
-          boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
-          plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
-          player.sendMessage(
-              (!was ? ChatColor.GREEN + "✓ " : ChatColor.GRAY + "○ ")
-                  + ChatColor.WHITE
-                  + "Autoplay "
-                  + (!was ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+          MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+          if (party != null) {
+            if (!party.isOwner(player.getUniqueId())) {
+              player.sendMessage(
+                  ChatColor.RED + "Only the party owner can control party autoplay.");
+              return;
+            }
+            boolean was = plugin.recommendations().isPartyAutoplayEnabled(party.getPartyId());
+            boolean enable = !was;
+            plugin.recommendations().setPartyAutoplay(party.getPartyId(), enable);
+            player.sendMessage(
+                (enable ? ChatColor.GREEN + "✓ " : ChatColor.GRAY + "○ ")
+                    + ChatColor.WHITE
+                    + "Party autoplay "
+                    + (enable ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+            plugin
+                .playback()
+                .broadcastToParty(
+                    party,
+                    ChatColor.LIGHT_PURPLE
+                        + "[Party] "
+                        + ChatColor.WHITE
+                        + player.getName()
+                        + " "
+                        + (enable ? "enabled" : "disabled")
+                        + " party autoplay.",
+                    player.getUniqueId());
+          } else {
+            boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
+            plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
+            player.sendMessage(
+                (!was ? ChatColor.GREEN + "✓ " : ChatColor.GRAY + "○ ")
+                    + ChatColor.WHITE
+                    + "Autoplay "
+                    + (!was ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+          }
           refreshLater(top, player);
         }
       }
@@ -422,11 +511,12 @@ public final class NowPlayingMenu implements Listener {
             });
   }
 
-  private ChatColor repeatColor(RepeatMode mode) {
+  private ChatColor repeatColor(String mode) {
     return switch (mode) {
-      case OFF -> ChatColor.GRAY;
-      case TRACK -> ChatColor.YELLOW;
-      case QUEUE -> ChatColor.GREEN;
+      case "OFF" -> ChatColor.GRAY;
+      case "TRACK", "ONE" -> ChatColor.YELLOW;
+      case "QUEUE", "ALL" -> ChatColor.GREEN;
+      default -> ChatColor.GREEN;
     };
   }
 

@@ -1,5 +1,7 @@
 package dev.redbeastsam.vibesindev.audio;
 
+
+import dev.redbeastsam.vibesindev.VibesInDev;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -21,7 +23,7 @@ public final class MusicStreamBuffer {
 
     current = new StreamSession(streamId, totalBytes, title, artist);
 
-    System.out.println("[VibesInDev] Audio stream started: " + title);
+    VibesInDev.LOGGER.info("Audio stream started: " + title);
   }
 
   public static synchronized void append(
@@ -33,8 +35,7 @@ public final class MusicStreamBuffer {
     }
 
     if (sequence != session.nextSequence) {
-      System.err.println(
-          "[VibesInDev] Audio packet sequence error. Expected "
+      VibesInDev.LOGGER.error("Audio packet sequence error. Expected "
               + session.nextSequence
               + ", received "
               + sequence);
@@ -71,7 +72,7 @@ public final class MusicStreamBuffer {
       session.lock.notifyAll();
     }
 
-    System.out.println("[VibesInDev] Audio stream ended.");
+    VibesInDev.LOGGER.info("Audio stream ended.");
   }
 
   public static synchronized void stop(UUID streamId) {
@@ -84,7 +85,7 @@ public final class MusicStreamBuffer {
     session.close();
     current = null;
 
-    System.out.println("[VibesInDev] Audio stream stopped.");
+    VibesInDev.LOGGER.info("Audio stream stopped.");
   }
 
   /**
@@ -104,7 +105,7 @@ public final class MusicStreamBuffer {
     session.close();
     current = null;
 
-    System.out.println("[VibesInDev] Active audio stream cleared.");
+    VibesInDev.LOGGER.info("Active audio stream cleared.");
   }
 
   public static synchronized StreamInputStream openInputStream() {

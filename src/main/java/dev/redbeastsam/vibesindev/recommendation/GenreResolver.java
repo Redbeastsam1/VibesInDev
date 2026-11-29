@@ -187,31 +187,36 @@ public class GenreResolver {
       return CompletableFuture.completedFuture(0);
     }
 
-    return CompletableFuture.supplyAsync(
-        () -> {
-          int warmed = 0;
-          for (String artist : missing) {
-            try {
-              List<String> genres = genresFor(artist).join();
-              if (genres != null && !genres.isEmpty()) {
-                warmed++;
+    List<CompletableFuture<List<String>>> futures = new ArrayList<>(missing.size());
+    for (String artist : missing) {
+      futures.add(genresFor(artist).exceptionally(ex -> Collections.emptyList()));
+    }
+
+    return CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]))
+        .thenApply(
+            ignored -> {
+              int warmed = 0;
+              for (CompletableFuture<List<String>> fut : futures) {
+                try {
+                  List<String> genres = fut.getNow(Collections.emptyList());
+                  if (genres != null && !genres.isEmpty()) {
+                    warmed++;
+                  }
+                } catch (Exception ignoredEx) {
+                }
               }
-            } catch (Exception ignored) {
-            }
-          }
-          if (plugin != null) {
-            plugin
-                .getLogger()
-                .fine(
-                    "[VibesInDev] Background genre warmer topped up "
-                        + warmed
-                        + " / "
-                        + missing.size()
-                        + " artists.");
-          }
-          return warmed;
-        },
-        executor);
+              if (plugin != null) {
+                plugin
+                    .getLogger()
+                    .fine(
+                        "[VibesInDev] Background genre warmer topped up "
+                            + warmed
+                            + " / "
+                            + missing.size()
+                            + " artists.");
+              }
+              return warmed;
+            });
   }
 
   private CompletableFuture<List<String>> resolveLadderAsync(String artistNorm) {
@@ -356,15 +361,9 @@ public class GenreResolver {
     }
     if (uniqueNorms.isEmpty()) return;
 
-    executor.execute(
-        () -> {
-          for (String norm : uniqueNorms) {
-            try {
-              genresFor(norm).join();
-            } catch (Exception ignored) {
-            }
-          }
-        });
+    for (String norm : uniqueNorms) {
+      genresFor(norm);
+    }
   }
 
   public void clearMemoryCache() {

@@ -90,4 +90,37 @@ public class GenreWarmerTest {
     int countSecond = resolver.warmTopArtists(profile, 50).join();
     assertEquals(0, countSecond);
   }
+
+  @Test
+  @DisplayName("warmTopArtists does not deadlock on a single-threaded executor")
+  void testWarmTopArtistsSingleThreadNoDeadlock() throws Exception {
+    java.util.concurrent.ExecutorService singleThread =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      GenreResolver resolver = new GenreResolver(null, null, singleThread);
+      resolver.setSpotifyLookupOverride(
+          artist ->
+              CompletableFuture.supplyAsync(
+                  () -> List.of("electronic"), singleThread));
+
+      UUID uuid = UUID.randomUUID();
+      PlayerTasteProfile profile = new PlayerTasteProfile(uuid);
+      long now = System.currentTimeMillis();
+      profile.restoreFromSnapshot(
+          Map.of("artist1", 0.9, "artist2", 0.8),
+          Collections.emptyMap(),
+          null,
+          null,
+          Collections.emptyMap(),
+          Collections.emptyMap(),
+          now,
+          Map.of("artist1", now, "artist2", now));
+
+      int warmed =
+          resolver.warmTopArtists(profile, 10).get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertEquals(2, warmed);
+    } finally {
+      singleThread.shutdownNow();
+    }
+  }
 }

@@ -69,9 +69,10 @@ public final class MusicMenu implements Listener {
     Track track = resolveCurrentTrack(session, party);
     boolean playing =
         (party != null)
-            ? (party.getCurrentTrack() != null && !party.isPaused())
+            ? (party.getCurrentTrack() != null)
             : (session != null
                 && (session.getState() == PlaybackState.PLAYING
+                    || session.getState() == PlaybackState.PAUSED
                     || session.getState() == PlaybackState.PREPARING)
                 && plugin.network().isPlaying(player));
     boolean paused = (party != null) ? party.isPaused() : plugin.network().isPaused(player);
@@ -165,7 +166,10 @@ public final class MusicMenu implements Listener {
 
     // Autoplay indicator/toggle (Slot 20)
     if (plugin.recommendations() != null) {
-      boolean autoplay = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
+      boolean autoplay =
+          (party != null)
+              ? plugin.recommendations().isPartyAutoplayEnabled(party.getPartyId())
+              : plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
       inv.setItem(
           SLOT_AUTOPLAY,
           item(
@@ -173,7 +177,7 @@ public final class MusicMenu implements Listener {
               (autoplay ? ChatColor.GREEN : ChatColor.GRAY)
                   + ""
                   + ChatColor.BOLD
-                  + "Autoplay: "
+                  + (party != null ? "Party Autoplay: " : "Autoplay: ")
                   + (autoplay ? "ON" : "OFF"),
               List.of(
                   ChatColor.GRAY + "Continuous music recommendations",
@@ -277,13 +281,42 @@ public final class MusicMenu implements Listener {
       case SLOT_PLAYLISTS -> plugin.playlistsMenu().open(player);
       case SLOT_AUTOPLAY -> {
         if (plugin.recommendations() != null) {
-          boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
-          plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
-          player.sendMessage(
-              (!was ? ChatColor.GREEN + "\u2713 " : ChatColor.GRAY + "\u25cb ")
-                  + ChatColor.WHITE
-                  + "Autoplay "
-                  + (!was ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+          MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+          if (party != null) {
+            if (!party.isOwner(player.getUniqueId())) {
+              player.sendMessage(
+                  ChatColor.RED + "Only the party owner can control party autoplay.");
+              return;
+            }
+            boolean was = plugin.recommendations().isPartyAutoplayEnabled(party.getPartyId());
+            boolean enable = !was;
+            plugin.recommendations().setPartyAutoplay(party.getPartyId(), enable);
+            player.sendMessage(
+                (enable ? ChatColor.GREEN + "\u2713 " : ChatColor.GRAY + "\u25cb ")
+                    + ChatColor.WHITE
+                    + "Party autoplay "
+                    + (enable ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+            plugin
+                .playback()
+                .broadcastToParty(
+                    party,
+                    ChatColor.LIGHT_PURPLE
+                        + "[Party] "
+                        + ChatColor.WHITE
+                        + player.getName()
+                        + " "
+                        + (enable ? "enabled" : "disabled")
+                        + " party autoplay.",
+                    player.getUniqueId());
+          } else {
+            boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
+            plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
+            player.sendMessage(
+                (!was ? ChatColor.GREEN + "\u2713 " : ChatColor.GRAY + "\u25cb ")
+                    + ChatColor.WHITE
+                    + "Autoplay "
+                    + (!was ? ChatColor.GREEN + "enabled." : ChatColor.GRAY + "disabled."));
+          }
           refreshLater(top, player);
         }
       }

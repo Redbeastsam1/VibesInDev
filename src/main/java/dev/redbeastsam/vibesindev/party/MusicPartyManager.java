@@ -141,7 +141,7 @@ public final class MusicPartyManager {
     playerParties.put(player, party);
 
     org.bukkit.entity.Player onlinePlayer = plugin.getServer().getPlayer(player);
-    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+    if (onlinePlayer != null && onlinePlayer.isOnline() && plugin.playback() != null) {
       plugin.playback().syncNewPartyMember(onlinePlayer, party);
     }
 
@@ -183,22 +183,39 @@ public final class MusicPartyManager {
   // ACCEPT INVITATION
   // ============================================================
 
+  public enum AcceptInvitationResult {
+    SUCCESS,
+    NO_INVITATION,
+    EXPIRED,
+    PARTY_DISBANDED
+  }
+
   public boolean acceptInvitation(UUID player) {
+    return acceptInvitationDetailed(player) == AcceptInvitationResult.SUCCESS;
+  }
+
+  public AcceptInvitationResult acceptInvitationDetailed(UUID player) {
     if (player == null) {
-      return false;
+      return AcceptInvitationResult.NO_INVITATION;
     }
 
     PartyInvitation invitation = invitations.remove(player);
 
     if (invitation == null) {
-      return false;
+      return AcceptInvitationResult.NO_INVITATION;
     }
 
     if (invitation.expiresAt() < System.currentTimeMillis()) {
-      return false;
+      return AcceptInvitationResult.EXPIRED;
     }
 
-    return joinParty(player, invitation.partyId());
+    if (parties.get(invitation.partyId()) == null) {
+      return AcceptInvitationResult.PARTY_DISBANDED;
+    }
+
+    return joinParty(player, invitation.partyId())
+        ? AcceptInvitationResult.SUCCESS
+        : AcceptInvitationResult.PARTY_DISBANDED;
   }
 
   // ============================================================
@@ -253,6 +270,7 @@ public final class MusicPartyManager {
     if (memTask != null) memTask.cancel();
 
     party.removeMember(player);
+    lastKnownParties.remove(player);
 
     UUID newOwner = null;
 
@@ -262,7 +280,7 @@ public final class MusicPartyManager {
     }
 
     if (party.isEmpty()) {
-      parties.remove(party.getPartyId());
+      cleanupDisbandedParty(party);
     }
 
     return new PartyLeaveResult(party, player, wasOwner, newOwner, false);
@@ -283,24 +301,38 @@ public final class MusicPartyManager {
       return false;
     }
 
-    BukkitTask task = ownerGraceTasks.remove(party.getPartyId());
-    if (task != null) task.cancel();
+    cleanupDisbandedParty(party);
 
-    parties.remove(party.getPartyId());
+    return true;
+  }
+
+  private void cleanupDisbandedParty(MusicParty party) {
+    UUID partyId = party.getPartyId();
+    BukkitTask ownerTask = ownerGraceTasks.remove(partyId);
+    if (ownerTask != null) ownerTask.cancel();
+
+    parties.remove(partyId);
 
     for (UUID member : party.getMembers()) {
       playerParties.remove(member);
+      BukkitTask memberTask = memberGraceTasks.remove(member);
+      if (memberTask != null) memberTask.cancel();
     }
 
+    lastKnownParties.entrySet().removeIf(entry -> partyId.equals(entry.getValue()));
+
     party.clearQueue();
-
     party.clearHistory();
-
     party.clearCurrentTrack();
-
     party.setPaused(false);
+    party.setAutoPaused(false);
 
-    return true;
+    if (plugin.playback() != null) {
+      plugin.playback().onPartyDisband(partyId);
+    }
+    if (plugin.recommendations() != null) {
+      plugin.recommendations().onPartyDisband(partyId);
+    }
   }
 
   // ============================================================
@@ -325,9 +357,12 @@ public final class MusicPartyManager {
 
     playerParties.remove(player);
     invitations.remove(player);
+    lastKnownParties.remove(player);
+    BukkitTask memberTask = memberGraceTasks.remove(player);
+    if (memberTask != null) memberTask.cancel();
 
     if (party.isEmpty()) {
-      parties.remove(party.getPartyId());
+      cleanupDisbandedParty(party);
     }
 
     return true;

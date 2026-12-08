@@ -1,5 +1,6 @@
 package dev.redbeastsam.vibesindev.recommendation;
 
+import com.google.gson.Gson;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.model.Track;
@@ -24,6 +25,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
+import org.bukkit.configuration.file.FileConfiguration;
 
 /**
  * Intelligent recommendation engine that simulates Spotify's actual recommendation algorithm.
@@ -41,6 +43,7 @@ import java.util.regex.Pattern;
 @SuppressWarnings("null")
 public final class RecommendationEngine {
   private static final Random RANDOM = new Random();
+  private static final Gson GSON = new Gson();
   private static final AtomicInteger THREAD_COUNTER = new AtomicInteger();
   private final VibesInDevPlugin plugin;
   private final GenreResolver genreResolver;
@@ -53,13 +56,18 @@ public final class RecommendationEngine {
   public RecommendationEngine(VibesInDevPlugin plugin, GenreResolver genreResolver) {
     this.plugin = plugin;
     this.genreResolver = genreResolver != null ? genreResolver : new GenreResolver(plugin);
+    FileConfiguration cfg = config();
+    int executorThreads =
+        Math.max(1, configInt(cfg, "recommendations.provider-executors.threads", 4));
+    int executorQueueCapacity =
+        Math.max(1, configInt(cfg, "recommendations.provider-executors.queue-capacity", 32));
     this.providerExecutor =
         new ThreadPoolExecutor(
-            2,
-            8,
+            executorThreads,
+            executorThreads,
             60L,
             TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(32),
+            new LinkedBlockingQueue<>(executorQueueCapacity),
             r -> {
               Thread t =
                   new Thread(r, "VibesMusic-RecProvider-" + THREAD_COUNTER.incrementAndGet());
@@ -67,18 +75,12 @@ public final class RecommendationEngine {
               return t;
             },
             new ThreadPoolExecutor.CallerRunsPolicy());
-    boolean shadow =
-        (plugin != null && plugin.getConfig() != null)
-            ? plugin.getConfig().getBoolean("recommendations.ranker.shadow", true)
-            : true;
-    double alpha =
-        (plugin != null && plugin.getConfig() != null)
-            ? plugin.getConfig().getDouble("recommendations.ranker.blend-alpha", 0.5)
-            : 0.5;
+    boolean shadow = configBoolean(cfg, "recommendations.ranker.shadow", true);
+    double alpha = configDouble(cfg, "recommendations.ranker.blend-alpha", 0.5);
     this.learnedRanker = new LearnedRanker(shadow, alpha);
 
-    if (plugin != null && plugin.getConfig() != null) {
-      String weightsPath = plugin.getConfig().getString("recommendations.ranker.weights-file", "");
+    if (cfg != null) {
+      String weightsPath = cfg.getString("recommendations.ranker.weights-file", "");
       if (weightsPath != null && !weightsPath.isBlank()) {
         java.io.File wFile = new java.io.File(weightsPath);
         if (!wFile.isAbsolute() && plugin.getDataFolder() != null) {
@@ -87,6 +89,159 @@ public final class RecommendationEngine {
         this.learnedRanker.loadFromFile(wFile);
       }
     }
+  }
+
+  private FileConfiguration config() {
+    return plugin != null ? plugin.getConfig() : null;
+  }
+
+  private static boolean configBoolean(
+      FileConfiguration cfg, String key, boolean defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(key)) return cfg.getBoolean(key, defaultValue);
+    boolean val = cfg.getBoolean(key, defaultValue);
+    if (val != defaultValue && cfg.getBoolean("__vibes_cfg_probe__", defaultValue) != defaultValue) {
+      return defaultValue;
+    }
+    return val;
+  }
+
+  private static int configInt(FileConfiguration cfg, String key, int defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(key)) return cfg.getInt(key, defaultValue);
+    int val = cfg.getInt(key, defaultValue);
+    if (val == 0 && defaultValue != 0 && cfg.getInt("__vibes_cfg_probe__", defaultValue) == 0) {
+      return defaultValue;
+    }
+    return val;
+  }
+
+  private static long configLong(FileConfiguration cfg, String key, long defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(key)) return cfg.getLong(key, defaultValue);
+    long val = cfg.getLong(key, defaultValue);
+    if (val == 0L && defaultValue != 0L && cfg.getLong("__vibes_cfg_probe__", defaultValue) == 0L) {
+      return defaultValue;
+    }
+    return val;
+  }
+
+  private static double configDouble(FileConfiguration cfg, String key, double defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(key)) return cfg.getDouble(key, defaultValue);
+    double val = cfg.getDouble(key, defaultValue);
+    if (Double.compare(val, 0.0) == 0
+        && Double.compare(defaultValue, 0.0) != 0
+        && Double.compare(cfg.getDouble("__vibes_cfg_probe__", defaultValue), 0.0) == 0) {
+      return defaultValue;
+    }
+    return val;
+  }
+
+  private static double configDoubleWithFallback(
+      FileConfiguration cfg, String primaryKey, String fallbackKey, double defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(primaryKey)) return cfg.getDouble(primaryKey, defaultValue);
+    if (cfg.contains(fallbackKey)) return cfg.getDouble(fallbackKey, defaultValue);
+    double primaryVal = configDouble(cfg, primaryKey, defaultValue);
+    if (Double.compare(primaryVal, defaultValue) != 0) {
+      return primaryVal;
+    }
+    return configDouble(cfg, fallbackKey, defaultValue);
+  }
+
+  private static int configIntWithFallback(
+      FileConfiguration cfg, String primaryKey, String fallbackKey, int defaultValue) {
+    if (cfg == null) return defaultValue;
+    if (cfg.contains(primaryKey)) return cfg.getInt(primaryKey, defaultValue);
+    if (cfg.contains(fallbackKey)) return cfg.getInt(fallbackKey, defaultValue);
+    int primaryVal = configInt(cfg, primaryKey, defaultValue);
+    if (primaryVal != defaultValue) {
+      return primaryVal;
+    }
+    return configInt(cfg, fallbackKey, defaultValue);
+  }
+
+  private static int computeRelaxationMaxLevel(FileConfiguration cfg) {
+    if (!configBoolean(cfg, "recommendations.relaxation.enabled", true)) {
+      return 0;
+    }
+    int maxLevel = configInt(cfg, "recommendations.relaxation.max-level", 4);
+    return Math.max(0, Math.min(4, maxLevel));
+  }
+
+  private List<RecommendationCandidate> capCandidatePool(List<RecommendationCandidate> candidates) {
+    if (candidates == null || candidates.isEmpty()) {
+      return candidates;
+    }
+    int maxTotal =
+        Math.max(1, configInt(config(), "recommendations.candidate-pool.max-total", 120));
+    if (candidates.size() <= maxTotal) {
+      return candidates;
+    }
+    Map<RecommendationCandidate.Source, List<RecommendationCandidate>> bySource =
+        new LinkedHashMap<>();
+    for (RecommendationCandidate c : candidates) {
+      if (c == null) continue;
+      bySource.computeIfAbsent(c.source(), k -> new ArrayList<>()).add(c);
+    }
+    List<RecommendationCandidate> capped = new ArrayList<>(maxTotal);
+    int idx = 0;
+    while (capped.size() < maxTotal) {
+      boolean addedAny = false;
+      for (List<RecommendationCandidate> bucket : bySource.values()) {
+        if (idx < bucket.size()) {
+          capped.add(bucket.get(idx));
+          addedAny = true;
+          if (capped.size() >= maxTotal) {
+            break;
+          }
+        }
+      }
+      if (!addedAny) {
+        break;
+      }
+      idx++;
+    }
+    return capped;
+  }
+
+  private static List<Track> extractLastFive(PlayerTasteProfile profile) {
+    List<Track> lastFive = new ArrayList<>();
+    if (profile != null && profile.getFatigueHistory() != null) {
+      List<PlayerTasteProfile.FatigueEntry> fList = new ArrayList<>(profile.getFatigueHistory());
+      int start = Math.max(0, fList.size() - 5);
+      for (int i = start; i < fList.size(); i++) {
+        PlayerTasteProfile.FatigueEntry fe = fList.get(i);
+        lastFive.add(new Track(fe.trackId(), fe.title(), fe.artist(), 0, ""));
+      }
+    }
+    return lastFive;
+  }
+
+  private Map<String, List<String>> buildArtistGenreMap(
+      List<RecommendationCandidate> scored, List<Track> lastFive) {
+    Map<String, List<String>> artistGenreMap = new HashMap<>();
+    if (genreResolver == null) {
+      return artistGenreMap;
+    }
+    if (scored != null) {
+      for (RecommendationCandidate c : scored) {
+        if (c != null && c.track() != null && c.track().artist() != null) {
+          String normA = ArtistNames.normalize(c.track().artist());
+          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(c.track().artist()));
+        }
+      }
+    }
+    if (lastFive != null) {
+      for (Track t : lastFive) {
+        if (t != null && t.artist() != null) {
+          String normA = ArtistNames.normalize(t.artist());
+          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(t.artist()));
+        }
+      }
+    }
+    return artistGenreMap;
   }
 
   private final LearnedRanker learnedRanker;
@@ -238,12 +393,18 @@ public final class RecommendationEngine {
       PlayerTasteProfile profile,
       SessionContext sessionContext,
       MinecraftContextSampler.ContextSnapshot contextSnapshot) {
+    FileConfiguration cfg = config();
+    long streamTimeoutMs =
+        Math.max(100L, configLong(cfg, "recommendations.stream-timeout-ms", 3000L));
+    long totalTimeoutMs =
+        Math.max(100L, configLong(cfg, "recommendations.total-timeout-ms", 6000L));
+
     List<CompletableFuture<List<RecommendationCandidate>>> guardedFutures = new ArrayList<>();
     if (streamFutures != null) {
       for (CompletableFuture<List<RecommendationCandidate>> f : streamFutures) {
         if (f != null) {
           guardedFutures.add(
-              f.completeOnTimeout(Collections.emptyList(), 3000L, TimeUnit.MILLISECONDS)
+              f.completeOnTimeout(Collections.emptyList(), streamTimeoutMs, TimeUnit.MILLISECONDS)
                   .exceptionally(err -> Collections.emptyList()));
         }
       }
@@ -251,7 +412,7 @@ public final class RecommendationEngine {
 
     CompletableFuture<Void> allGather =
         CompletableFuture.allOf(guardedFutures.toArray(new CompletableFuture<?>[0]))
-            .completeOnTimeout(null, 6000L, TimeUnit.MILLISECONDS);
+            .completeOnTimeout(null, totalTimeoutMs, TimeUnit.MILLISECONDS);
 
     return allGather
         .thenApply(
@@ -266,7 +427,7 @@ public final class RecommendationEngine {
                 } catch (Exception ignoredErr) {
                 }
               }
-              return allCandidates;
+              return capCandidatePool(allCandidates);
             })
         .thenCompose(
             candidates -> {
@@ -491,9 +652,11 @@ public final class RecommendationEngine {
                 }
               }
 
-              // Shuffle and cap at ~15 candidates
+              // Shuffle and cap at configured familiar-cap (default 15)
               Collections.shuffle(eligible);
-              int limit = Math.min(15, eligible.size());
+              int familiarCap =
+                  Math.max(0, configInt(config(), "recommendations.candidate-pool.familiar-cap", 15));
+              int limit = Math.min(familiarCap, eligible.size());
               for (int i = 0; i < limit; i++) {
                 Track t = eligible.get(i);
                 candidates.add(
@@ -588,14 +751,16 @@ public final class RecommendationEngine {
           && plugin.spotify() != null
           && plugin.spotify().isConfigured()
           && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.GENRE_SEARCH)) {
-        double temp =
-            (plugin.getConfig() != null)
-                ? plugin.getConfig().getDouble("recommendations.genre-sample-temperature", 1.0)
-                : 1.0;
+        FileConfiguration cfg = config();
+        double temp = configDouble(cfg, "recommendations.genre-sample-temperature", 1.0);
         int perGenreLimit =
-            (plugin.getConfig() != null)
-                ? plugin.getConfig().getInt("recommendations.per-genre-limit", 12)
-                : 12;
+            Math.max(
+                1,
+                configIntWithFallback(
+                    cfg,
+                    "recommendations.candidate-pool.per-genre-limit",
+                    "recommendations.per-genre-limit",
+                    12));
 
         List<String> sampledGenres = sampleGenres(profile.getGenreDistribution(), 3, temp, RANDOM);
 
@@ -717,34 +882,20 @@ public final class RecommendationEngine {
             return Collections.emptyList();
           }
 
-          int minEligible =
-              plugin.getConfig() != null
-                  ? plugin.getConfig().getInt("recommendations.min-eligible", 3)
-                  : 3;
-          int baseCooldownTracks =
-              plugin.getConfig() != null
-                  ? plugin.getConfig().getInt("recommendations.cooldown-tracks", 20)
-                  : 20;
-          long baseCooldownMs =
-              (plugin.getConfig() != null
-                      ? plugin.getConfig().getLong("recommendations.cooldown-minutes", 45)
-                      : 45)
-                  * 60_000L;
-          long baseMinDur =
-              plugin.getConfig() != null
-                  ? plugin.getConfig().getLong("recommendations.min-duration-seconds", 60)
-                  : 60;
+          FileConfiguration cfg = config();
+          int minEligible = configInt(cfg, "recommendations.min-eligible", 3);
+          int baseCooldownTracks = configInt(cfg, "recommendations.cooldown-tracks", 20);
+          long baseCooldownMs = configLong(cfg, "recommendations.cooldown-minutes", 45) * 60_000L;
+          long baseMinDur = configLong(cfg, "recommendations.min-duration-seconds", 60);
           if (baseMinDur <= 0) baseMinDur = 60;
-          long baseMaxDur =
-              plugin.getConfig() != null
-                  ? plugin.getConfig().getLong("recommendations.max-duration-seconds", 600)
-                  : 600;
+          long baseMaxDur = configLong(cfg, "recommendations.max-duration-seconds", 600);
           if (baseMaxDur <= 0) baseMaxDur = 600;
+          int relaxationMaxLevel = computeRelaxationMaxLevel(cfg);
 
           List<Track> chosen = Collections.emptyList();
           int chosenLevel = 0;
 
-          for (int level = 0; level <= 4; level++) {
+          for (int level = 0; level <= relaxationMaxLevel; level++) {
             int curCooldownTracks = baseCooldownTracks;
             long curCooldownMs = baseCooldownMs;
             long curMinDur = baseMinDur;
@@ -754,13 +905,13 @@ public final class RecommendationEngine {
               curCooldownMs = baseCooldownMs / 2;
             } else if (level == 2) {
               curCooldownTracks = Math.min(10, baseCooldownTracks);
-              curCooldownMs = 15 * 60_000L;
+              curCooldownMs = Math.min(baseCooldownMs, 15 * 60_000L);
             } else if (level == 3) {
-              curCooldownTracks = Math.min(10, baseCooldownTracks);
-              curCooldownMs = 15 * 60_000L;
+              curCooldownTracks = Math.min(5, baseCooldownTracks);
+              curCooldownMs = Math.min(baseCooldownMs, 5 * 60_000L);
             } else if (level == 4) {
-              curCooldownTracks = Math.min(10, baseCooldownTracks);
-              curCooldownMs = 15 * 60_000L;
+              curCooldownTracks = Math.min(5, baseCooldownTracks);
+              curCooldownMs = Math.min(baseCooldownMs, 5 * 60_000L);
               curMinDur = (long) (baseMinDur * 0.5);
               curMaxDur = (long) (baseMaxDur * 1.5);
             }
@@ -933,23 +1084,49 @@ public final class RecommendationEngine {
       boolean isLikedOrSaved,
       boolean isPreviouslyCompleted,
       boolean isSpotifyTopOrRecent) {
+    return calculateFamiliarity(
+        candidate,
+        artistAffinity,
+        genreCosine,
+        isLikedOrSaved,
+        isPreviouslyCompleted,
+        isSpotifyTopOrRecent,
+        1.00,
+        0.90,
+        0.80,
+        0.70,
+        0.40);
+  }
+
+  public static double calculateFamiliarity(
+      RecommendationCandidate candidate,
+      double artistAffinity,
+      double genreCosine,
+      boolean isLikedOrSaved,
+      boolean isPreviouslyCompleted,
+      boolean isSpotifyTopOrRecent,
+      double likedScore,
+      double completedScore,
+      double spotifyTopScore,
+      double frequentArtistScore,
+      double familiarGenreScore) {
     if (isLikedOrSaved) {
-      return 1.0;
+      return likedScore;
     }
     if (candidate != null && candidate.source() == RecommendationCandidate.Source.FAMILIAR) {
-      return 1.0;
+      return likedScore;
     }
     if (isPreviouslyCompleted) {
-      return 0.9;
+      return completedScore;
     }
     if (isSpotifyTopOrRecent) {
-      return 0.8;
+      return spotifyTopScore;
     }
     if (artistAffinity >= 0.5) {
-      return 0.7;
+      return frequentArtistScore;
     }
     if (genreCosine >= 0.20) {
-      return 0.4;
+      return familiarGenreScore;
     }
     return 0.0;
   }
@@ -1032,6 +1209,42 @@ public final class RecommendationEngine {
       double monopolyMultiplier,
       boolean cachedLocally,
       double cacheBonus) {
+    return calculateCandidateScore(
+        genreCosine,
+        hasGenre,
+        artistAffinity,
+        continuity,
+        familiarity,
+        quality,
+        novelty,
+        recentRelease,
+        hasRecentRelease,
+        weights,
+        minFeatureCoverage,
+        monopolyMultiplier,
+        cachedLocally,
+        cacheBonus,
+        2,
+        0.85);
+  }
+
+  public static double calculateCandidateScore(
+      double genreCosine,
+      boolean hasGenre,
+      double artistAffinity,
+      double continuity,
+      double familiarity,
+      double quality,
+      double novelty,
+      double recentRelease,
+      boolean hasRecentRelease,
+      double[] weights,
+      double minFeatureCoverage,
+      double monopolyMultiplier,
+      boolean cachedLocally,
+      double cacheBonus,
+      int minFeatures,
+      double confidenceFloor) {
     if (weights == null || weights.length < 6) {
       weights = new double[] {0.30, 0.20, 0.25, 0.05, 0.10, 0.10};
     }
@@ -1081,12 +1294,13 @@ public final class RecommendationEngine {
     if (totalConfiguredWeight <= 0.0) totalConfiguredWeight = 1.0;
     double featureCoverage = availableWeight / totalConfiguredWeight;
 
-    if (availableCount < 2 || featureCoverage < minFeatureCoverage) {
+    if (availableCount < Math.max(0, minFeatures) || featureCoverage < minFeatureCoverage) {
       return -1.0; // INSUFFICIENT_FEATURES
     }
 
     double baseScore = availableWeight > 0.0 ? (weightedSum / availableWeight) : 0.0;
-    double confidence = 0.85 + (0.15 * featureCoverage);
+    double clampedFloor = Math.max(0.0, Math.min(1.0, confidenceFloor));
+    double confidence = clampedFloor + ((1.0 - clampedFloor) * featureCoverage);
     double score = baseScore * confidence;
     score *= monopolyMultiplier;
     if (cachedLocally) {
@@ -1234,8 +1448,13 @@ public final class RecommendationEngine {
     if (candidates == null || candidates.isEmpty()) {
       return Collections.emptyList();
     }
+    candidates = capCandidatePool(candidates);
+    if (candidates.isEmpty()) {
+      return Collections.emptyList();
+    }
     long startTime = System.currentTimeMillis();
     Random rng = (random != null) ? random : RANDOM;
+    FileConfiguration cfg = config();
 
     // Background warm candidate genres so future scoring passes hit cache
     if (genreResolver != null) {
@@ -1248,60 +1467,42 @@ public final class RecommendationEngine {
       genreResolver.warmCandidateGenres(artists);
     }
 
-    int minEligible =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getInt("recommendations.min-eligible", 3)
-            : 3;
-    int baseCooldownTracks =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getInt("recommendations.cooldown-tracks", 20)
-            : 20;
-    long baseCooldownMs =
-        (plugin != null && plugin.getConfig() != null
-                ? plugin.getConfig().getLong("recommendations.cooldown-minutes", 45)
-                : 45)
-            * 60_000L;
-    long baseMinDur =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getLong("recommendations.min-duration-seconds", 60)
-            : 60;
+    int minEligible = configInt(cfg, "recommendations.min-eligible", 3);
+    int baseCooldownTracks = configInt(cfg, "recommendations.cooldown-tracks", 20);
+    long baseCooldownMs = configLong(cfg, "recommendations.cooldown-minutes", 45) * 60_000L;
+    long baseMinDur = configLong(cfg, "recommendations.min-duration-seconds", 60);
     if (baseMinDur <= 0) baseMinDur = 60;
-    long baseMaxDur =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getLong("recommendations.max-duration-seconds", 600)
-            : 600;
+    long baseMaxDur = configLong(cfg, "recommendations.max-duration-seconds", 600);
     if (baseMaxDur <= 0) baseMaxDur = 600;
-    double cacheBonusValue =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.cache-bonus", 0.02)
-            : 0.02;
+    double cacheBonusValue = configDouble(cfg, "recommendations.cache-bonus", 0.02);
     double exploreMinContinuity =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.explore-min-continuity", 0.45)
-            : 0.45;
+        configDouble(cfg, "recommendations.explore-min-continuity", 0.45);
     double minFeatureCoverage =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.min-feature-coverage", 0.35)
-            : 0.35;
+        configDoubleWithFallback(
+            cfg,
+            "recommendations.feature-coverage.min-weight-coverage",
+            "recommendations.min-feature-coverage",
+            0.35);
+    int minFeatures =
+        Math.max(0, configInt(cfg, "recommendations.feature-coverage.min-features", 2));
+    double confidenceFloor =
+        Math.max(
+            0.0,
+            Math.min(
+                1.0, configDouble(cfg, "recommendations.feature-coverage.confidence-floor", 0.85)));
+    int relaxationMaxLevel = computeRelaxationMaxLevel(cfg);
+    double famLiked = configDouble(cfg, "recommendations.familiarity.liked-track", 1.00);
+    double famCompleted = configDouble(cfg, "recommendations.familiarity.completed-track", 0.90);
+    double famSpotify = configDouble(cfg, "recommendations.familiarity.spotify-top-track", 0.80);
+    double famArtist = configDouble(cfg, "recommendations.familiarity.frequent-artist", 0.70);
+    double famGenre = configDouble(cfg, "recommendations.familiarity.familiar-genre", 0.40);
 
     // Sample mode
-    double wFam =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.modes.familiar", 0.30)
-            : 0.30;
-    double wSim =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.modes.similar", 0.50)
-            : 0.50;
-    double wExp =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.modes.explore", 0.20)
-            : 0.20;
+    double wFam = configDouble(cfg, "recommendations.modes.familiar", 0.30);
+    double wSim = configDouble(cfg, "recommendations.modes.similar", 0.50);
+    double wExp = configDouble(cfg, "recommendations.modes.explore", 0.20);
 
-    boolean adaptiveExplore =
-        plugin != null
-            && plugin.getConfig() != null
-            && plugin.getConfig().getBoolean("recommendations.exploration.adaptive", false);
+    boolean adaptiveExplore = configBoolean(cfg, "recommendations.exploration.adaptive", false);
     if (adaptiveExplore && profile != null) {
       double adaptedExp = profile.getExploreRatio();
       if (adaptedExp > 0.0) {
@@ -1375,7 +1576,7 @@ public final class RecommendationEngine {
     int chosenLevel = 0;
     Map<String, Integer> rejectionCounts = new ConcurrentHashMap<>();
 
-    for (int level = 0; level <= 4; level++) {
+    for (int level = 0; level <= relaxationMaxLevel; level++) {
       int curCooldownTracks = baseCooldownTracks;
       long curCooldownMs = baseCooldownMs;
       boolean ignoreMonopoly = false;
@@ -1386,14 +1587,14 @@ public final class RecommendationEngine {
         curCooldownMs = baseCooldownMs / 2;
       } else if (level == 2) {
         curCooldownTracks = Math.min(10, baseCooldownTracks);
-        curCooldownMs = 15 * 60_000L;
+        curCooldownMs = Math.min(baseCooldownMs, 15 * 60_000L);
       } else if (level == 3) {
-        curCooldownTracks = Math.min(10, baseCooldownTracks);
-        curCooldownMs = 15 * 60_000L;
+        curCooldownTracks = Math.min(5, baseCooldownTracks);
+        curCooldownMs = Math.min(baseCooldownMs, 5 * 60_000L);
         ignoreMonopoly = true;
       } else if (level == 4) {
-        curCooldownTracks = Math.min(10, baseCooldownTracks);
-        curCooldownMs = 15 * 60_000L;
+        curCooldownTracks = Math.min(5, baseCooldownTracks);
+        curCooldownMs = Math.min(baseCooldownMs, 5 * 60_000L);
         ignoreMonopoly = true;
         curMinDur = (long) (baseMinDur * 0.5);
         curMaxDur = (long) (baseMaxDur * 1.5);
@@ -1481,7 +1682,18 @@ public final class RecommendationEngine {
             (t.id() != null && completedKeys.contains(t.id()))
                 || (!compKey.isEmpty() && completedKeys.contains(compKey));
         double familiarity =
-            calculateFamiliarity(c, artistAffinity, genreCosine, isLiked, isCompleted, isSpotify);
+            calculateFamiliarity(
+                c,
+                artistAffinity,
+                genreCosine,
+                isLiked,
+                isCompleted,
+                isSpotify,
+                famLiked,
+                famCompleted,
+                famSpotify,
+                famArtist,
+                famGenre);
 
         // Quality
         double quality =
@@ -1552,7 +1764,6 @@ public final class RecommendationEngine {
     fallbacks.put("FAMILIAR", !familiarPool.isEmpty() ? "FAMILIAR" : "SIMILAR");
     fallbacks.put("SIMILAR", "SIMILAR");
     fallbacks.put("EXPLORE", (allowExplore && !explorePool.isEmpty()) ? "EXPLORE" : "SIMILAR");
-    String modeFallbacksJson = new com.google.gson.Gson().toJson(fallbacks);
 
     List<CandidateEvaluation> activePool;
     if (effectiveMode == RecommendationMode.FAMILIAR) {
@@ -1590,7 +1801,25 @@ public final class RecommendationEngine {
       effectiveModeProbability = 1.0;
     }
 
-    double[] weights = getModeWeights(effectiveMode, plugin != null ? plugin.getConfig() : null);
+    double[] weights = getModeWeights(effectiveMode, cfg);
+
+    boolean allowLearnedBlend = false;
+    if (learnedRanker != null && learnedRanker.isLoaded() && !learnedRanker.isShadowMode()) {
+      int minLabeledOutcomes =
+          Math.max(0, configInt(cfg, "recommendations.ranker.min-labeled-outcomes", 2000));
+      if (minLabeledOutcomes <= 0 || plugin == null || plugin.cache() == null) {
+        allowLearnedBlend = true;
+      } else {
+        int statsWindowDays =
+            Math.max(1, configInt(cfg, "recommendations.telemetry.retention-days", 30));
+        TrackCache.TelemetryStats stats = plugin.cache().getRecommendationStats(statsWindowDays);
+        allowLearnedBlend = (stats != null && stats.totalOutcomes() >= minLabeledOutcomes);
+      }
+    }
+
+    boolean contextEnabled = configBoolean(cfg, "recommendations.context.enabled", false);
+    double contextWeight =
+        Math.min(0.10, configDouble(cfg, "recommendations.context.weight", 0.08));
 
     List<RecommendationCandidate> scored = new ArrayList<>();
     Map<String, Map<String, Object>> candidateFeaturesMap = new HashMap<>();
@@ -1615,11 +1844,15 @@ public final class RecommendationEngine {
               ev.familiarity,
               ev.quality,
               effectiveNovelty,
+              0.0,
+              false,
               weights,
               minFeatureCoverage,
               ev.monopolyMultiplier,
               ev.candidate.cachedLocally(),
-              cacheBonusValue);
+              cacheBonusValue,
+              minFeatures,
+              confidenceFloor);
       if (heuristicScore >= 0.0) {
         Map<String, Object> feat = new LinkedHashMap<>();
         feat.put("genreCosine", ev.hasGenre ? ev.genreCosine : null);
@@ -1644,18 +1877,12 @@ public final class RecommendationEngine {
         double finalScore = heuristicScore;
         if (learnedRanker != null && learnedRanker.isLoaded()) {
           learnedScore = learnedRanker.computeLearnedScore(normFeats);
-          finalScore = learnedRanker.blend(heuristicScore, learnedScore);
+          if (allowLearnedBlend) {
+            finalScore = learnedRanker.blend(heuristicScore, learnedScore);
+          }
         }
 
         // Minecraft context energy bias (Phase 6)
-        boolean contextEnabled =
-            (plugin != null && plugin.getConfig() != null)
-                && plugin.getConfig().getBoolean("recommendations.context.enabled", false);
-        double contextWeight =
-            (plugin != null && plugin.getConfig() != null)
-                ? Math.min(
-                    0.10, plugin.getConfig().getDouble("recommendations.context.weight", 0.08))
-                : 0.08;
 
         Double candidateEnergy = null;
         if (contextEnabled && plugin != null && plugin.cache() != null) {
@@ -1713,40 +1940,19 @@ public final class RecommendationEngine {
     }
 
     // MMR Diversity and Softmax Selection (Task 2.8)
-    List<Track> lastFive = new ArrayList<>();
-    if (profile != null && profile.getFatigueHistory() != null) {
-      List<PlayerTasteProfile.FatigueEntry> fList = new ArrayList<>(profile.getFatigueHistory());
-      int start = Math.max(0, fList.size() - 5);
-      for (int i = start; i < fList.size(); i++) {
-        PlayerTasteProfile.FatigueEntry fe = fList.get(i);
-        lastFive.add(new Track(fe.trackId(), fe.title(), fe.artist(), 0, ""));
-      }
-    }
+    List<Track> lastFive = extractLastFive(profile);
+    Map<String, List<String>> artistGenreMap = buildArtistGenreMap(scored, lastFive);
 
-    Map<String, List<String>> artistGenreMap = new HashMap<>();
-    if (genreResolver != null) {
-      for (RecommendationCandidate c : scored) {
-        if (c.track() != null && c.track().artist() != null) {
-          String normA = ArtistNames.normalize(c.track().artist());
-          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(c.track().artist()));
-        }
-      }
-    }
-
-    double lambda =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.mmr-lambda", 0.70)
-            : 0.70;
+    double lambda = configDouble(cfg, "recommendations.mmr-lambda", 0.70);
     double softmaxTemp =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.softmax-temperature", 0.08)
-            : 0.0;
+        (cfg != null) ? configDouble(cfg, "recommendations.softmax-temperature", 0.08) : 0.0;
+    int softmaxTopK = Math.max(1, configInt(cfg, "recommendations.softmax-top-k", 8));
 
     Collections.sort(scored);
     List<RecommendationCandidate> top15 = scored.subList(0, Math.min(15, scored.size()));
 
     List<CandidateSelector.MmrCandidate> mmrList =
-        CandidateSelector.greedyMmr(top15, lastFive, artistGenreMap, lambda, 8);
+        CandidateSelector.greedyMmr(top15, lastFive, artistGenreMap, lambda, softmaxTopK);
 
     RecommendationCandidate chosen = CandidateSelector.softmaxSample(mmrList, softmaxTemp, rng);
     if (chosen == null && !mmrList.isEmpty()) {
@@ -1803,10 +2009,12 @@ public final class RecommendationEngine {
     }
 
     long elapsed = System.currentTimeMillis() - startTime;
-    if (plugin != null && plugin.cache() != null) {
+    boolean telemetryEnabled = configBoolean(cfg, "recommendations.telemetry.enabled", true);
+    int topNLogged = Math.max(0, configInt(cfg, "recommendations.telemetry.top-n-logged", 20));
+    if (telemetryEnabled && plugin != null && plugin.cache() != null) {
       List<TrackCache.CandidateTelemetry> telemList = new ArrayList<>();
       Set<String> loggedIds = new HashSet<>();
-      int topLimit = Math.min(20, scored.size());
+      int topLimit = Math.min(topNLogged, scored.size());
       for (int i = 0; i < topLimit; i++) {
         RecommendationCandidate sc = scored.get(i);
         String tid = sc.track().id();
@@ -1815,8 +2023,7 @@ public final class RecommendationEngine {
         double selectionProbability = effectiveModeProbability * probInMode;
         boolean isSelected = chosen.track().id().equals(tid);
         String featsJson =
-            new com.google.gson.Gson()
-                .toJson(candidateFeaturesMap.getOrDefault(tid, Collections.emptyMap()));
+            GSON.toJson(candidateFeaturesMap.getOrDefault(tid, Collections.emptyMap()));
         double hScore = candidateHeuristicScoresMap.getOrDefault(tid, sc.score());
         Double lScore = candidateLearnedScoresMap.get(tid);
         telemList.add(
@@ -1835,9 +2042,8 @@ public final class RecommendationEngine {
         double probInMode = mmrSoftmaxProbMap.getOrDefault(chosen.track().id(), 0.0);
         double selectionProbability = effectiveModeProbability * probInMode;
         String featsJson =
-            new com.google.gson.Gson()
-                .toJson(
-                    candidateFeaturesMap.getOrDefault(chosen.track().id(), Collections.emptyMap()));
+            GSON.toJson(
+                candidateFeaturesMap.getOrDefault(chosen.track().id(), Collections.emptyMap()));
         double hScore =
             candidateHeuristicScoresMap.getOrDefault(chosen.track().id(), chosen.score());
         Double lScore = candidateLearnedScoresMap.get(chosen.track().id());
@@ -1856,10 +2062,10 @@ public final class RecommendationEngine {
 
       String modelVersion = "heuristic";
       if (learnedRanker != null && learnedRanker.isLoaded()) {
-        modelVersion =
-            (learnedRanker.isShadowMode() ? "shadow:" : "learned:") + learnedRanker.getVersion();
+        modelVersion = (allowLearnedBlend ? "learned:" : "shadow:") + learnedRanker.getVersion();
       }
 
+      String modeFallbacksJson = GSON.toJson(fallbacks);
       plugin
           .cache()
           .logRecImpression(
@@ -1877,7 +2083,7 @@ public final class RecommendationEngine {
               chosenLevel,
               candidates.size(),
               chosenEligible.size(),
-              new com.google.gson.Gson().toJson(rejectionCounts),
+              GSON.toJson(rejectionCounts),
               "{}",
               elapsed,
               chosen.track().id(),
@@ -1889,31 +2095,20 @@ public final class RecommendationEngine {
 
   Track scoreAndPickBestLegacy(
       List<RecommendationCandidate> candidates, Track seed, PlayerTasteProfile profile) {
-    int cooldownTracks =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getInt("recommendations.cooldown-tracks", 20)
-            : 20;
-    long cooldownMs =
-        (plugin != null && plugin.getConfig() != null
-                ? plugin.getConfig().getLong("recommendations.cooldown-minutes", 45)
-                : 45)
-            * 60_000L;
-    long minDur =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getLong("recommendations.min-duration-seconds", 60)
-            : 60;
-    long maxDur =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getLong("recommendations.max-duration-seconds", 600)
-            : 600;
-    double explorationRatio =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.exploration-ratio", 0.20)
-            : 0.20;
-    double cacheBonusValue =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.cache-bonus", 0.05)
-            : 0.05;
+    if (candidates == null || candidates.isEmpty()) {
+      return null;
+    }
+    candidates = capCandidatePool(candidates);
+    if (candidates.isEmpty()) {
+      return null;
+    }
+    FileConfiguration cfg = config();
+    int cooldownTracks = configInt(cfg, "recommendations.cooldown-tracks", 20);
+    long cooldownMs = configLong(cfg, "recommendations.cooldown-minutes", 45) * 60_000L;
+    long minDur = configLong(cfg, "recommendations.min-duration-seconds", 60);
+    long maxDur = configLong(cfg, "recommendations.max-duration-seconds", 600);
+    double explorationRatio = configDouble(cfg, "recommendations.exploration-ratio", 0.20);
+    double cacheBonusValue = configDouble(cfg, "recommendations.cache-bonus", 0.05);
 
     boolean explore = RANDOM.nextDouble() < explorationRatio;
 
@@ -1989,37 +2184,16 @@ public final class RecommendationEngine {
     }
 
     // MMR Diversity and Softmax Selection (Task 2.8)
-    List<Track> lastFive = new ArrayList<>();
-    if (profile != null && profile.getFatigueHistory() != null) {
-      List<PlayerTasteProfile.FatigueEntry> fList = new ArrayList<>(profile.getFatigueHistory());
-      int start = Math.max(0, fList.size() - 5);
-      for (int i = start; i < fList.size(); i++) {
-        PlayerTasteProfile.FatigueEntry fe = fList.get(i);
-        lastFive.add(new Track(fe.trackId(), fe.title(), fe.artist(), 0, ""));
-      }
-    }
+    List<Track> lastFive = extractLastFive(profile);
+    Map<String, List<String>> artistGenreMap = buildArtistGenreMap(scored, lastFive);
 
-    Map<String, List<String>> artistGenreMap = new HashMap<>();
-    if (genreResolver != null) {
-      for (RecommendationCandidate c : scored) {
-        if (c.track() != null && c.track().artist() != null) {
-          String normA = ArtistNames.normalize(c.track().artist());
-          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(c.track().artist()));
-        }
-      }
-    }
-
-    double lambda =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.mmr-lambda", 0.70)
-            : 0.70;
+    double lambda = configDouble(cfg, "recommendations.mmr-lambda", 0.70);
     double softmaxTemp =
-        plugin != null && plugin.getConfig() != null
-            ? plugin.getConfig().getDouble("recommendations.softmax-temperature", 0.08)
-            : 0.0;
+        (cfg != null) ? configDouble(cfg, "recommendations.softmax-temperature", 0.08) : 0.0;
+    int softmaxTopK = Math.max(1, configInt(cfg, "recommendations.softmax-top-k", 8));
 
     List<CandidateSelector.MmrCandidate> mmrList =
-        CandidateSelector.greedyMmr(scored, lastFive, artistGenreMap, lambda, 8);
+        CandidateSelector.greedyMmr(scored, lastFive, artistGenreMap, lambda, softmaxTopK);
 
     RecommendationCandidate chosen = CandidateSelector.softmaxSample(mmrList, softmaxTemp, RANDOM);
     return chosen != null ? chosen.track() : scored.get(0).track();

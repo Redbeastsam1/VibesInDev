@@ -34,6 +34,10 @@ final class QueuePlaylistCommandHandler {
     String sub = args[1].toLowerCase(java.util.Locale.ROOT);
     switch (sub) {
       case "save" -> {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist save <name>");
           return;
@@ -74,6 +78,10 @@ final class QueuePlaylistCommandHandler {
                 + " songs!");
       }
       case "play", "load" -> {
+        if (!CommandUtils.has(player, "vibesindev.play")) {
+          CommandUtils.deny(player);
+          return;
+        }
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist play <name>");
           return;
@@ -115,6 +123,10 @@ final class QueuePlaylistCommandHandler {
         }
       }
       case "delete", "remove" -> {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist delete <name>");
           return;
@@ -160,7 +172,7 @@ final class QueuePlaylistCommandHandler {
 
 
   private void queue(Player player, String[] args) {
-    if (!player.hasPermission("vibesindev.queue")) {
+    if (!CommandUtils.has(player, "vibesindev.queue")) {
       CommandUtils.deny(player);
       return;
     }

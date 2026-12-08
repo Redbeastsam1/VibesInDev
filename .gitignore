@@ -3,6 +3,8 @@
 
 # Log files
 *.log
+*.log.gz
+logs/
 hs_err_pid*
 replay_*.log
 *.hprof

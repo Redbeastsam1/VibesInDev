@@ -32,16 +32,27 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   /** Per-party autoplay toggle (keyed by party UUID). */
   private final ConcurrentHashMap<UUID, Boolean> partyAutoplayStates = new ConcurrentHashMap<>();
 
+  private final MinecraftContextSampler contextSampler;
+  private java.time.Clock clock;
+  private final Map<UUID, Long> lastFamiliarSyncAt = new ConcurrentHashMap<>();
+
   public RecommendationManager(VibesInDevPlugin plugin) {
-    this(plugin, null);
+    this(plugin, null, java.time.Clock.systemUTC());
   }
 
   public RecommendationManager(VibesInDevPlugin plugin, RecommendationEngine engine) {
+    this(plugin, engine, java.time.Clock.systemUTC());
+  }
+
+  public RecommendationManager(
+      VibesInDevPlugin plugin, RecommendationEngine engine, java.time.Clock clock) {
     this.plugin = plugin;
+    this.clock = (clock != null) ? clock : java.time.Clock.systemUTC();
     this.genreResolver = new GenreResolver(plugin);
     this.enricher = new ArtistLineageEnricher(plugin);
     this.contextSampler = new MinecraftContextSampler(plugin);
     this.engine = (engine != null) ? engine : new RecommendationEngine(plugin, this.genreResolver);
+    loadProtectedArtistNames();
     loadConfiguredLineages();
     initTelemetryPruning();
     if (plugin != null && org.bukkit.Bukkit.getServer() != null) {
@@ -52,7 +63,46 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
   }
 
-  private final MinecraftContextSampler contextSampler;
+  public void setClock(java.time.Clock clock) {
+    this.clock = (clock != null) ? clock : java.time.Clock.systemUTC();
+  }
+
+  public java.time.Clock getClock() {
+    return this.clock;
+  }
+
+  /** Reloads recommendation configuration and applies it to all cached player taste profiles. */
+  public void reloadConfig() {
+    loadProtectedArtistNames();
+    loadConfiguredLineages();
+    org.bukkit.configuration.file.FileConfiguration config =
+        (plugin != null) ? plugin.getConfig() : null;
+    if (config != null) {
+      for (PlayerTasteProfile profile : tasteProfiles.values()) {
+        if (profile != null) {
+          profile.configureFromConfig(config);
+        }
+      }
+    }
+  }
+
+  private void applyConfig(PlayerTasteProfile profile) {
+    if (profile == null || plugin == null) return;
+    org.bukkit.configuration.file.FileConfiguration config = plugin.getConfig();
+    if (config != null) {
+      profile.configureFromConfig(config);
+    }
+  }
+
+  private void loadProtectedArtistNames() {
+    if (plugin != null && plugin.getConfig() != null) {
+      List<String> protectedNames =
+          plugin.getConfig().getStringList("recommendations.artist-name-protect");
+      if (protectedNames != null && !protectedNames.isEmpty()) {
+        ArtistNames.addProtectedNames(protectedNames);
+      }
+    }
+  }
 
   public MinecraftContextSampler contextSampler() {
     return contextSampler;
@@ -110,12 +160,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
       return existing;
     }
 
-    PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid);
-    double halfLife =
-        (plugin != null && plugin.getConfig() != null)
-            ? plugin.getConfig().getDouble("recommendations.affinity-half-life-days", 30.0)
-            : 30.0;
-    fresh.setHalfLifeDays(halfLife);
+    PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid, clock);
+    applyConfig(fresh);
     PlayerTasteProfile previous = tasteProfiles.putIfAbsent(playerUuid, fresh);
     if (previous != null) {
       return previous;
@@ -134,9 +180,10 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     if (cached != null) return CompletableFuture.completedFuture(cached);
 
     if (plugin == null || plugin.cache() == null) {
-      PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid);
-      tasteProfiles.put(playerUuid, fresh);
-      return CompletableFuture.completedFuture(fresh);
+      PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid, clock);
+      applyConfig(fresh);
+      PlayerTasteProfile prev = tasteProfiles.putIfAbsent(playerUuid, fresh);
+      return CompletableFuture.completedFuture(prev != null ? prev : fresh);
     }
 
     return CompletableFuture.supplyAsync(() -> loadProfileFromDiskSync(playerUuid));
@@ -144,7 +191,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
   public PlayerTasteProfile loadProfileFromDiskSync(UUID playerUuid) {
     if (playerUuid == null) return null;
-    PlayerTasteProfile profile = new PlayerTasteProfile(playerUuid);
+    PlayerTasteProfile profile = new PlayerTasteProfile(playerUuid, clock);
     hydrateProfileFromDiskSync(playerUuid, profile);
     tasteProfiles.put(playerUuid, profile);
     return profile;
@@ -152,11 +199,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
   private void hydrateProfileFromDiskSync(UUID playerUuid, PlayerTasteProfile profile) {
     if (plugin == null || plugin.cache() == null || profile == null) return;
-    double halfLife =
-        (plugin != null && plugin.getConfig() != null)
-            ? plugin.getConfig().getDouble("recommendations.affinity-half-life-days", 30.0)
-            : 30.0;
-    profile.setHalfLifeDays(halfLife);
+    applyConfig(profile);
 
     // 1. Restore persistent profile snapshot from SQLite
     dev.redbeastsam.vibesindev.cache.TrackCache.TasteProfileSnapshot snapshot =
@@ -189,6 +232,9 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
         profile.ingestSpotifyArtists(artists, null);
       }
     }
+
+    // 4. Refresh cached Spotify familiar tracks if enabled and past refresh-hours
+    refreshSpotifyFamiliarIfNeeded(playerUuid, profile);
   }
 
   @org.bukkit.event.EventHandler(priority = org.bukkit.event.EventPriority.MONITOR)
@@ -238,9 +284,13 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     double ratio = (durationMs > 0) ? (double) playedMs / durationMs : 0.0;
     if (outcome == Outcome.COMPLETED || ratio >= 0.80) {
       double gain =
-          (plugin != null && plugin.getConfig() != null)
-              ? plugin.getConfig().getDouble("recommendations.signals.completion-gain", 0.08)
-              : 0.08;
+          (plugin != null
+                  && plugin.getConfig() != null
+                  && plugin.getConfig().contains("recommendations.signals.completion-gain"))
+              ? plugin
+                  .getConfig()
+                  .getDouble("recommendations.signals.completion-gain", profile.getCompletionGain())
+              : profile.getCompletionGain();
       List<String> cachedGenres = Collections.emptyList();
       if (genreResolver != null && track.artist() != null) {
         List<String> genres = genreResolver.getCachedGenres(track.artist());
@@ -402,12 +452,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
         int leaderIndex = (pickNum / interval) % memberProfiles.size();
         profile = memberProfiles.get(leaderIndex);
       } else {
-        double lambda =
-            plugin != null && plugin.getConfig() != null
-                ? plugin.getConfig().getDouble("recommendations.party.misery-lambda", 0.5)
-                : 0.5;
         profile = PlayerTasteProfile.blend(party.getPartyId(), memberProfiles);
-        profile.setMiseryLambda(lambda);
+        applyConfig(profile);
       }
     } else {
       profile = getOrCreateProfile(playerUuid);
@@ -591,13 +637,140 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   public void onPlayerQuit(UUID playerUuid) {
     if (playerUuid == null) return;
     saveProfileSync(playerUuid);
+    tasteProfiles.remove(playerUuid);
+    autoplayStates.remove(playerUuid);
     sessionContexts.remove(playerUuid);
     sessionSpotifyHinted.remove(playerUuid);
     activeImpressionIds.remove(playerUuid);
     lastAutoplayPicks.remove(playerUuid);
+    lastFamiliarSyncAt.remove(playerUuid);
     if (contextSampler != null) {
       contextSampler.onPlayerQuit(playerUuid);
     }
+  }
+
+  // =========================================================
+  // SPOTIFY FAMILIAR TRACK REFRESH
+  // =========================================================
+
+  public boolean isSpotifyFamiliarEnabled() {
+    if (plugin == null || plugin.getConfig() == null) return true;
+    return plugin.getConfig().getBoolean("recommendations.spotify-familiar.enabled", true);
+  }
+
+  public int getSpotifyFamiliarSavedTracksLimit() {
+    if (plugin == null || plugin.getConfig() == null) return 100;
+    org.bukkit.configuration.file.FileConfiguration config = plugin.getConfig();
+    if (config.contains("recommendations.spotify-familiar.saved-tracks-limit")) {
+      return Math.max(0, config.getInt("recommendations.spotify-familiar.saved-tracks-limit", 100));
+    }
+    int val = config.getInt("recommendations.spotify-familiar.saved-tracks-limit", 100);
+    return (val > 0) ? val : 100;
+  }
+
+  public int getSpotifyFamiliarRefreshHours() {
+    if (plugin == null || plugin.getConfig() == null) return 24;
+    org.bukkit.configuration.file.FileConfiguration config = plugin.getConfig();
+    if (config.contains("recommendations.spotify-familiar.refresh-hours")) {
+      return Math.max(0, config.getInt("recommendations.spotify-familiar.refresh-hours", 24));
+    }
+    int val = config.getInt("recommendations.spotify-familiar.refresh-hours", 24);
+    return (val > 0) ? val : 24;
+  }
+
+  public CompletableFuture<Void> refreshSpotifyFamiliarIfNeeded(UUID playerUuid) {
+    return refreshSpotifyFamiliarIfNeeded(
+        playerUuid, playerUuid != null ? tasteProfiles.get(playerUuid) : null);
+  }
+
+  public CompletableFuture<Void> refreshSpotifyFamiliarIfNeeded(
+      UUID playerUuid, PlayerTasteProfile profile) {
+    if (playerUuid == null || plugin == null || plugin.spotify() == null) {
+      return CompletableFuture.completedFuture(null);
+    }
+    if (!isSpotifyFamiliarEnabled()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    dev.redbeastsam.vibesindev.spotify.SpotifyClient spotify = plugin.spotify();
+    if (!spotify.hasUserAuthorization(playerUuid)) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    long now = clock.millis();
+    int refreshHours = getSpotifyFamiliarRefreshHours();
+    long refreshMs = refreshHours * 3600_000L;
+    long profileLastSync = (profile != null) ? profile.getLastSyncTimestamp() : 0L;
+
+    boolean[] shouldRun = {false};
+    lastFamiliarSyncAt.compute(
+        playerUuid,
+        (id, prev) -> {
+          long prevSync = Math.max(prev != null ? prev : 0L, profileLastSync);
+          if (prevSync > 0L && refreshMs > 0L && (now - prevSync) < refreshMs) {
+            return prev;
+          }
+          shouldRun[0] = true;
+          return now;
+        });
+    if (!shouldRun[0]) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    int savedLimit = getSpotifyFamiliarSavedTracksLimit();
+    CompletableFuture<List<Track>> stTop =
+        safeTrackListFuture(spotify.fetchUserTopTracks(playerUuid, "short_term", 50));
+    CompletableFuture<List<Track>> mtTop =
+        safeTrackListFuture(spotify.fetchUserTopTracks(playerUuid, "medium_term", 50));
+    CompletableFuture<List<Track>> saved =
+        (savedLimit > 0)
+            ? safeTrackListFuture(spotify.fetchUserSavedTracks(playerUuid, savedLimit))
+            : CompletableFuture.completedFuture(Collections.emptyList());
+    CompletableFuture<List<Track>> recent =
+        safeTrackListFuture(spotify.fetchUserRecentlyPlayed(playerUuid, 50));
+
+    return CompletableFuture.allOf(stTop, mtTop, saved, recent)
+        .thenRun(
+            () -> {
+              if (plugin.cache() == null) return;
+              List<Track> st = stTop.getNow(Collections.emptyList());
+              List<Track> mt = mtTop.getNow(Collections.emptyList());
+              List<Track> sv = saved.getNow(Collections.emptyList());
+              List<Track> rc = recent.getNow(Collections.emptyList());
+
+              if (st != null && !st.isEmpty()) {
+                plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_short", st);
+              }
+              if (mt != null && !mt.isEmpty()) {
+                plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_medium", mt);
+              }
+              if (sv != null && !sv.isEmpty()) {
+                List<Track> capped =
+                    (savedLimit > 0 && sv.size() > savedLimit)
+                        ? sv.subList(0, savedLimit)
+                        : sv;
+                plugin.cache().savePlayerSpotifyTracks(playerUuid, "saved", capped);
+              }
+              if (rc != null && !rc.isEmpty()) {
+                plugin.cache().savePlayerSpotifyTracks(playerUuid, "recent", rc);
+              }
+            })
+        .exceptionally(
+            ex -> {
+              lastFamiliarSyncAt.remove(playerUuid, now);
+              if (plugin.getLogger() != null) {
+                plugin
+                    .getLogger()
+                    .warning(
+                        "[VibesInDev] Failed to refresh Spotify familiar tracks: "
+                            + ex.getMessage());
+              }
+              return null;
+            });
+  }
+
+  private static CompletableFuture<List<Track>> safeTrackListFuture(
+      CompletableFuture<List<Track>> future) {
+    return (future != null) ? future : CompletableFuture.completedFuture(Collections.emptyList());
   }
 
   public void onPartyDisband(UUID partyUuid) {
@@ -610,7 +783,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
   private void loadConfiguredLineages() {
     org.bukkit.configuration.ConfigurationSection sec =
-        plugin != null
+        (plugin != null && plugin.getConfig() != null)
             ? plugin.getConfig().getConfigurationSection("recommendations.lineage")
             : null;
     if (sec != null) {

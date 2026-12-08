@@ -3,8 +3,10 @@ package dev.redbeastsam.vibesindev.audio;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.util.ProcessRunner;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +35,7 @@ public final class FFmpegManager {
     java.util.concurrent.Future<?> task =
         ffmpegExecutor.submit(
             () -> {
+              Path tempOutput = null;
               try {
                 Files.createDirectories(outputDirectory);
 
@@ -42,6 +45,7 @@ public final class FFmpegManager {
                 String id = dot > 0 ? fileName.substring(0, dot) : fileName;
 
                 Path output = outputDirectory.resolve(id + ".ogg");
+                tempOutput = outputDirectory.resolve(id + ".ogg.tmp");
 
                 int sampleRate = plugin.getConfig().getInt("audio.sample-rate", 48000);
 
@@ -68,7 +72,9 @@ public final class FFmpegManager {
                         "libvorbis",
                         "-q:a",
                         Integer.toString(quality),
-                        output.toString());
+                        "-f",
+                        "ogg",
+                        tempOutput.toString());
 
                 ProcessRunner.Result result = ProcessRunner.run(command, timeout);
 
@@ -78,17 +84,36 @@ public final class FFmpegManager {
                       "FFmpeg conversion failed: " + cleanError(result));
                 }
 
-                if (!Files.isRegularFile(output)) {
+                if (!Files.isRegularFile(tempOutput) || Files.size(tempOutput) == 0) {
                   throw new IllegalStateException(
-                      "FFmpeg completed but output file was not created");
+                      "FFmpeg completed but output file was empty or not created");
+                }
+
+                try {
+                  Files.move(
+                      tempOutput,
+                      output,
+                      StandardCopyOption.ATOMIC_MOVE,
+                      StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException ignored) {
+                  Files.move(tempOutput, output, StandardCopyOption.REPLACE_EXISTING);
                 }
 
                 future.complete(output);
               } catch (IOException | InterruptedException e) {
-                Thread.currentThread().interrupt();
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
                 future.completeExceptionally(new RuntimeException("Could not run FFmpeg", e));
               } catch (Throwable t) {
                 future.completeExceptionally(t);
+              } finally {
+                if (tempOutput != null) {
+                  try {
+                    Files.deleteIfExists(tempOutput);
+                  } catch (IOException ignored) {
+                  }
+                }
               }
             });
 

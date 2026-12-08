@@ -8,7 +8,9 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -244,6 +246,14 @@ final class MusicStreamer {
         .runTaskLater(plugin, () -> sendNextScheduled(session), delayTicks);
   }
 
+  private int getChunksPerTick() {
+    if (plugin.getConfig() == null) {
+      return 1;
+    }
+    int configured = plugin.getConfig().getInt("network.chunks-per-tick", 1);
+    return Math.max(1, Math.min(16, configured));
+  }
+
   private void sendNextScheduled(StreamSession session) {
     if (session.cancelled || session.paused || session.seeking) {
       return;
@@ -254,21 +264,37 @@ final class MusicStreamer {
       return;
     }
 
-    int sequence = session.sequence;
-    long loopToken = session.pumpToken;
-
-    long offset = (long) sequence * session.chunkSize;
+    final int startSeq = session.sequence;
+    final int count = Math.min(getChunksPerTick(), session.totalChunks - startSeq);
+    final long loopToken = session.pumpToken;
 
     CompletableFuture.supplyAsync(
             () -> {
-              try {
-                return readChunk(session, offset, session.chunkSize);
-              } catch (IOException e) {
-                throw new RuntimeException(e);
+              List<byte[]> chunks = new ArrayList<>(count);
+              boolean eof = false;
+              for (int i = 0; i < count; i++) {
+                if (session.cancelled
+                    || session.paused
+                    || session.seeking
+                    || session.pumpToken != loopToken) {
+                  break;
+                }
+                long offset = (long) (startSeq + i) * session.chunkSize;
+                try {
+                  byte[] chunk = readChunk(session, offset, session.chunkSize);
+                  if (chunk.length == 0) {
+                    eof = true;
+                    break;
+                  }
+                  chunks.add(chunk);
+                } catch (IOException e) {
+                  throw new RuntimeException(e);
+                }
               }
+              return new ChunkBatch(chunks, eof);
             })
         .whenComplete(
-            (chunk, error) ->
+            (batch, error) ->
                 plugin
                     .getServer()
                     .getScheduler()
@@ -284,11 +310,10 @@ final class MusicStreamer {
 
                           if (error != null) {
                             fail(session, error);
-
                             return;
                           }
 
-                          if (chunk == null || chunk.length == 0) {
+                          if (batch == null || batch.chunks().isEmpty()) {
                             finish(session);
                             return;
                           }
@@ -302,11 +327,20 @@ final class MusicStreamer {
                             return;
                           }
 
-                          network.sendData(player, session.streamId, sequence, chunk, chunk.length);
+                          int seq = startSeq;
+                          for (byte[] chunk : batch.chunks()) {
+                            if (session.cancelled
+                                || session.paused
+                                || session.seeking
+                                || session.pumpToken != loopToken) {
+                              return;
+                            }
+                            network.sendData(player, session.streamId, seq, chunk, chunk.length);
+                            seq++;
+                            session.sequence = seq;
+                          }
 
-                          session.sequence++;
-
-                          if (session.sequence >= session.totalChunks) {
+                          if (batch.eof() || session.sequence >= session.totalChunks) {
                             finish(session);
                             return;
                           }
@@ -314,6 +348,8 @@ final class MusicStreamer {
                           scheduleNext(session, calculateDelay(session));
                         }));
   }
+
+  private record ChunkBatch(List<byte[]> chunks, boolean eof) {}
 
   private long calculateDelay(StreamSession session) {
     /*
@@ -454,6 +490,8 @@ final class MusicStreamer {
     }
 
     sessions.remove(player.getUniqueId(), session);
+    session.cancelled = true;
+    session.pumpToken++;
     session.close();
 
     network.onStreamFinished(player, session.streamId, session.track);
@@ -462,6 +500,8 @@ final class MusicStreamer {
   void handleClientEndLegacy(Player player) {
     StreamSession session = sessions.remove(player.getUniqueId());
     if (session != null) {
+      session.cancelled = true;
+      session.pumpToken++;
       session.close();
       network.onStreamFinished(player, session.streamId, session.track);
     }

@@ -67,7 +67,10 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
         if (root.has("volumes") && root.get("volumes").isJsonObject()) {
           for (var entry : root.getAsJsonObject("volumes").entrySet()) {
             try {
-              volumes.put(UUID.fromString(entry.getKey()), entry.getValue().getAsFloat());
+              float vol = entry.getValue().getAsFloat();
+              if (Float.isFinite(vol)) {
+                volumes.put(UUID.fromString(entry.getKey()), Math.max(0.0F, Math.min(1.0F, vol)));
+              }
             } catch (Exception ignored) {
             }
           }
@@ -100,7 +103,9 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
           try {
             UUID uuid = UUID.fromString(key);
             float vol = (float) sec.getDouble(key, 1.0);
-            volumes.put(uuid, vol);
+            if (Float.isFinite(vol)) {
+              volumes.put(uuid, Math.max(0.0F, Math.min(1.0F, vol)));
+            }
           } catch (IllegalArgumentException ignored) {
           }
         }
@@ -205,27 +210,27 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     if (plugin.getConfig() == null) {
       return;
     }
-    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 4096);
+    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 32768);
     if (chunkSize < 4096 || chunkSize > 262144) {
+      int clamped = Math.max(4096, Math.min(262144, chunkSize));
       plugin
           .getLogger()
           .warning(
               "Configured network.chunk-size-bytes ("
                   + chunkSize
-                  + ") is out of range [4096..262144]; streams will use 4096 bytes.");
+                  + ") is out of range [4096..262144]; streams will use "
+                  + clamped
+                  + " bytes.");
     }
   }
 
-  /** Returns the configured chunk size clamped/validated to [4096..262144], defaulting to 4096. */
+  /** Returns the configured chunk size clamped/validated to [4096..262144], defaulting to 32768. */
   public int getValidatedChunkSizeBytes() {
     if (plugin.getConfig() == null) {
-      return 4096;
+      return 32768;
     }
-    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 4096);
-    if (chunkSize < 4096 || chunkSize > 262144) {
-      return 4096;
-    }
-    return chunkSize;
+    int chunkSize = plugin.getConfig().getInt("network.chunk-size-bytes", 32768);
+    return Math.max(4096, Math.min(262144, chunkSize));
   }
 
   public void disable() {
@@ -397,6 +402,10 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
   }
 
   public float setVolume(Player player, float volume) {
+    if (!Float.isFinite(volume)) {
+      return getVolume(player);
+    }
+
     volume = Math.max(0.0F, Math.min(1.0F, volume));
 
     volumes.put(player.getUniqueId(), volume);
@@ -425,7 +434,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
 
   @Override
   public void onPluginMessageReceived(String channel, Player player, byte[] message) {
-    if (!CHANNEL.equals(channel) || message.length < 1) {
+    if (player == null || message == null || !CHANNEL.equals(channel) || message.length < 1) {
       return;
     }
 
@@ -488,8 +497,14 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
               },
               5L);
     } else if (opcode == OP_RECONNECT_QUERY) {
+      if (!isSupported(player)) {
+        return;
+      }
       handleReconnectQuery(player);
     } else if (opcode == OP_END) {
+      if (!isSupported(player)) {
+        return;
+      }
       if (message.length >= 17) {
         long msb =
             (((long) message[1] & 0xFF) << 56)
@@ -619,7 +634,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
   }
 
   void sendVolume(Player player, float volume) {
-    if (player == null || !player.isOnline()) {
+    if (player == null || !player.isOnline() || !Float.isFinite(volume)) {
       return;
     }
 

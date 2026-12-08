@@ -7,13 +7,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.regex.Pattern;
 
 /** Robust artist name normalizer and token matcher (fixes F1 substring match bugs). */
 public final class ArtistNames {
-  private static final List<String> PROTECTED_NAMES =
-      new CopyOnWriteArrayList<>(
+  private static final Set<String> PROTECTED_NAMES =
+      new CopyOnWriteArraySet<>(
           List.of(
               "tyler, the creator",
               "earth, wind & fire",
@@ -54,15 +54,20 @@ public final class ArtistNames {
    * Registers additional protected names (e.g. from config recommendations.artist-name-protect).
    */
   public static void addProtectedNames(List<String> extraNames) {
-    if (extraNames == null) return;
+    if (extraNames == null || extraNames.isEmpty()) return;
     for (String name : extraNames) {
       if (name != null && !name.isBlank()) {
         String norm = normalizeBase(name);
-        if (!PROTECTED_NAMES.contains(norm)) {
+        if (!norm.isEmpty()) {
           PROTECTED_NAMES.add(norm);
         }
       }
     }
+  }
+
+  /** Returns an unmodifiable view of currently registered protected artist names. */
+  public static Set<String> getProtectedNames() {
+    return Collections.unmodifiableSet(PROTECTED_NAMES);
   }
 
   private static String normalizeBase(String raw) {
@@ -125,10 +130,9 @@ public final class ArtistNames {
     // Check protected names to prevent splitting within them
     String working = fullNorm;
     List<String> matchedProtected = new ArrayList<>();
-    for (int i = 0; i < PROTECTED_NAMES.size(); i++) {
-      String pName = PROTECTED_NAMES.get(i);
+    for (String pName : PROTECTED_NAMES) {
       if (working.contains(pName)) {
-        String placeholder = "___PROTECTED_" + i + "___";
+        String placeholder = "___PROTECTED_" + matchedProtected.size() + "___";
         working = working.replace(pName, placeholder);
         matchedProtected.add(pName);
       }
@@ -141,10 +145,10 @@ public final class ArtistNames {
       if (token.isEmpty()) continue;
 
       // Restore protected names
-      for (int i = 0; i < PROTECTED_NAMES.size(); i++) {
+      for (int i = 0; i < matchedProtected.size(); i++) {
         String placeholder = "___PROTECTED_" + i + "___";
         if (token.contains(placeholder)) {
-          token = token.replace(placeholder, PROTECTED_NAMES.get(i));
+          token = token.replace(placeholder, matchedProtected.get(i));
         }
       }
 

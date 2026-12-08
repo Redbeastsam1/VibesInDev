@@ -46,6 +46,7 @@ public final class VibesInDevPlugin extends JavaPlugin {
   @Override
   public void onEnable() {
     saveDefaultConfig();
+    getConfig().options().copyDefaults(true);
 
     int configVer = getConfig().getInt("config-version", 1);
     if (configVer < 2) {

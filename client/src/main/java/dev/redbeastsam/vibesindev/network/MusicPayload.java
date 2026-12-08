@@ -7,6 +7,7 @@ import net.minecraft.resources.Identifier;
 
 @SuppressWarnings("null")
 public record MusicPayload(byte[] data) implements CustomPacketPayload {
+  public static final int MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
   public static final Identifier ID = Identifier.fromNamespaceAndPath("vibesindev", "music");
   public static final Type<MusicPayload> TYPE = new Type<>(ID);
 
@@ -14,7 +15,13 @@ public record MusicPayload(byte[] data) implements CustomPacketPayload {
       new StreamCodec<>() {
         @Override
         public MusicPayload decode(RegistryFriendlyByteBuf buf) {
-          byte[] data = new byte[buf.readableBytes()];
+          int readable = buf.readableBytes();
+          if (readable <= 0 || readable > MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException(
+                "Invalid MusicPayload size: " + readable + " bytes");
+          }
+
+          byte[] data = new byte[readable];
           buf.readBytes(data);
 
           return new MusicPayload(data);
@@ -22,7 +29,13 @@ public record MusicPayload(byte[] data) implements CustomPacketPayload {
 
         @Override
         public void encode(RegistryFriendlyByteBuf buf, MusicPayload payload) {
-          buf.writeBytes(payload.data());
+          byte[] data = payload.data();
+          if (data == null || data.length == 0 || data.length > MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException(
+                "Invalid MusicPayload size for encode: " + (data == null ? -1 : data.length));
+          }
+
+          buf.writeBytes(data);
         }
       };
 

@@ -4,45 +4,79 @@ import java.util.List;
 import org.bukkit.ChatColor;
 import org.bukkit.command.CommandSender;
 
-final class CommandUtils {
+public final class CommandUtils {
   private CommandUtils() {}
 
-  static boolean deny(CommandSender sender) {
-    sender.sendMessage(ChatColor.RED + "You do not have permission.");
+  public static boolean has(CommandSender sender, String permission) {
+    return sender != null
+        && permission != null
+        && !permission.isBlank()
+        && sender.hasPermission(permission);
+  }
+
+  public static boolean deny(CommandSender sender) {
+    if (sender != null) {
+      sender.sendMessage(ChatColor.RED + "You do not have permission.");
+    }
     return true;
   }
 
-  static long parseTime(String time) {
-    if (time.contains(":")) {
-      String[] parts = time.split(":");
+  public static long parseTime(String time) {
+    if (time == null) {
+      return -1;
+    }
+    String trimmed = time.trim();
+    if (trimmed.isEmpty()) {
+      return -1;
+    }
+
+    if (trimmed.contains(":")) {
+      String[] parts = trimmed.split(":", -1);
       if (parts.length == 2) {
         try {
           long m = Long.parseLong(parts[0]);
           long s = Long.parseLong(parts[1]);
-          return (m * 60 + s) * 1000;
-        } catch (NumberFormatException ignored) {
+          if (m < 0 || s < 0) {
+            return -1;
+          }
+          return Math.multiplyExact(Math.addExact(Math.multiplyExact(m, 60L), s), 1000L);
+        } catch (NumberFormatException | ArithmeticException ignored) {
         }
       } else if (parts.length == 3) {
         try {
           long h = Long.parseLong(parts[0]);
           long m = Long.parseLong(parts[1]);
           long s = Long.parseLong(parts[2]);
-          return (h * 3600 + m * 60 + s) * 1000;
-        } catch (NumberFormatException ignored) {
+          if (h < 0 || m < 0 || s < 0) {
+            return -1;
+          }
+          long totalSeconds =
+              Math.addExact(Math.addExact(Math.multiplyExact(h, 3600L), Math.multiplyExact(m, 60L)), s);
+          return Math.multiplyExact(totalSeconds, 1000L);
+        } catch (NumberFormatException | ArithmeticException ignored) {
         }
       }
     } else {
+      String numeric =
+          (trimmed.endsWith("s") || trimmed.endsWith("S"))
+              ? trimmed.substring(0, trimmed.length() - 1)
+              : trimmed;
       try {
-        long s = Long.parseLong(time.replace("s", ""));
-        return s * 1000;
-      } catch (NumberFormatException ignored) {
+        long s = Long.parseLong(numeric);
+        if (s < 0) {
+          return -1;
+        }
+        return Math.multiplyExact(s, 1000L);
+      } catch (NumberFormatException | ArithmeticException ignored) {
       }
     }
     return -1;
   }
 
-
-  static List<String> fuzzyComplete(List<String> options, String input) {
+  public static List<String> fuzzyComplete(List<String> options, String input) {
+    if (options == null || options.isEmpty()) {
+      return List.of();
+    }
     String query = input == null ? "" : input.trim().toLowerCase();
 
     return options.stream()

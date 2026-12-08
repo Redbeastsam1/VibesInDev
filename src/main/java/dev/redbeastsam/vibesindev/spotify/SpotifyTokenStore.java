@@ -4,29 +4,38 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.spotify.SpotifyClient.UserSession;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 final class SpotifyTokenStore {
-  private static final String ACCOUNTS_URL = "https://accounts.spotify.com";
+  private static final String DEFAULT_ACCOUNTS_URL = "https://accounts.spotify.com";
+  private static final Set<PosixFilePermission> OWNER_ONLY_PERMS =
+      PosixFilePermissions.fromString("rw-------");
 
   private final VibesInDevPlugin plugin;
   private final HttpClient http;
   private final File usersDir;
   private final String clientId;
   private final String clientSecret;
+  private final String accountsUrl;
   private final Map<UUID, UserSession> userSessions = new ConcurrentHashMap<>();
 
   private volatile String clientToken;
@@ -41,11 +50,22 @@ final class SpotifyTokenStore {
       File usersDir,
       String clientId,
       String clientSecret) {
+    this(plugin, http, usersDir, clientId, clientSecret, DEFAULT_ACCOUNTS_URL);
+  }
+
+  SpotifyTokenStore(
+      VibesInDevPlugin plugin,
+      HttpClient http,
+      File usersDir,
+      String clientId,
+      String clientSecret,
+      String accountsUrl) {
     this.plugin = plugin;
     this.http = http;
     this.usersDir = usersDir;
     this.clientId = clientId;
     this.clientSecret = clientSecret;
+    this.accountsUrl = accountsUrl != null ? accountsUrl : DEFAULT_ACCOUNTS_URL;
   }
 
   void setLegacyUserTokens(String access, String refresh, long expiresAt) {
@@ -94,41 +114,43 @@ final class SpotifyTokenStore {
 
     // 2. Load legacy single-token fallback if present
 
-    try {
-      File legacy = new File(plugin.getDataFolder(), ".spotify_tokens");
+    if (plugin != null && plugin.getDataFolder() != null) {
+      try {
+        File legacy = new File(plugin.getDataFolder(), ".spotify_tokens");
 
-      if (legacy.exists()) {
-        Properties props = new Properties();
+        if (legacy.exists()) {
+          Properties props = new Properties();
 
-        try (FileInputStream in = new FileInputStream(legacy)) {
-          props.load(in);
-        }
+          try (FileInputStream in = new FileInputStream(legacy)) {
+            props.load(in);
+          }
 
-        String access = props.getProperty("access_token");
+          String access = props.getProperty("access_token");
 
-        String refresh = props.getProperty("refresh_token");
+          String refresh = props.getProperty("refresh_token");
 
-        String expires = props.getProperty("expires_at");
+          String expires = props.getProperty("expires_at");
 
-        if (access != null && !access.isBlank()) {
-          this.userAccessToken = access;
-        }
+          if (access != null && !access.isBlank()) {
+            this.userAccessToken = access;
+          }
 
-        if (refresh != null && !refresh.isBlank()) {
-          this.userRefreshToken = refresh;
-        }
+          if (refresh != null && !refresh.isBlank()) {
+            this.userRefreshToken = refresh;
+          }
 
-        if (expires != null) {
-          try {
-            this.userTokenExpiresAt = Long.parseLong(expires);
-          } catch (NumberFormatException ignored) {
+          if (expires != null) {
+            try {
+              this.userTokenExpiresAt = Long.parseLong(expires);
+            } catch (NumberFormatException ignored) {
+            }
           }
         }
+      } catch (Exception ignored) {
       }
-    } catch (Exception ignored) {
     }
 
-    if (!userSessions.isEmpty()) {
+    if (!userSessions.isEmpty() && plugin != null && plugin.getLogger() != null) {
       plugin
           .getLogger()
           .info(
@@ -159,13 +181,13 @@ final class SpotifyTokenStore {
 
       props.setProperty("updated_at", String.valueOf(System.currentTimeMillis()));
 
-      try (FileOutputStream out = new FileOutputStream(file)) {
-        props.store(out, "Spotify User Session: " + playerUuid);
-      }
+      writePropertiesOwnerOnly(file, props, "Spotify User Session: " + playerUuid);
     } catch (Exception e) {
-      plugin
-          .getLogger()
-          .warning("[VibesInDev] Could not save user Spotify session: " + e.getMessage());
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin
+            .getLogger()
+            .warning("[VibesInDev] Could not save user Spotify session: " + e.getMessage());
+      }
     }
   }
 
@@ -175,15 +197,22 @@ final class SpotifyTokenStore {
     UserSession removed = userSessions.remove(playerUuid);
 
     File file = new File(usersDir, playerUuid.toString() + ".properties");
-
-    if (file.exists()) {
-      file.delete();
+    boolean deleted = false;
+    try {
+      deleted = Files.deleteIfExists(file.toPath());
+    } catch (IOException e) {
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin
+            .getLogger()
+            .warning("[VibesInDev] Could not delete user Spotify session: " + e.getMessage());
+      }
     }
 
-    return removed != null || file.exists();
+    return removed != null || deleted;
   }
 
   synchronized void saveTokens() {
+    if (plugin == null || plugin.getDataFolder() == null) return;
     try {
       File dir = plugin.getDataFolder();
 
@@ -199,20 +228,44 @@ final class SpotifyTokenStore {
 
       props.setProperty("expires_at", String.valueOf(userTokenExpiresAt));
 
-      try (FileOutputStream out = new FileOutputStream(file)) {
-        props.store(out, "Spotify OAuth Tokens");
-      }
+      writePropertiesOwnerOnly(file, props, "Spotify OAuth Tokens");
     } catch (Exception ignored) {
     }
   }
 
-  boolean hasUserAuthorization(UUID playerUuid) {
-    if (playerUuid != null && userSessions.containsKey(playerUuid)) {
-      return true;
+  private static void writePropertiesOwnerOnly(File file, Properties props, String comment)
+      throws IOException {
+    Path path = file.toPath();
+    if (!Files.exists(path)) {
+      try {
+        Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_ONLY_PERMS));
+      } catch (UnsupportedOperationException | FileAlreadyExistsException ignored) {
+      }
     }
+    try (OutputStream out = Files.newOutputStream(path)) {
+      props.store(out, comment);
+    }
+    try {
+      Files.setPosixFilePermissions(path, OWNER_ONLY_PERMS);
+    } catch (UnsupportedOperationException ignored) {
+      // Non-POSIX filesystems (e.g., Windows) do not support POSIX file permissions
+    }
+  }
 
-    return (userAccessToken != null && !userAccessToken.isBlank())
-        || (userRefreshToken != null && !userRefreshToken.isBlank());
+  boolean hasUserAuthorization(UUID playerUuid) {
+    if (playerUuid == null) {
+      return false;
+    }
+    UserSession session = userSessions.get(playerUuid);
+    if (session == null) {
+      return false;
+    }
+    boolean hasValidAccess =
+        session.accessToken() != null
+            && !session.accessToken().isBlank()
+            && System.currentTimeMillis() < session.expiresAt();
+    boolean hasRefresh = session.refreshToken() != null && !session.refreshToken().isBlank();
+    return hasValidAccess || hasRefresh;
   }
 
   @SuppressWarnings("null")
@@ -235,7 +288,7 @@ final class SpotifyTokenStore {
 
             HttpRequest request =
                 HttpRequest.newBuilder()
-                    .uri(URI.create(ACCOUNTS_URL + "/api/token"))
+                    .uri(URI.create(accountsUrl + "/api/token"))
                     .timeout(Duration.ofSeconds(15))
                     .header(
                         "Authorization",
@@ -252,13 +305,15 @@ final class SpotifyTokenStore {
                 http.send(request, HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() != 200) {
-              plugin
-                  .getLogger()
-                  .severe(
-                      "[VibesInDev] Spotify client credentials failed (HTTP "
-                          + response.statusCode()
-                          + "). Check client-id and client-secret in config.yml. Body: "
-                          + response.body().substring(0, Math.min(200, response.body().length())));
+              if (plugin != null && plugin.getLogger() != null) {
+                plugin
+                    .getLogger()
+                    .severe(
+                        "[VibesInDev] Spotify client credentials failed (HTTP "
+                            + response.statusCode()
+                            + "). Check client-id and client-secret in config.yml. Body: "
+                            + response.body().substring(0, Math.min(200, response.body().length())));
+              }
 
               throw new IOException(
                   "Spotify token request returned HTTP "
@@ -269,11 +324,13 @@ final class SpotifyTokenStore {
             clientToken = SpotifyJson.string(response.body(), "access_token");
 
             if (clientToken == null || clientToken.isBlank()) {
-              plugin
-                  .getLogger()
-                  .severe(
-                      "[VibesInDev] Spotify returned no access_token. Body: "
-                          + response.body().substring(0, Math.min(200, response.body().length())));
+              if (plugin != null && plugin.getLogger() != null) {
+                plugin
+                    .getLogger()
+                    .severe(
+                        "[VibesInDev] Spotify returned no access_token. Body: "
+                            + response.body().substring(0, Math.min(200, response.body().length())));
+              }
 
               throw new IOException(
                   "Spotify returned no access token — check client-id and client-secret in"
@@ -290,6 +347,27 @@ final class SpotifyTokenStore {
             throw new RuntimeException("Could not authenticate with Spotify", e);
           }
         });
+  }
+
+  void invalidateClientToken() {
+    this.clientToken = null;
+    this.clientTokenExpiresAt = 0L;
+  }
+
+  CompletableFuture<String> forceRefreshClientToken() {
+    invalidateClientToken();
+    return getClientToken();
+  }
+
+  CompletableFuture<String> forceRefreshUserToken(UUID playerUuid) {
+    if (playerUuid == null) {
+      return CompletableFuture.completedFuture(null);
+    }
+    UserSession session = userSessions.get(playerUuid);
+    if (session != null && session.refreshToken() != null && !session.refreshToken().isBlank()) {
+      return refreshUserTokenForPlayer(playerUuid, session);
+    }
+    return CompletableFuture.completedFuture(null);
   }
 
 
@@ -320,7 +398,7 @@ final class SpotifyTokenStore {
 
     HttpRequest request =
         HttpRequest.newBuilder()
-            .uri(URI.create(ACCOUNTS_URL + "/api/token"))
+            .uri(URI.create(accountsUrl + "/api/token"))
             .timeout(Duration.ofSeconds(15))
             .header(
                 "Authorization",
@@ -392,7 +470,7 @@ final class SpotifyTokenStore {
 
     HttpRequest request =
         HttpRequest.newBuilder()
-            .uri(URI.create(ACCOUNTS_URL + "/api/token"))
+            .uri(URI.create(accountsUrl + "/api/token"))
             .timeout(Duration.ofSeconds(15))
             .header(
                 "Authorization",
@@ -408,13 +486,15 @@ final class SpotifyTokenStore {
         .thenCompose(
             response -> {
               if (response.statusCode() != 200) {
-                plugin
-                    .getLogger()
-                    .warning(
-                        "[VibesInDev] Spotify user token refresh failed (HTTP "
-                            + response.statusCode()
-                            + "). Body: "
-                            + response.body());
+                if (plugin != null && plugin.getLogger() != null) {
+                  plugin
+                      .getLogger()
+                      .warning(
+                          "[VibesInDev] Spotify user token refresh failed (HTTP "
+                              + response.statusCode()
+                              + "). Body: "
+                              + response.body());
+                }
 
                 return CompletableFuture.failedFuture(
                     new IllegalStateException(
@@ -444,9 +524,11 @@ final class SpotifyTokenStore {
 
               saveTokens();
 
-              plugin
-                  .getLogger()
-                  .info("[VibesInDev] Refreshed Spotify user access token successfully.");
+              if (plugin != null && plugin.getLogger() != null) {
+                plugin
+                    .getLogger()
+                    .info("[VibesInDev] Refreshed Spotify user access token successfully.");
+              }
 
               return CompletableFuture.completedFuture(userAccessToken);
             });

@@ -4,6 +4,8 @@ main: dev.redbeastsam.vibesindev.VibesInDevPlugin
 api-version: '26.3'
 author: Redbeastsam
 description: Music source resolver and client-side playback backend.
+libraries:
+  - 'org.xerial:sqlite-jdbc:3.45.1.0'
 
 commands:
   music:

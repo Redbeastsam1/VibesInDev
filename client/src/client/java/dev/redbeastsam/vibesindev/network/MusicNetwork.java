@@ -31,6 +31,11 @@ public final class MusicNetwork {
   private static final byte OP_RECONNECT_QUERY = 12;
   private static final byte OP_RECONNECT_STATUS = 13;
   private static final int PROTOCOL_VERSION = 1;
+  private static final int MAX_METADATA_BYTES = 1024;
+  private static final int MIN_START_PACKET_BYTES = 1 + 16 + 8 + 4 + 4 + 8 + 4 + 4;
+  private static final int DATA_HEADER_BYTES = 1 + 16 + 4;
+  private static final int MIN_SYNC_PACKET_BYTES = 1 + 16 + 2 + 1 + 8;
+  private static final int MIN_RECONNECT_STATUS_BYTES = 1 + 1 + 8 + 8;
 
   private MusicNetwork() {}
 
@@ -133,6 +138,10 @@ public final class MusicNetwork {
   }
 
   private static void handleStart(byte[] data) throws IOException {
+    if (data.length < MIN_START_PACKET_BYTES) {
+      return;
+    }
+
     DataInputStream in = new DataInputStream(new ByteArrayInputStream(data, 1, data.length - 1));
 
     UUID streamId = new UUID(in.readLong(), in.readLong());
@@ -144,11 +153,17 @@ public final class MusicNetwork {
 
     // Server sends title/artist as: int(length) + raw UTF-8 bytes
     int titleLen = in.readInt();
+    if (titleLen < 0 || titleLen > MAX_METADATA_BYTES || in.available() < titleLen + 4) {
+      return;
+    }
     byte[] titleBytes = new byte[titleLen];
     in.readFully(titleBytes);
     String title = new String(titleBytes, java.nio.charset.StandardCharsets.UTF_8);
 
     int artistLen = in.readInt();
+    if (artistLen < 0 || artistLen > MAX_METADATA_BYTES || in.available() < artistLen) {
+      return;
+    }
     byte[] artistBytes = new byte[artistLen];
     in.readFully(artistBytes);
     String artist = new String(artistBytes, java.nio.charset.StandardCharsets.UTF_8);
@@ -205,21 +220,24 @@ public final class MusicNetwork {
   }
 
   private static void handleData(byte[] data) throws IOException {
-    if (data.length < 21) {
+    if (data.length <= DATA_HEADER_BYTES) {
       return;
     }
 
     UUID streamId = readUuid(data, 1);
     int sequence = readInt(data, 17);
+    if (sequence < 0) {
+      return;
+    }
 
-    int headerSize = 1 + 16 + 4;
-    int audioLength = data.length - headerSize;
-
+    int audioLength = data.length - DATA_HEADER_BYTES;
     if (audioLength <= 0) {
       return;
     }
 
-    MusicStreamBuffer.append(streamId, sequence, data, headerSize, audioLength);
+    if (!MusicStreamBuffer.append(streamId, sequence, data, DATA_HEADER_BYTES, audioLength)) {
+      return;
+    }
 
     /*
      * Network callbacks must not manipulate Minecraft's
@@ -302,7 +320,11 @@ public final class MusicNetwork {
     }
 
     int bits = readInt(data, 1);
-    float volume = Math.max(0.0F, Math.min(1.0F, Float.intBitsToFloat(bits)));
+    float rawVolume = Float.intBitsToFloat(bits);
+    if (!Float.isFinite(rawVolume)) {
+      return;
+    }
+    float volume = Math.max(0.0F, Math.min(1.0F, rawVolume));
 
     Minecraft.getInstance().execute(() -> MusicAudioPlayer.setVolume(volume));
 
@@ -331,8 +353,13 @@ public final class MusicNetwork {
   }
 
   private static void handleSync(byte[] data) throws IOException {
-    // OP_SYNC: sessionId(16) + trackId(UTF) + state(1) + positionMs(8)
-    if (data.length < 26) {
+    // OP_SYNC: opcode(1) + sessionId(16) + trackId(UTF >= 2) + state(1) + positionMs(8)
+    if (data.length < MIN_SYNC_PACKET_BYTES) {
+      return;
+    }
+
+    int utfLen = ((data[17] & 0xFF) << 8) | (data[18] & 0xFF);
+    if (data.length < MIN_SYNC_PACKET_BYTES + utfLen) {
       return;
     }
 
@@ -341,6 +368,9 @@ public final class MusicNetwork {
     UUID sessionId = new UUID(in.readLong(), in.readLong());
 
     String trackId = in.readUTF();
+    if (in.available() < 9) {
+      return;
+    }
     byte state = in.readByte();
     long positionMs = in.readLong();
 
@@ -403,7 +433,7 @@ public final class MusicNetwork {
   }
 
   private static void handleReconnectStatus(byte[] data) throws IOException {
-    if (data.length < 10) {
+    if (data.length < MIN_RECONNECT_STATUS_BYTES) {
       return;
     }
 
@@ -413,17 +443,29 @@ public final class MusicNetwork {
     long durationSeconds = in.readLong();
 
     if (status == 1 || status == 2) {
+      if (in.available() < 4) {
+        return;
+      }
       int titleLen = in.readInt();
+      if (titleLen < 0 || titleLen > MAX_METADATA_BYTES || in.available() < titleLen + 4) {
+        return;
+      }
       byte[] titleBytes = new byte[titleLen];
       in.readFully(titleBytes);
       String title = new String(titleBytes, java.nio.charset.StandardCharsets.UTF_8);
 
       int artistLen = in.readInt();
+      if (artistLen < 0 || artistLen > MAX_METADATA_BYTES || in.available() < artistLen + 4) {
+        return;
+      }
       byte[] artistBytes = new byte[artistLen];
       in.readFully(artistBytes);
       String artist = new String(artistBytes, java.nio.charset.StandardCharsets.UTF_8);
 
       int ownerLen = in.readInt();
+      if (ownerLen < 0 || ownerLen > MAX_METADATA_BYTES || in.available() < ownerLen) {
+        return;
+      }
       byte[] ownerBytes = new byte[ownerLen];
       in.readFully(ownerBytes);
       String owner = new String(ownerBytes, java.nio.charset.StandardCharsets.UTF_8);

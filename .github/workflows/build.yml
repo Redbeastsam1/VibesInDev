@@ -48,7 +48,7 @@ jobs:
         working-directory: ./client
         run: |
           chmod +x ./gradlew
-          ./gradlew build -x test
+          ./gradlew build
           for f in build/libs/vibesindev-*.jar; do
             if [[ "$f" != *-sources.jar ]]; then
               cp "$f" "${f/vibesindev-/VibesInDev-Client-Fabric-}"

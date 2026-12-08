@@ -2,6 +2,7 @@ package dev.redbeastsam.vibesindev.spotify;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import java.util.List;
+import java.util.concurrent.CompletionException;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -86,8 +87,12 @@ public final class SpotifyAuthBookListener implements Listener {
   public void onBookEdit(PlayerEditBookEvent event) {
     Player player = event.getPlayer();
 
-    // Check if the item is our Spotify Auth Book
-    ItemStack foundItem = player.getInventory().getItem(event.getSlot());
+    // Check if the item is our Spotify Auth Book (slot == -1 indicates off-hand edit in Bukkit)
+    final int slot = event.getSlot();
+    ItemStack foundItem =
+        (slot < 0)
+            ? player.getInventory().getItemInOffHand()
+            : player.getInventory().getItem(slot);
     if (foundItem == null || foundItem.getType() != Material.WRITABLE_BOOK) {
       if (player.getInventory().getItemInMainHand().getType() == Material.WRITABLE_BOOK) {
         foundItem = player.getInventory().getItemInMainHand();
@@ -135,19 +140,28 @@ public final class SpotifyAuthBookListener implements Listener {
 
     // Cancel the book edit and remove the book from the player's inventory
     event.setCancelled(true);
-    final int slot = event.getSlot();
     plugin
         .getServer()
         .getScheduler()
         .runTask(
             plugin,
             () -> {
-              if (player.getInventory().getItemInMainHand().isSimilar(bookItem)) {
+              if (!player.isOnline()) {
+                return;
+              }
+              if (slot < 0) {
+                if (player.getInventory().getItemInOffHand().isSimilar(bookItem)) {
+                  player.getInventory().setItemInOffHand(null);
+                }
+              } else if (player.getInventory().getItemInMainHand().isSimilar(bookItem)) {
                 player.getInventory().setItemInMainHand(null);
               } else if (player.getInventory().getItemInOffHand().isSimilar(bookItem)) {
                 player.getInventory().setItemInOffHand(null);
               } else {
-                player.getInventory().setItem(slot, null);
+                ItemStack slotItem = player.getInventory().getItem(slot);
+                if (slotItem != null && slotItem.isSimilar(bookItem)) {
+                  player.getInventory().setItem(slot, null);
+                }
               }
               player.updateInventory();
             });
@@ -159,16 +173,35 @@ public final class SpotifyAuthBookListener implements Listener {
       plugin
           .spotify()
           .exchangeCodeForPlayer(player, content)
-          .thenAccept(msg -> player.sendMessage(ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg))
-          .exceptionally(
-              err -> {
-                player.sendMessage(
-                    ChatColor.RED + "✖ Spotify authentication failed: " + err.getMessage());
-                player.sendMessage(
-                    ChatColor.YELLOW
-                        + "💡 Make sure you copied the complete URL from your browser address"
-                        + " bar.");
-                return null;
+          .whenComplete(
+              (msg, err) -> {
+                Runnable deliver =
+                    () -> {
+                      if (!player.isOnline()) {
+                        return;
+                      }
+                      if (err != null) {
+                        Throwable cause =
+                            (err instanceof CompletionException && err.getCause() != null)
+                                ? err.getCause()
+                                : err;
+                        player.sendMessage(
+                            ChatColor.RED
+                                + "✖ Spotify authentication failed: "
+                                + cause.getMessage());
+                        player.sendMessage(
+                            ChatColor.YELLOW
+                                + "💡 Make sure you copied the complete URL from your browser"
+                                + " address bar.");
+                      } else {
+                        player.sendMessage(ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg);
+                      }
+                    };
+                if (plugin.getServer().isPrimaryThread()) {
+                  deliver.run();
+                } else {
+                  plugin.getServer().getScheduler().runTask(plugin, deliver);
+                }
               });
     }
   }

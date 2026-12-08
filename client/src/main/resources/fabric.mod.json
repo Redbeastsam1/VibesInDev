@@ -24,7 +24,6 @@
         ]
     },
     "mixins": [
-        "vibesindev.mixins.json",
         {
             "config": "vibesindev.client.mixins.json",
             "environment": "client"

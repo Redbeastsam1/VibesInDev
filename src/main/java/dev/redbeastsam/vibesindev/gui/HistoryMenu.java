@@ -1,9 +1,13 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.party.MusicParty;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
@@ -14,9 +18,6 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 
 /**
  * History GUI - shows the last N songs the player has listened to. Click a track to replay it
@@ -43,11 +44,11 @@ public final class HistoryMenu implements Listener {
   public void open(Player player, int page) {
     List<Track> history = plugin.queues().history(player.getUniqueId());
 
-    HistoryHolder holder = new HistoryHolder(page);
+    HistoryHolder holder = new HistoryHolder(page, new HashMap<>());
     Inventory inv = Bukkit.createInventory(holder, 54, TITLE);
 
-    fill(inv);
-    populate(inv, player, history, page);
+    GuiUtils.fillTopAndBottom(inv, Material.BLACK_STAINED_GLASS_PANE);
+    populate(inv, history, page, holder.slotTrackIds());
 
     player.openInventory(inv);
   }
@@ -56,7 +57,8 @@ public final class HistoryMenu implements Listener {
   // Populate
   // -----------------------------------------------------------------------
 
-  private void populate(Inventory inv, Player player, List<Track> history, int page) {
+  private void populate(
+      Inventory inv, List<Track> history, int page, Map<Integer, String> slotTrackIds) {
     // --- Header slot 4: summary ---
     List<String> summaryLore = new ArrayList<>();
     summaryLore.add(ChatColor.GRAY + "Total tracks: " + ChatColor.WHITE + history.size());
@@ -66,7 +68,7 @@ public final class HistoryMenu implements Listener {
     summaryLore.add(ChatColor.AQUA + "Shift-click to add to queue");
     inv.setItem(
         4,
-        item(
+        GuiUtils.item(
             Material.BOOK,
             ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Play History",
             summaryLore));
@@ -74,13 +76,14 @@ public final class HistoryMenu implements Listener {
     if (history.isEmpty()) {
       inv.setItem(
           22,
-          item(
+          GuiUtils.item(
               Material.BARRIER,
               ChatColor.GRAY + "No history yet",
               List.of(ChatColor.DARK_GRAY + "Play some songs first!")));
     }
 
     // --- Track slots 9-44 ---
+    slotTrackIds.clear();
     int start = page * PAGE_SIZE;
     int end = Math.min(start + PAGE_SIZE, history.size());
 
@@ -88,6 +91,7 @@ public final class HistoryMenu implements Listener {
       Track t = history.get(i);
       int slot = 9 + (i - start);
       int pos = i + 1;
+      slotTrackIds.put(slot, t.id());
 
       List<String> lore = new ArrayList<>();
       lore.add(ChatColor.GRAY + "Artist: " + ChatColor.WHITE + t.artist());
@@ -96,15 +100,17 @@ public final class HistoryMenu implements Listener {
       lore.add(ChatColor.GREEN + "Click to replay");
       lore.add(ChatColor.AQUA + "Shift-click to add to queue");
 
-      Material disc = discForPosition(pos);
-      inv.setItem(slot, item(disc, ChatColor.WHITE + String.valueOf(pos) + ". " + t.title(), lore));
+      Material disc = GuiUtils.discForPosition(i);
+      inv.setItem(
+          slot,
+          GuiUtils.item(disc, ChatColor.WHITE + String.valueOf(pos) + ". " + t.title(), lore));
     }
 
     // --- Bottom bar ---
     // Slot 45: clear history
     inv.setItem(
         45,
-        item(
+        GuiUtils.item(
             Material.LAVA_BUCKET,
             ChatColor.RED + "Clear History",
             List.of(ChatColor.GRAY + "Remove your entire play history")));
@@ -113,7 +119,7 @@ public final class HistoryMenu implements Listener {
     if (page > 0) {
       inv.setItem(
           46,
-          item(
+          GuiUtils.item(
               Material.ARROW,
               ChatColor.YELLOW + "<< Previous Page",
               List.of(ChatColor.GRAY + "Page " + page)));
@@ -123,7 +129,7 @@ public final class HistoryMenu implements Listener {
     if (end < history.size()) {
       inv.setItem(
           52,
-          item(
+          GuiUtils.item(
               Material.ARROW,
               ChatColor.YELLOW + "Next Page >>",
               List.of(ChatColor.GRAY + "Page " + (page + 2))));
@@ -132,7 +138,7 @@ public final class HistoryMenu implements Listener {
     // Slot 49: play all (re-queue entire history)
     inv.setItem(
         49,
-        item(
+        GuiUtils.item(
             Material.JUKEBOX,
             ChatColor.GREEN + "Play All",
             List.of(ChatColor.GRAY + "Add all history tracks to your queue")));
@@ -140,7 +146,7 @@ public final class HistoryMenu implements Listener {
     // Slot 53: back
     inv.setItem(
         53,
-        item(
+        GuiUtils.item(
             Material.BARRIER,
             ChatColor.RED + "Back",
             List.of(ChatColor.GRAY + "Return to main menu")));
@@ -157,73 +163,98 @@ public final class HistoryMenu implements Listener {
     if (!(top.getHolder() instanceof HistoryHolder hh)) return;
 
     event.setCancelled(true);
-    if (event.getRawSlot() >= top.getSize()) return;
-
     int slot = event.getRawSlot();
+    if (slot < 0 || slot >= top.getSize()) return;
+
     int page = hh.page();
     List<Track> history = plugin.queues().history(player.getUniqueId());
     boolean shift = event.isShiftClick();
 
     // --- Track slots 9-44 ---
     if (slot >= 9 && slot <= 44) {
+      String expectedTrackId = hh.slotTrackIds().get(slot);
+      if (expectedTrackId == null) {
+        return;
+      }
+
+      if (shift) {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
+      } else if (!CommandUtils.has(player, "vibesindev.play")) {
+        CommandUtils.deny(player);
+        return;
+      }
+
+      MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+      if (party != null && !party.isOwner(player.getUniqueId())) {
+        player.sendMessage(
+            ChatColor.RED
+                + (shift
+                    ? "Only the party owner can modify the party queue."
+                    : "Only the party owner can control party playback."));
+        return;
+      }
+
       int index = page * PAGE_SIZE + (slot - 9);
-      if (index < history.size()) {
-        Track t = history.get(index);
-        dev.redbeastsam.vibesindev.party.MusicParty party =
-            plugin.parties().getPartyByPlayer(player.getUniqueId());
-        if (shift) {
-          // Add to queue
-          try {
-            if (party != null) {
-              if (!party.isOwner(player.getUniqueId())) {
-                player.sendMessage(
-                    ChatColor.RED + "Only the party owner can modify the party queue.");
-                return;
-              }
-              party.enqueue(t);
-              player.sendMessage(
-                  ChatColor.GREEN + "Added to party queue: " + ChatColor.WHITE + t.title());
-            } else {
-              plugin.queues().enqueue(player.getUniqueId(), t);
-              player.sendMessage(
-                  ChatColor.GREEN + "Added to queue: " + ChatColor.WHITE + t.title());
-            }
-          } catch (IllegalStateException e) {
-            player.sendMessage(ChatColor.RED + "Queue is full.");
-          }
-        } else {
-          // Replay track directly (supports both URLs and cached Spotify tracks)
+      if (index < 0
+          || index >= history.size()
+          || !expectedTrackId.equals(history.get(index).id())) {
+        player.sendMessage(ChatColor.YELLOW + "History updated; refreshing view.");
+        refreshLater(top, player, page);
+        return;
+      }
+
+      Track t = history.get(index);
+      if (shift) {
+        // Add to queue
+        try {
           if (party != null) {
-            if (!party.isOwner(player.getUniqueId())) {
-              player.sendMessage(
-                  ChatColor.RED + "Only the party owner can control party playback.");
-              return;
-            }
-            player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
-            plugin.playback().playParty(player, t);
+            party.enqueue(t);
+            player.sendMessage(
+                ChatColor.GREEN + "Added to party queue: " + ChatColor.WHITE + t.title());
           } else {
-            player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
-            plugin.playback().playNow(player, t);
+            plugin.queues().enqueue(player.getUniqueId(), t);
+            player.sendMessage(
+                ChatColor.GREEN + "Added to queue: " + ChatColor.WHITE + t.title());
           }
+        } catch (IllegalStateException e) {
+          player.sendMessage(ChatColor.RED + "Queue is full.");
+        }
+      } else {
+        // Replay track directly (supports both URLs and cached Spotify tracks)
+        player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
+        if (party != null) {
+          plugin.playback().playParty(player, t);
+        } else {
+          plugin.playback().playNow(player, t);
         }
       }
-      refreshLater(player, page);
+      refreshLater(top, player, page);
       return;
     }
 
     switch (slot) {
       case 45 -> {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         plugin.queues().clearHistory(player.getUniqueId());
         player.sendMessage(ChatColor.RED + "Play history cleared.");
-        refreshLater(player, 0);
+        refreshLater(top, player, 0);
       }
       case 46 -> {
-        if (page > 0) reopenLater(player, page - 1);
+        if (page > 0) reopenLater(top, player, page - 1);
       }
       case 49 -> {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         // Queue all history tracks
-        dev.redbeastsam.vibesindev.party.MusicParty party =
-            plugin.parties().getPartyByPlayer(player.getUniqueId());
+        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null && !party.isOwner(player.getUniqueId())) {
           player.sendMessage(ChatColor.RED + "Only the party owner can modify the party queue.");
           return;
@@ -247,10 +278,10 @@ public final class HistoryMenu implements Listener {
                 + queued
                 + " tracks from history to "
                 + (party != null ? "party queue." : "queue."));
-        refreshLater(player, page);
+        refreshLater(top, player, page);
       }
       case 52 -> {
-        if ((page + 1) * PAGE_SIZE < history.size()) reopenLater(player, page + 1);
+        if ((page + 1) * PAGE_SIZE < history.size()) reopenLater(top, player, page + 1);
       }
       case 53 -> plugin.musicMenu().open(player);
       default -> {}
@@ -268,49 +299,26 @@ public final class HistoryMenu implements Listener {
   // Helpers
   // -----------------------------------------------------------------------
 
-  private void refreshLater(Player player, int page) {
-    Bukkit.getScheduler().runTask(plugin, () -> open(player, page));
+  private void refreshLater(Inventory expectedTop, Player player, int page) {
+    Bukkit.getScheduler()
+        .runTask(
+            plugin,
+            () -> {
+              if (!GuiUtils.isViewingTopInventory(player, expectedTop)) return;
+              open(player, page);
+            });
   }
 
-  private void reopenLater(Player player, int page) {
-    Bukkit.getScheduler().runTask(plugin, () -> open(player, page));
-  }
-
-  private Material discForPosition(int pos) {
-    Material[] discs = {
-      Material.MUSIC_DISC_13, Material.MUSIC_DISC_CAT,
-      Material.MUSIC_DISC_BLOCKS, Material.MUSIC_DISC_CHIRP,
-      Material.MUSIC_DISC_FAR, Material.MUSIC_DISC_MALL,
-      Material.MUSIC_DISC_MELLOHI, Material.MUSIC_DISC_STAL,
-      Material.MUSIC_DISC_STRAD, Material.MUSIC_DISC_WARD,
-      Material.MUSIC_DISC_11, Material.MUSIC_DISC_WAIT
-    };
-    return discs[(pos - 1) % discs.length];
-  }
-
-  private void fill(Inventory inv) {
-    ItemStack filler = item(Material.BLACK_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < 9; i++) inv.setItem(i, filler); // header row
-    for (int i = 45; i < 54; i++) inv.setItem(i, filler); // footer row
-  }
-
-  private ItemStack item(Material mat, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(mat);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES, ItemFlag.HIDE_ENCHANTS);
-      stack.setItemMeta(meta);
-    }
-    return stack;
+  private void reopenLater(Inventory expectedTop, Player player, int page) {
+    refreshLater(expectedTop, player, page);
   }
 
   // -----------------------------------------------------------------------
   // Holder
   // -----------------------------------------------------------------------
 
-  private record HistoryHolder(int page) implements InventoryHolder {
+  private record HistoryHolder(int page, Map<Integer, String> slotTrackIds)
+      implements InventoryHolder {
     @Override
     public Inventory getInventory() {
       return null;

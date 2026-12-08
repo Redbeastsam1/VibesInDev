@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import dev.redbeastsam.vibesindev.playback.PlaybackSession;
@@ -17,9 +18,6 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 
 /**
  * Main /music GUI - 3-row (27-slot) chest menu.
@@ -58,8 +56,7 @@ public final class MusicMenu implements Listener {
   }
 
   private void populate(Inventory inv, Player player) {
-    ItemStack border = item(Material.BLACK_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, border);
+    GuiUtils.fill(inv, Material.BLACK_STAINED_GLASS_PANE);
 
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
     PlaybackSession session =
@@ -87,7 +84,7 @@ public final class MusicMenu implements Listener {
             ChatColor.GRAY
                 + "Position: "
                 + ChatColor.WHITE
-                + formatTime(session.getPositionMs() / 1000));
+                + GuiUtils.formatMs(session.getPositionMs()));
       }
       lore.add("");
       PlaybackState state = session != null ? session.getState() : PlaybackState.IDLE;
@@ -103,11 +100,12 @@ public final class MusicMenu implements Listener {
       }
       inv.setItem(
           SLOT_NOW,
-          item(Material.JUKEBOX, ChatColor.AQUA + "" + ChatColor.BOLD + track.title(), lore));
+          GuiUtils.item(
+              Material.JUKEBOX, ChatColor.AQUA + "" + ChatColor.BOLD + track.title(), lore));
     } else {
       inv.setItem(
           SLOT_NOW,
-          item(
+          GuiUtils.item(
               Material.MUSIC_DISC_13,
               ChatColor.GRAY + "Nothing Playing",
               List.of(ChatColor.DARK_GRAY + "Play a song with /music play")));
@@ -116,7 +114,7 @@ public final class MusicMenu implements Listener {
     // Previous
     inv.setItem(
         SLOT_PREV,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.WHITE + "<< Previous",
             List.of(ChatColor.GRAY + "Go to the previous track")));
@@ -125,21 +123,21 @@ public final class MusicMenu implements Listener {
     if (!playing || track == null) {
       inv.setItem(
           SLOT_PLAYPAUSE,
-          item(
+          GuiUtils.item(
               Material.GRAY_DYE,
               ChatColor.GRAY + "Idle",
               List.of(ChatColor.DARK_GRAY + "No music is currently active.")));
     } else if (paused) {
       inv.setItem(
           SLOT_PLAYPAUSE,
-          item(
+          GuiUtils.item(
               Material.LIME_DYE,
               ChatColor.GREEN + "" + ChatColor.BOLD + "Resume",
               List.of(ChatColor.GRAY + "Click to resume playback")));
     } else {
       inv.setItem(
           SLOT_PLAYPAUSE,
-          item(
+          GuiUtils.item(
               Material.YELLOW_DYE,
               ChatColor.YELLOW + "" + ChatColor.BOLD + "Pause",
               List.of(ChatColor.GRAY + "Click to pause playback")));
@@ -154,12 +152,12 @@ public final class MusicMenu implements Listener {
     queueLore.add(ChatColor.YELLOW + "Click to manage queue");
     inv.setItem(
         SLOT_QUEUE_BTN,
-        item(Material.CHEST, ChatColor.GOLD + "" + ChatColor.BOLD + "Queue", queueLore));
+        GuiUtils.item(Material.CHEST, ChatColor.GOLD + "" + ChatColor.BOLD + "Queue", queueLore));
 
     // Next
     inv.setItem(
         SLOT_NEXT,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.WHITE + "Next >>",
             List.of(ChatColor.GRAY + "Skip to the next track")));
@@ -172,7 +170,7 @@ public final class MusicMenu implements Listener {
               : plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
       inv.setItem(
           SLOT_AUTOPLAY,
-          item(
+          GuiUtils.item(
               autoplay ? Material.LIME_DYE : Material.GRAY_DYE,
               (autoplay ? ChatColor.GREEN : ChatColor.GRAY)
                   + ""
@@ -193,7 +191,7 @@ public final class MusicMenu implements Listener {
     int volPct = Math.round(vol * 100.0F);
     inv.setItem(
         SLOT_VOL_DOWN,
-        item(
+        GuiUtils.item(
             Material.RED_DYE,
             ChatColor.RED + "Volume -",
             List.of(
@@ -201,13 +199,13 @@ public final class MusicMenu implements Listener {
                 ChatColor.GRAY + "Click to decrease by 10%")));
     inv.setItem(
         SLOT_VOL_DISP,
-        item(
+        GuiUtils.item(
             Material.COMPARATOR,
             ChatColor.YELLOW + "Volume: " + ChatColor.WHITE + volPct + "%",
             List.of(ChatColor.GRAY + buildVolumeBar(vol))));
     inv.setItem(
         SLOT_VOL_UP,
-        item(
+        GuiUtils.item(
             Material.LIME_DYE,
             ChatColor.GREEN + "Volume +",
             List.of(
@@ -217,7 +215,7 @@ public final class MusicMenu implements Listener {
     // Stop
     inv.setItem(
         SLOT_STOP,
-        item(
+        GuiUtils.item(
             Material.BARRIER,
             ChatColor.RED + "" + ChatColor.BOLD + "Stop",
             List.of(ChatColor.GRAY + "Stop music playback entirely")));
@@ -225,7 +223,7 @@ public final class MusicMenu implements Listener {
     // Playlists
     inv.setItem(
         SLOT_PLAYLISTS,
-        item(
+        GuiUtils.item(
             Material.JUKEBOX,
             ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Playlists",
             List.of(
@@ -235,7 +233,7 @@ public final class MusicMenu implements Listener {
     // Now Playing (detailed - links to NowPlayingMenu)
     inv.setItem(
         SLOT_NOWLINK,
-        item(
+        GuiUtils.item(
             Material.MUSIC_DISC_CAT,
             ChatColor.AQUA + "Now Playing",
             List.of(ChatColor.GRAY + "Repeat, Shuffle & detailed view")));
@@ -254,14 +252,14 @@ public final class MusicMenu implements Listener {
       partyLore.add(ChatColor.YELLOW + "Click to view party info");
       inv.setItem(
           SLOT_PARTY,
-          item(
+          GuiUtils.item(
               Material.PLAYER_HEAD,
               ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Party",
               partyLore));
     } else {
       inv.setItem(
           SLOT_PARTY,
-          item(
+          GuiUtils.item(
               Material.SKELETON_SKULL,
               ChatColor.GRAY + "No Party",
               List.of(ChatColor.DARK_GRAY + "Use /music party create")));
@@ -274,15 +272,19 @@ public final class MusicMenu implements Listener {
     Inventory top = event.getView().getTopInventory();
     if (!(top.getHolder() instanceof MusicMenuHolder)) return;
     event.setCancelled(true);
-    if (event.getRawSlot() >= top.getSize()) return;
-
     int slot = event.getRawSlot();
+    if (slot < 0 || slot >= top.getSize()) return;
+
     switch (slot) {
       case SLOT_PLAYLISTS -> plugin.playlistsMenu().open(player);
       case SLOT_AUTOPLAY -> {
         if (plugin.recommendations() != null) {
           MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
           if (party != null) {
+            if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+              CommandUtils.deny(player);
+              return;
+            }
             if (!party.isOwner(player.getUniqueId())) {
               player.sendMessage(
                   ChatColor.RED + "Only the party owner can control party autoplay.");
@@ -309,6 +311,10 @@ public final class MusicMenu implements Listener {
                         + " party autoplay.",
                     player.getUniqueId());
           } else {
+            if (!CommandUtils.has(player, "vibesindev.play")) {
+              CommandUtils.deny(player);
+              return;
+            }
             boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
             plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
             player.sendMessage(
@@ -321,6 +327,10 @@ public final class MusicMenu implements Listener {
         }
       }
       case SLOT_PREV -> {
+        if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
           plugin.playback().partyPrevious(player);
@@ -330,6 +340,10 @@ public final class MusicMenu implements Listener {
         refreshLater(top, player);
       }
       case SLOT_PLAYPAUSE -> {
+        if (!CommandUtils.has(player, "vibesindev.pause")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
           if (!party.isOwner(player.getUniqueId())) {
@@ -354,6 +368,10 @@ public final class MusicMenu implements Listener {
       }
       case SLOT_QUEUE_BTN -> plugin.queueMenu().open(player);
       case SLOT_NEXT -> {
+        if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
           plugin.playback().partyNext(player);
@@ -363,6 +381,10 @@ public final class MusicMenu implements Listener {
         refreshLater(top, player);
       }
       case SLOT_VOL_DOWN -> {
+        if (!CommandUtils.has(player, "vibesindev.use")) {
+          CommandUtils.deny(player);
+          return;
+        }
         float v = plugin.network().changeVolume(player, -0.10F);
         player.sendMessage(
             ChatColor.YELLOW + "Volume: " + ChatColor.WHITE + Math.round(v * 100) + "%");
@@ -377,6 +399,10 @@ public final class MusicMenu implements Listener {
                 + "%");
       }
       case SLOT_STOP -> {
+        if (!CommandUtils.has(player, "vibesindev.stop")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
           plugin.playback().partyStop(player);
@@ -400,6 +426,10 @@ public final class MusicMenu implements Listener {
         }
       }
       case SLOT_VOL_UP -> {
+        if (!CommandUtils.has(player, "vibesindev.use")) {
+          CommandUtils.deny(player);
+          return;
+        }
         float v = plugin.network().changeVolume(player, 0.10F);
         player.sendMessage(
             ChatColor.YELLOW + "Volume: " + ChatColor.WHITE + Math.round(v * 100) + "%");
@@ -421,6 +451,7 @@ public final class MusicMenu implements Listener {
         .runTask(
             plugin,
             () -> {
+              if (!GuiUtils.isViewingTopInventory(player, inv)) return;
               inv.clear();
               populate(inv, player);
             });
@@ -429,13 +460,6 @@ public final class MusicMenu implements Listener {
   private Track resolveCurrentTrack(PlaybackSession session, MusicParty party) {
     if (party != null && party.getCurrentTrack() != null) return party.getCurrentTrack();
     return session != null ? session.getTrack() : null;
-  }
-
-  private String formatTime(long totalSeconds) {
-    long h = totalSeconds / 3600;
-    long m = (totalSeconds % 3600) / 60;
-    long s = totalSeconds % 60;
-    return h > 0 ? String.format("%d:%02d:%02d", h, m, s) : String.format("%d:%02d", m, s);
   }
 
   private ChatColor stateColor(PlaybackState state) {
@@ -453,18 +477,6 @@ public final class MusicMenu implements Listener {
     StringBuilder bar = new StringBuilder("[");
     for (int i = 0; i < 10; i++) bar.append(i < filled ? "|" : ".");
     return bar + "]";
-  }
-
-  private ItemStack item(Material mat, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(mat);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES, ItemFlag.HIDE_ENCHANTS);
-      stack.setItemMeta(meta);
-    }
-    return stack;
   }
 
   private static final class MusicMenuHolder implements InventoryHolder {

@@ -200,7 +200,7 @@ recommendations:
 
   # Party listening settings
   party:
-    # Least-misery parameter lambda: Blended = (1 - lambda) * mean + lambda * min
+    # Least-misery penalty factor lambda: Blended = mean - lambda * stddev (clamped to [0.0, 1.0])
     misery-lambda: 0.5
     rotate-leader: false
     rotate-leader-interval: 3
@@ -213,6 +213,9 @@ recommendations:
 
   # Extra protected artist names that contain separators (e.g. "Simon & Garfunkel")
   artist-name-protect: []
+
+  # Regex patterns for filtering reupload channels (case-insensitive)
+  reupload-channel-patterns: []
 
   # Spotify familiar track ingestion
   spotify-familiar:

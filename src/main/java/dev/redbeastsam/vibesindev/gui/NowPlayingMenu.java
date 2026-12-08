@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import dev.redbeastsam.vibesindev.playback.PlaybackSession;
@@ -18,9 +19,6 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 
 /**
  * "Now Playing" sub-menu — opens from the main music GUI (slot 20).
@@ -45,7 +43,7 @@ public final class NowPlayingMenu implements Listener {
 
   public void open(Player player) {
     Inventory inv = Bukkit.createInventory(new NowPlayingHolder(), 27, TITLE);
-    fill(inv);
+    GuiUtils.fill(inv, Material.GRAY_STAINED_GLASS_PANE);
     populate(inv, player);
     player.openInventory(inv);
   }
@@ -67,11 +65,7 @@ public final class NowPlayingMenu implements Listener {
       lore.add(ChatColor.GRAY + "Artist: " + ChatColor.WHITE + track.artist());
       lore.add(ChatColor.GRAY + "Duration: " + ChatColor.WHITE + track.durationText());
 
-      long posMs = session.getPositionMs();
-      long posS = posMs / 1000;
-      long m = posS / 60;
-      long s = posS % 60;
-      String posStr = String.format("%02d:%02d", m, s);
+      String posStr = GuiUtils.formatMs(session.getPositionMs());
       lore.add(
           ChatColor.GRAY + "Position: " + ChatColor.WHITE + posStr + " / " + track.durationText());
 
@@ -84,11 +78,11 @@ public final class NowPlayingMenu implements Listener {
       lore.add("");
       lore.add(ChatColor.DARK_GRAY + "ID: " + track.id());
 
-      inv.setItem(4, item(Material.MUSIC_DISC_13, ChatColor.AQUA + track.title(), lore));
+      inv.setItem(4, GuiUtils.item(Material.MUSIC_DISC_13, ChatColor.AQUA + track.title(), lore));
     } else {
       inv.setItem(
           4,
-          item(
+          GuiUtils.item(
               Material.BARRIER,
               ChatColor.RED + "Nothing Playing",
               List.of(ChatColor.GRAY + "No track is currently active.")));
@@ -97,7 +91,7 @@ public final class NowPlayingMenu implements Listener {
     // --- Previous (10), Play/Pause (13), Next (16) ---
     inv.setItem(
         10,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.WHITE + "⏮ Previous",
             List.of(ChatColor.GRAY + "Go to the previous track")));
@@ -115,21 +109,21 @@ public final class NowPlayingMenu implements Listener {
     if (!playing || track == null) {
       inv.setItem(
           13,
-          item(
+          GuiUtils.item(
               Material.NOTE_BLOCK,
               ChatColor.GRAY + "Nothing Playing",
               List.of(ChatColor.GRAY + "No music is active.")));
     } else if (paused) {
       inv.setItem(
           13,
-          item(
+          GuiUtils.item(
               Material.NOTE_BLOCK,
               ChatColor.GREEN + "▶ Resume",
               List.of(ChatColor.GRAY + "Resume the current track")));
     } else {
       inv.setItem(
           13,
-          item(
+          GuiUtils.item(
               Material.NOTE_BLOCK,
               ChatColor.YELLOW + "⏸ Pause",
               List.of(ChatColor.GRAY + "Pause the current track")));
@@ -137,7 +131,7 @@ public final class NowPlayingMenu implements Listener {
 
     inv.setItem(
         16,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.WHITE + "Next ⏭",
             List.of(ChatColor.GRAY + "Skip to the next track")));
@@ -147,7 +141,7 @@ public final class NowPlayingMenu implements Listener {
       boolean isLiked = plugin.cache().isTrackLiked(player.getUniqueId(), track.id());
       inv.setItem(
           11,
-          item(
+          GuiUtils.item(
               isLiked ? Material.EMERALD : Material.LIME_DYE,
               (isLiked ? ChatColor.GREEN + "❤ Liked" : ChatColor.GREEN + "👍 Like Track"),
               List.of(
@@ -159,7 +153,7 @@ public final class NowPlayingMenu implements Listener {
                       : ChatColor.GREEN + "Click to like (+0.5 affinity)")));
       inv.setItem(
           15,
-          item(
+          GuiUtils.item(
               Material.RED_DYE,
               ChatColor.RED + "👎 Dislike & Skip",
               List.of(
@@ -170,13 +164,13 @@ public final class NowPlayingMenu implements Listener {
     } else {
       inv.setItem(
           11,
-          item(
+          GuiUtils.item(
               Material.GRAY_DYE,
               ChatColor.DARK_GRAY + "👍 Like Track",
               List.of(ChatColor.GRAY + "No track playing.")));
       inv.setItem(
           15,
-          item(
+          GuiUtils.item(
               Material.GRAY_DYE,
               ChatColor.DARK_GRAY + "👎 Dislike Track",
               List.of(ChatColor.GRAY + "No track playing.")));
@@ -184,18 +178,22 @@ public final class NowPlayingMenu implements Listener {
 
     // --- Repeat (22), Shuffle (23) ---
     String repeatName;
+    ChatColor repeatColor;
     boolean shuffle;
     if (party != null) {
-      repeatName = party.getRepeatMode().name();
+      MusicParty.RepeatMode repeatMode = party.getRepeatMode();
+      repeatName = repeatMode.name();
+      repeatColor = GuiUtils.repeatColor(repeatMode);
       shuffle = party.isShuffle();
     } else {
-      repeatName = plugin.queues().getRepeatMode(player.getUniqueId()).name();
+      RepeatMode repeatMode = plugin.queues().getRepeatMode(player.getUniqueId());
+      repeatName = repeatMode.name();
+      repeatColor = GuiUtils.repeatColor(repeatMode);
       shuffle = plugin.queues().isShuffle(player.getUniqueId());
     }
-    ChatColor repeatColor = repeatColor(repeatName);
     inv.setItem(
         22,
-        item(
+        GuiUtils.item(
             Material.REPEATER,
             repeatColor + "Repeat: " + repeatName,
             List.of(
@@ -206,7 +204,7 @@ public final class NowPlayingMenu implements Listener {
 
     inv.setItem(
         23,
-        item(
+        GuiUtils.item(
             shuffle ? Material.COMPARATOR : Material.CLOCK,
             (shuffle ? ChatColor.GREEN : ChatColor.GRAY) + "Shuffle: " + (shuffle ? "ON" : "OFF"),
             List.of(ChatColor.GRAY + "Toggle queue shuffle")));
@@ -219,7 +217,7 @@ public final class NowPlayingMenu implements Listener {
               : plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
       inv.setItem(
           24,
-          item(
+          GuiUtils.item(
               autoplay ? Material.LIME_DYE : Material.GRAY_DYE,
               (autoplay ? ChatColor.GREEN : ChatColor.GRAY)
                   + (party != null ? "Party Autoplay: " : "Autoplay: ")
@@ -236,7 +234,7 @@ public final class NowPlayingMenu implements Listener {
     // --- Back (26) ---
     inv.setItem(
         26,
-        item(
+        GuiUtils.item(
             Material.BARRIER,
             ChatColor.RED + "← Back",
             List.of(ChatColor.GRAY + "Return to main menu")));
@@ -254,14 +252,21 @@ public final class NowPlayingMenu implements Listener {
     if (!(top.getHolder() instanceof NowPlayingHolder)) return;
 
     event.setCancelled(true);
-    if (event.getRawSlot() >= top.getSize()) return;
-
     int slot = event.getRawSlot();
+    if (slot < 0 || slot >= top.getSize()) return;
 
     switch (slot) {
       case 10 -> {
+        if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can control party playback.");
+            return;
+          }
           plugin.playback().partyPrevious(player);
         } else {
           plugin.playback().previous(player);
@@ -270,6 +275,10 @@ public final class NowPlayingMenu implements Listener {
         refreshLater(top, player);
       }
       case 11 -> {
+        if (!CommandUtils.has(player, "vibesindev.use")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         PlaybackSession sess =
             (party != null)
@@ -310,6 +319,16 @@ public final class NowPlayingMenu implements Listener {
       }
       case 15 -> {
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+        boolean partyNonOwner = party != null && !party.isOwner(player.getUniqueId());
+        if (partyNonOwner) {
+          if (!CommandUtils.has(player, "vibesindev.use")) {
+            CommandUtils.deny(player);
+            return;
+          }
+        } else if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
         PlaybackSession sess =
             (party != null)
                 ? plugin.playback().getSession(party.getPartyId())
@@ -324,17 +343,27 @@ public final class NowPlayingMenu implements Listener {
           }
           plugin.cache().recordTrackLiked(player.getUniqueId(), cur.id(), false);
           plugin.cache().recordTrackSkipped(player.getUniqueId(), cur.id());
-          player.sendMessage(
-              ChatColor.RED
-                  + "👎 Disliked "
-                  + ChatColor.WHITE
-                  + cur.title()
-                  + ChatColor.RED
-                  + ". 7-day cooldown applied. Skipping...");
-          if (party != null) {
-            plugin.playback().partyNext(player);
+          if (partyNonOwner) {
+            player.sendMessage(
+                ChatColor.RED
+                    + "👎 Disliked "
+                    + ChatColor.WHITE
+                    + cur.title()
+                    + ChatColor.RED
+                    + ". 7-day cooldown applied for your profile.");
           } else {
-            plugin.playback().next(player);
+            player.sendMessage(
+                ChatColor.RED
+                    + "👎 Disliked "
+                    + ChatColor.WHITE
+                    + cur.title()
+                    + ChatColor.RED
+                    + ". 7-day cooldown applied. Skipping...");
+            if (party != null) {
+              plugin.playback().partyNext(player);
+            } else {
+              plugin.playback().next(player);
+            }
           }
           refreshLater(top, player);
         } else {
@@ -342,6 +371,10 @@ public final class NowPlayingMenu implements Listener {
         }
       }
       case 13 -> {
+        if (!CommandUtils.has(player, "vibesindev.pause")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
           if (!party.isOwner(player.getUniqueId())) {
@@ -367,8 +400,16 @@ public final class NowPlayingMenu implements Listener {
         refreshLater(top, player);
       }
       case 16 -> {
+        if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can control party playback.");
+            return;
+          }
           plugin.playback().partyNext(player);
         } else {
           plugin.playback().next(player);
@@ -379,6 +420,10 @@ public final class NowPlayingMenu implements Listener {
       case 22 -> {
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
+          if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+            CommandUtils.deny(player);
+            return;
+          }
           if (!party.isOwner(player.getUniqueId())) {
             player.sendMessage(ChatColor.RED + "Only the party owner can change repeat mode.");
             return;
@@ -403,6 +448,10 @@ public final class NowPlayingMenu implements Listener {
           player.sendMessage(repeatMsg);
           plugin.playback().broadcastToParty(party, repeatMsg, player.getUniqueId());
         } else {
+          if (!CommandUtils.has(player, "vibesindev.queue")) {
+            CommandUtils.deny(player);
+            return;
+          }
           // Cycle repeat: OFF → TRACK → QUEUE → OFF
           RepeatMode current = plugin.queues().getRepeatMode(player.getUniqueId());
           RepeatMode next =
@@ -419,6 +468,10 @@ public final class NowPlayingMenu implements Listener {
       case 23 -> {
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
+          if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+            CommandUtils.deny(player);
+            return;
+          }
           if (!party.isOwner(player.getUniqueId())) {
             player.sendMessage(ChatColor.RED + "Only the party owner can change shuffle.");
             return;
@@ -434,6 +487,10 @@ public final class NowPlayingMenu implements Listener {
           player.sendMessage(shuffleMsg);
           plugin.playback().broadcastToParty(party, shuffleMsg, player.getUniqueId());
         } else {
+          if (!CommandUtils.has(player, "vibesindev.queue")) {
+            CommandUtils.deny(player);
+            return;
+          }
           boolean was = plugin.queues().isShuffle(player.getUniqueId());
           plugin.queues().setShuffle(player.getUniqueId(), !was);
           player.sendMessage(ChatColor.GREEN + "Shuffle: " + (!was ? "ON" : "OFF"));
@@ -444,6 +501,10 @@ public final class NowPlayingMenu implements Listener {
         if (plugin.recommendations() != null) {
           MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
           if (party != null) {
+            if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+              CommandUtils.deny(player);
+              return;
+            }
             if (!party.isOwner(player.getUniqueId())) {
               player.sendMessage(
                   ChatColor.RED + "Only the party owner can control party autoplay.");
@@ -470,6 +531,10 @@ public final class NowPlayingMenu implements Listener {
                         + " party autoplay.",
                     player.getUniqueId());
           } else {
+            if (!CommandUtils.has(player, "vibesindev.play")) {
+              CommandUtils.deny(player);
+              return;
+            }
             boolean was = plugin.recommendations().isAutoplayEnabled(player.getUniqueId());
             plugin.recommendations().setAutoplay(player.getUniqueId(), !was);
             player.sendMessage(
@@ -506,35 +571,10 @@ public final class NowPlayingMenu implements Listener {
         .runTask(
             plugin,
             () -> {
-              fill(inv);
+              if (!GuiUtils.isViewingTopInventory(player, inv)) return;
+              GuiUtils.fill(inv, Material.GRAY_STAINED_GLASS_PANE);
               populate(inv, player);
             });
-  }
-
-  private ChatColor repeatColor(String mode) {
-    return switch (mode) {
-      case "OFF" -> ChatColor.GRAY;
-      case "TRACK", "ONE" -> ChatColor.YELLOW;
-      case "QUEUE", "ALL" -> ChatColor.GREEN;
-      default -> ChatColor.GREEN;
-    };
-  }
-
-  private void fill(Inventory inv) {
-    ItemStack filler = item(Material.GRAY_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, filler);
-  }
-
-  private ItemStack item(Material mat, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(mat);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-      stack.setItemMeta(meta);
-    }
-    return stack;
   }
 
   // =========================================================

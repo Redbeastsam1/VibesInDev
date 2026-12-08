@@ -106,15 +106,39 @@ final class PartyCommandHandler {
 
       case "play" -> partyPlay(player, args);
 
-      case "pause" -> plugin.playback().partyPause(player);
+      case "pause" -> {
+        if (!CommandUtils.has(player, "vibesindev.pause")) {
+          CommandUtils.deny(player);
+          return;
+        }
+        plugin.playback().partyPause(player);
+      }
 
-      case "resume" -> plugin.playback().partyResume(player);
+      case "resume" -> {
+        if (!CommandUtils.has(player, "vibesindev.pause")) {
+          CommandUtils.deny(player);
+          return;
+        }
+        plugin.playback().partyResume(player);
+      }
 
-      case "skip" -> plugin.playback().partyNext(player);
+      case "skip" -> {
+        if (!CommandUtils.has(player, "vibesindev.skip")) {
+          CommandUtils.deny(player);
+          return;
+        }
+        plugin.playback().partyNext(player);
+      }
 
       case "seek" -> partySeek(player, args);
 
-      case "stop" -> plugin.playback().partyStop(player);
+      case "stop" -> {
+        if (!CommandUtils.has(player, "vibesindev.stop")) {
+          CommandUtils.deny(player);
+          return;
+        }
+        plugin.playback().partyStop(player);
+      }
 
       case "queue" -> partyQueue(player);
 
@@ -162,6 +186,10 @@ final class PartyCommandHandler {
      * invites someone while not already in a party.
      */
     if (party == null) {
+      if (!CommandUtils.has(player, "vibesindev.party.create")) {
+        CommandUtils.deny(player);
+        return;
+      }
       party = plugin.parties().createParty(player.getUniqueId());
 
       player.sendMessage(ChatColor.GREEN + "✓ " + ChatColor.WHITE + "Party created.");
@@ -510,6 +538,10 @@ final class PartyCommandHandler {
   }
 
   private void partyPlay(Player player, String[] args) {
+    if (!CommandUtils.has(player, "vibesindev.play")) {
+      CommandUtils.deny(player);
+      return;
+    }
     if (args.length < 3) {
       player.sendMessage(ChatColor.YELLOW + "Usage: /music party play <song name or URL>");
       return;
@@ -683,6 +715,10 @@ final class PartyCommandHandler {
 
 
   private void partySeek(Player player, String[] args) {
+    if (!CommandUtils.has(player, "vibesindev.seek")) {
+      CommandUtils.deny(player);
+      return;
+    }
     if (args.length < 3) {
       player.sendMessage(ChatColor.RED + "Usage: /music party seek <time>");
       return;

@@ -1,28 +1,25 @@
 package dev.redbeastsam.vibesindev.cache;
 
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Stream;
 
 public final class TrackCache implements AutoCloseable {
   public record TasteProfileSnapshot(
@@ -90,11 +87,8 @@ public final class TrackCache implements AutoCloseable {
   private final Path audio;
   private final Path raw;
   private final VibesInDevPlugin plugin;
-  private final String dbUrl;
-  private static final int MAX_POOL_SIZE = 4;
-  private final java.util.concurrent.ConcurrentLinkedDeque<Connection> connectionPool =
-      new java.util.concurrent.ConcurrentLinkedDeque<>();
-  private volatile boolean poolClosed = false;
+  private final SqliteConnectionPool pool;
+  private final RecommendationDao recommendationDao;
   private static final long CLEANUP_COOLDOWN_MS = 5 * 60 * 1000L;
   private volatile long lastCleanupCheck = 0;
 
@@ -117,7 +111,9 @@ public final class TrackCache implements AutoCloseable {
       throw new RuntimeException("Could not create cache directories", e);
     }
 
-    dbUrl = "jdbc:sqlite:" + root.resolve("metadata.db").toAbsolutePath().toString();
+    String dbUrl = "jdbc:sqlite:" + root.resolve("metadata.db").toAbsolutePath().toString();
+    this.pool = new SqliteConnectionPool(dbUrl);
+    this.recommendationDao = new RecommendationDao(pool, plugin.getLogger());
     initDatabase();
     validateCache();
   }
@@ -149,9 +145,17 @@ public final class TrackCache implements AutoCloseable {
               + "track_id TEXT NOT NULL, "
               + "played_at INTEGER NOT NULL, "
               + "liked INTEGER DEFAULT 0, "
-              + "skipped INTEGER DEFAULT 0, "
-              + "FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE"
+              + "skipped INTEGER DEFAULT 0"
               + ")");
+      // Schema migrations for pre-existing tables
+      try {
+        stmt.execute("ALTER TABLE player_history ADD COLUMN liked INTEGER DEFAULT 0;");
+      } catch (SQLException ignored) {
+      }
+      try {
+        stmt.execute("ALTER TABLE player_history ADD COLUMN skipped INTEGER DEFAULT 0;");
+      } catch (SQLException ignored) {
+      }
       stmt.execute(
           "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid,"
               + " played_at DESC)");
@@ -265,85 +269,73 @@ public final class TrackCache implements AutoCloseable {
           "CREATE INDEX IF NOT EXISTS idx_artist_relations_a ON artist_relations(a_norm);");
       stmt.execute(
           "CREATE INDEX IF NOT EXISTS idx_artist_relations_b ON artist_relations(b_norm);");
-
-      // Schema migrations for pre-existing tables
-      try {
-        stmt.execute("ALTER TABLE player_history ADD COLUMN liked INTEGER DEFAULT 0;");
-      } catch (SQLException ignored) {
-      }
-      try {
-        stmt.execute("ALTER TABLE player_history ADD COLUMN skipped INTEGER DEFAULT 0;");
-      } catch (SQLException ignored) {
-      }
     } catch (SQLException e) {
       plugin.getLogger().severe("Could not initialize TrackCache database: " + e.getMessage());
+      return;
+    }
+
+    try (Connection conn = getConnection()) {
+      migratePlayerHistoryDropCascade(conn);
+    } catch (SQLException e) {
+      plugin.getLogger().severe("Could not migrate TrackCache database: " + e.getMessage());
+    }
+  }
+
+  private void migratePlayerHistoryDropCascade(Connection conn) throws SQLException {
+    String tableSql = null;
+    try (Statement q = conn.createStatement();
+        ResultSet rs =
+            q.executeQuery(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'player_history'")) {
+      if (rs.next()) {
+        tableSql = rs.getString("sql");
+      }
+    }
+
+    if (tableSql == null || !tableSql.toUpperCase(Locale.ROOT).contains("ON DELETE CASCADE")) {
+      return;
+    }
+
+    // PRAGMA foreign_keys cannot be toggled inside a transaction in SQLite.
+    try (Statement pragmaStmt = conn.createStatement()) {
+      pragmaStmt.execute("PRAGMA foreign_keys = OFF;");
+    }
+
+    conn.setAutoCommit(false);
+    try (Statement s = conn.createStatement()) {
+      s.execute(
+          "CREATE TABLE player_history_new ("
+              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              + "player_uuid TEXT NOT NULL, "
+              + "track_id TEXT NOT NULL, "
+              + "played_at INTEGER NOT NULL, "
+              + "liked INTEGER DEFAULT 0, "
+              + "skipped INTEGER DEFAULT 0"
+              + ")");
+      s.execute(
+          "INSERT INTO player_history_new (row_id, player_uuid, track_id, played_at, liked,"
+              + " skipped) SELECT row_id, player_uuid, track_id, played_at, COALESCE(liked, 0),"
+              + " COALESCE(skipped, 0) FROM player_history");
+      s.execute("DROP TABLE player_history");
+      s.execute("ALTER TABLE player_history_new RENAME TO player_history");
+      s.execute(
+          "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid,"
+              + " played_at DESC)");
+      conn.commit();
+      logInfo("Migrated player_history table to remove ON DELETE CASCADE.");
+    } catch (SQLException e) {
+      conn.rollback();
+      throw e;
+    } finally {
+      conn.setAutoCommit(true);
+      try (Statement pragmaStmt = conn.createStatement()) {
+        pragmaStmt.execute("PRAGMA foreign_keys = ON;");
+      }
     }
   }
 
   public Connection getConnection() throws SQLException {
-    Connection physical = null;
-    while (!poolClosed) {
-      Connection candidate = connectionPool.pollFirst();
-      if (candidate == null) {
-        break;
-      }
-      try {
-        if (!candidate.isClosed()) {
-          physical = candidate;
-          break;
-        }
-      } catch (SQLException ignored) {
-        // Discard broken connection
-      }
-    }
-
-    if (physical == null) {
-      physical = DriverManager.getConnection(dbUrl);
-      try (Statement pragmaStmt = physical.createStatement()) {
-        pragmaStmt.execute("PRAGMA busy_timeout = 5000;");
-        pragmaStmt.execute("PRAGMA foreign_keys = ON;");
-      } catch (SQLException ignored) {
-      }
-    }
-
-    final Connection rawConn = physical;
-    final boolean[] returned = {false};
-
-    return (Connection)
-        java.lang.reflect.Proxy.newProxyInstance(
-            Connection.class.getClassLoader(),
-            new Class<?>[] {Connection.class},
-            (proxy, method, args) -> {
-              String name = method.getName();
-              if ("close".equals(name) && (args == null || args.length == 0)) {
-                if (!returned[0]) {
-                  returned[0] = true;
-                  if (!poolClosed && connectionPool.size() < MAX_POOL_SIZE) {
-                    try {
-                      if (!rawConn.isClosed()) {
-                        if (!rawConn.getAutoCommit()) {
-                          rawConn.rollback();
-                          rawConn.setAutoCommit(true);
-                        }
-                        connectionPool.offerFirst(rawConn);
-                        return null;
-                      }
-                    } catch (SQLException ignored) {
-                    }
-                  }
-                  rawConn.close();
-                }
-                return null;
-              }
-              if ("isClosed".equals(name) && (args == null || args.length == 0)) {
-                return returned[0] || rawConn.isClosed();
-              }
-              try {
-                return method.invoke(rawConn, args);
-              } catch (java.lang.reflect.InvocationTargetException ite) {
-                throw ite.getCause();
-              }
-            });
+    return pool.getConnection();
   }
 
   @Override
@@ -352,16 +344,7 @@ public final class TrackCache implements AutoCloseable {
   }
 
   public void shutdown() {
-    poolClosed = true;
-    Connection conn;
-    while ((conn = connectionPool.pollFirst()) != null) {
-      try {
-        if (!conn.isClosed()) {
-          conn.close();
-        }
-      } catch (SQLException ignored) {
-      }
-    }
+    pool.shutdown();
   }
 
   private void logInfo(String message) {
@@ -383,7 +366,7 @@ public final class TrackCache implements AutoCloseable {
     // 1. Clear raw directory (failed/partial downloads)
     try {
       if (Files.isDirectory(raw)) {
-        try (java.util.stream.Stream<Path> rawFiles = Files.list(raw)) {
+        try (Stream<Path> rawFiles = Files.list(raw)) {
           for (Path rawFile : rawFiles.toList()) {
             if (Files.isRegularFile(rawFile)) {
               Files.deleteIfExists(rawFile);
@@ -401,7 +384,7 @@ public final class TrackCache implements AutoCloseable {
       List<String> validIds = new ArrayList<>();
 
       if (Files.isDirectory(audio)) {
-        try (java.util.stream.Stream<Path> audioFiles = Files.list(audio)) {
+        try (Stream<Path> audioFiles = Files.list(audio)) {
           for (Path audioFile : audioFiles.toList()) {
             if (!Files.isRegularFile(audioFile)) continue;
 
@@ -434,15 +417,23 @@ public final class TrackCache implements AutoCloseable {
         }
 
         try (PreparedStatement deleteStmt =
-            conn.prepareStatement("DELETE FROM tracks WHERE id = ?")) {
+                conn.prepareStatement(
+                    "DELETE FROM tracks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM player_history"
+                        + " WHERE track_id = tracks.id)");
+            PreparedStatement clearLastUsedStmt =
+                conn.prepareStatement(
+                    "UPDATE tracks SET last_used = 0 WHERE id = ? AND last_used != 0")) {
           for (String dbId : dbIds) {
             if (!validIds.contains(dbId)) {
               deleteStmt.setString(1, dbId);
               deleteStmt.addBatch();
+              clearLastUsedStmt.setString(1, dbId);
+              clearLastUsedStmt.addBatch();
               cleaned++;
             }
           }
           deleteStmt.executeBatch();
+          clearLastUsedStmt.executeBatch();
         }
 
         // Delete audio files that have no DB entry
@@ -465,11 +456,8 @@ public final class TrackCache implements AutoCloseable {
           }
           for (String cId : corruptIds) {
             Files.deleteIfExists(audio(cId));
-            try (PreparedStatement del = conn.prepareStatement("DELETE FROM tracks WHERE id = ?")) {
-              del.setString(1, cId);
-              del.executeUpdate();
-              cleaned++;
-            }
+            evictTrackMetadata(conn, cId);
+            cleaned++;
           }
           if (!corruptIds.isEmpty()) {
             logInfo(
@@ -480,7 +468,7 @@ public final class TrackCache implements AutoCloseable {
 
       // Clean up old .properties files if migrating
       if (Files.isDirectory(root)) {
-        try (java.util.stream.Stream<Path> oldFiles = Files.list(root)) {
+        try (Stream<Path> oldFiles = Files.list(root)) {
           for (Path oldFile : oldFiles.toList()) {
             if (Files.isRegularFile(oldFile)
                 && oldFile.getFileName().toString().endsWith(".properties")) {
@@ -509,12 +497,37 @@ public final class TrackCache implements AutoCloseable {
     return raw;
   }
 
+  public static String sanitizeFileId(String id) {
+    if (id == null || id.isBlank()) {
+      throw new IllegalArgumentException("Track id cannot be null or blank");
+    }
+    String trimmed = id.trim();
+    if (trimmed.equals(".") || trimmed.equals("..")) {
+      throw new IllegalArgumentException("Invalid track id: " + id);
+    }
+    String sanitized =
+        id.replace("/", "_").replace("\\", "_").replace("%", "_").replace("\0", "");
+    while (sanitized.contains("..")) {
+      sanitized = sanitized.replace("..", "_");
+    }
+    if (sanitized.isBlank() || sanitized.equals(".")) {
+      throw new IllegalArgumentException("Invalid track id: " + id);
+    }
+    return sanitized;
+  }
+
   public Path audio(String id) {
-    return audio.resolve(id + ".ogg");
+    String safeId = sanitizeFileId(id);
+    Path normalizedAudio = audio.normalize();
+    Path resolved = normalizedAudio.resolve(safeId + ".ogg").normalize();
+    if (!resolved.startsWith(normalizedAudio)) {
+      throw new IllegalArgumentException("Track path escapes audio directory: " + id);
+    }
+    return resolved;
   }
 
   public boolean hasAudio(String id) {
-    if (!plugin.getConfig().getBoolean("cache.enabled", true)) {
+    if (id == null || id.isBlank() || !plugin.getConfig().getBoolean("cache.enabled", true)) {
       return false;
     }
 
@@ -527,10 +540,8 @@ public final class TrackCache implements AutoCloseable {
     try {
       if (Files.size(file) == 0) {
         Files.deleteIfExists(file);
-        try (Connection conn = getConnection();
-            PreparedStatement ps = conn.prepareStatement("DELETE FROM tracks WHERE id = ?")) {
-          ps.setString(1, id);
-          ps.executeUpdate();
+        try (Connection conn = getConnection()) {
+          evictTrackMetadata(conn, id);
         } catch (SQLException ignored) {
         }
         return false;
@@ -587,7 +598,7 @@ public final class TrackCache implements AutoCloseable {
       }
     }
 
-    java.util.concurrent.CompletableFuture.runAsync(() -> cleanupOldTracks(track.id()));
+    CompletableFuture.runAsync(() -> cleanupOldTracks(track.id()));
   }
 
   public void cleanupOldTracks(String protectedId) {
@@ -607,7 +618,7 @@ public final class TrackCache implements AutoCloseable {
       }
 
       long totalSizeBytes = 0;
-      try (java.util.stream.Stream<Path> audioFiles = Files.list(audio)) {
+      try (Stream<Path> audioFiles = Files.list(audio)) {
         for (Path audioFile :
             audioFiles
                 .filter(Files::isRegularFile)
@@ -626,7 +637,10 @@ public final class TrackCache implements AutoCloseable {
 
       try (Connection conn = getConnection();
           Statement stmt = conn.createStatement();
-          ResultSet rs = stmt.executeQuery("SELECT id FROM tracks ORDER BY last_used ASC")) {
+          ResultSet rs =
+              stmt.executeQuery(
+                  "SELECT id FROM tracks ORDER BY CASE WHEN last_used > 0 THEN 0 ELSE 1 END,"
+                      + " last_used ASC")) {
         while (rs.next() && totalSizeBytes > maxBytes) {
           String id = rs.getString("id");
 
@@ -642,11 +656,7 @@ public final class TrackCache implements AutoCloseable {
             logInfo("Removed old cached track to save space: " + id);
           }
 
-          try (PreparedStatement deletePs =
-              conn.prepareStatement("DELETE FROM tracks WHERE id = ?")) {
-            deletePs.setString(1, id);
-            deletePs.executeUpdate();
-          }
+          evictTrackMetadata(conn, id);
         }
       }
     } catch (IOException | SQLException e) {
@@ -795,8 +805,9 @@ public final class TrackCache implements AutoCloseable {
   public java.util.List<Track> loadHistory(java.util.UUID playerUuid) {
     java.util.List<Track> result = new java.util.ArrayList<>();
     String sql =
-        "SELECT t.id, t.title, t.artist, t.duration, t.source "
-            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
+        "SELECT ph.track_id AS id, COALESCE(t.title, ph.track_id) AS title, COALESCE(t.artist,"
+            + " 'Unknown') AS artist, COALESCE(t.duration, 0) AS duration, COALESCE(t.source,"
+            + " '') AS source FROM player_history ph LEFT JOIN tracks t ON ph.track_id = t.id "
             + "WHERE ph.player_uuid = ? ORDER BY ph.played_at DESC";
     try (Connection conn = getConnection();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -838,14 +849,32 @@ public final class TrackCache implements AutoCloseable {
     }
   }
 
+  /**
+   * Evicts cached metadata for a track only if it is not referenced by player_history; otherwise
+   * marks last_used = 0 so history queries retaining JOINs to tracks stay intact.
+   */
+  private void evictTrackMetadata(Connection conn, String id) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "DELETE FROM tracks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM player_history WHERE"
+                + " track_id = tracks.id)")) {
+      ps.setString(1, id);
+      if (ps.executeUpdate() == 0) {
+        try (PreparedStatement upd =
+            conn.prepareStatement("UPDATE tracks SET last_used = 0 WHERE id = ?")) {
+          upd.setString(1, id);
+          upd.executeUpdate();
+        }
+      }
+    }
+  }
+
   public void invalidate(String id) {
     if (id == null || id.isBlank()) return;
     try {
       Files.deleteIfExists(audio(id));
-      try (Connection conn = getConnection();
-          PreparedStatement ps = conn.prepareStatement("DELETE FROM tracks WHERE id = ?")) {
-        ps.setString(1, id);
-        ps.executeUpdate();
+      try (Connection conn = getConnection()) {
+        evictTrackMetadata(conn, id);
       }
     } catch (Exception ignored) {
     }
@@ -885,126 +914,23 @@ public final class TrackCache implements AutoCloseable {
   // =======================================================
 
   /** Returns the player's most listened artists with play counts from SQLite history. */
-  public java.util.Map<String, Integer> getTopArtistsForPlayer(
-      java.util.UUID playerUuid, int limit) {
-    java.util.Map<String, Integer> result = new java.util.LinkedHashMap<>();
-    String sql =
-        "SELECT t.artist, COUNT(*) as play_count "
-            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
-            + "WHERE ph.player_uuid = ? "
-            + "GROUP BY t.artist "
-            + "ORDER BY play_count DESC "
-            + "LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String artist = rs.getString("artist");
-          if (artist != null && !artist.isBlank() && !artist.equalsIgnoreCase("unknown")) {
-            result.put(artist, rs.getInt("play_count"));
-          }
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error querying top artists: " + e.getMessage());
-    }
-    return result;
+  public Map<String, Integer> getTopArtistsForPlayer(UUID playerUuid, int limit) {
+    return recommendationDao.getTopArtistsForPlayer(playerUuid, limit);
   }
 
   /** Collaborative filtering query: "Players who played Artist X also played Artist Y". */
-  public java.util.List<String> getCoPlayedArtists(String seedArtist, int limit) {
-    java.util.List<String> result = new java.util.ArrayList<>();
-    if (seedArtist == null || seedArtist.isBlank()) return result;
-
-    String sql =
-        "SELECT t2.artist, COUNT(*) as coplay_count FROM player_history ph1 JOIN player_history ph2"
-            + " ON ph1.player_uuid = ph2.player_uuid JOIN tracks t1 ON ph1.track_id = t1.id JOIN"
-            + " tracks t2 ON ph2.track_id = t2.id WHERE LOWER(TRIM(t1.artist)) = LOWER(TRIM(?)) AND"
-            + " LOWER(TRIM(t2.artist)) != LOWER(TRIM(?)) GROUP BY t2.artist ORDER BY coplay_count"
-            + " DESC LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, seedArtist);
-      ps.setString(2, seedArtist);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String artist = rs.getString("artist");
-          if (artist != null && !artist.isBlank() && !artist.equalsIgnoreCase("unknown")) {
-            result.add(artist);
-          }
-        }
-      }
-    } catch (SQLException e) {
-      plugin
-          .getLogger()
-          .warning("[VibesInDev] Error querying co-played artists: " + e.getMessage());
-    }
-    return result;
+  public List<String> getCoPlayedArtists(String seedArtist, int limit) {
+    return recommendationDao.getCoPlayedArtists(seedArtist, limit);
   }
 
   /** Surfaces cached tracks by a given artist. */
-  public java.util.List<Track> getTracksByArtist(String artist, int limit) {
-    java.util.List<Track> result = new java.util.ArrayList<>();
-    if (artist == null || artist.isBlank()) return result;
-
-    String sql =
-        "SELECT id, title, artist, duration, source "
-            + "FROM tracks "
-            + "WHERE LOWER(TRIM(artist)) = LOWER(TRIM(?)) "
-            + "ORDER BY last_used DESC "
-            + "LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artist);
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          result.add(
-              new Track(
-                  rs.getString("id"),
-                  rs.getString("title"),
-                  rs.getString("artist"),
-                  rs.getLong("duration"),
-                  rs.getString("source")));
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error querying tracks by artist: " + e.getMessage());
-    }
-    return result;
+  public List<Track> getTracksByArtist(String artist, int limit) {
+    return recommendationDao.getTracksByArtist(artist, limit);
   }
 
   /** Surfaces the most popular tracks across the entire server. */
-  public java.util.List<Track> getTrendingTracks(int limit) {
-    java.util.List<Track> result = new java.util.ArrayList<>();
-    String sql =
-        "SELECT t.id, t.title, t.artist, t.duration, t.source, COUNT(ph.row_id) as total_plays "
-            + "FROM tracks t "
-            + "LEFT JOIN player_history ph ON t.id = ph.track_id "
-            + "GROUP BY t.id "
-            + "ORDER BY total_plays DESC, t.last_used DESC "
-            + "LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          result.add(
-              new Track(
-                  rs.getString("id"),
-                  rs.getString("title"),
-                  rs.getString("artist"),
-                  rs.getLong("duration"),
-                  rs.getString("source")));
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error querying trending tracks: " + e.getMessage());
-    }
-    return result;
+  public List<Track> getTrendingTracks(int limit) {
+    return recommendationDao.getTrendingTracks(limit);
   }
 
   public record TrackFeatures(
@@ -1012,58 +938,11 @@ public final class TrackCache implements AutoCloseable {
 
   public void saveTrackFeatures(
       String trackId, Double loudness, Double dynamicRange, Double bpm, Double energy) {
-    if (trackId == null || trackId.isBlank()) return;
-    long now = System.currentTimeMillis();
-    String sql =
-        "INSERT INTO track_features (track_id, loudness, dynamic_range, bpm, energy, computed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?) "
-            + "ON CONFLICT(track_id) DO UPDATE SET "
-            + "loudness = excluded.loudness, "
-            + "dynamic_range = excluded.dynamic_range, "
-            + "bpm = excluded.bpm, "
-            + "energy = excluded.energy, "
-            + "computed_at = excluded.computed_at;";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, trackId);
-      if (loudness != null) ps.setDouble(2, loudness);
-      else ps.setNull(2, java.sql.Types.REAL);
-      if (dynamicRange != null) ps.setDouble(3, dynamicRange);
-      else ps.setNull(3, java.sql.Types.REAL);
-      if (bpm != null) ps.setDouble(4, bpm);
-      else ps.setNull(4, java.sql.Types.REAL);
-      if (energy != null) ps.setDouble(5, energy);
-      else ps.setNull(5, java.sql.Types.REAL);
-      ps.setLong(6, now);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error saving track features: " + e.getMessage());
-    }
+    recommendationDao.saveTrackFeatures(trackId, loudness, dynamicRange, bpm, energy);
   }
 
   public TrackFeatures getTrackFeatures(String trackId) {
-    if (trackId == null || trackId.isBlank()) return null;
-    String sql =
-        "SELECT loudness, dynamic_range, bpm, energy, computed_at FROM track_features WHERE"
-            + " track_id = ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, trackId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          Double loudness = rs.getObject("loudness") != null ? rs.getDouble("loudness") : null;
-          Double dynamicRange =
-              rs.getObject("dynamic_range") != null ? rs.getDouble("dynamic_range") : null;
-          Double bpm = rs.getObject("bpm") != null ? rs.getDouble("bpm") : null;
-          Double energy = rs.getObject("energy") != null ? rs.getDouble("energy") : null;
-          long computedAt = rs.getLong("computed_at");
-          return new TrackFeatures(loudness, dynamicRange, bpm, energy, computedAt);
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error querying track features: " + e.getMessage());
-    }
-    return null;
+    return recommendationDao.getTrackFeatures(trackId);
   }
 
   // =======================================================
@@ -1080,33 +959,16 @@ public final class TrackCache implements AutoCloseable {
       String genreMassJson,
       String affinityTsJson,
       double exploreRatio) {
-    if (playerUuid == null) return;
-    String sql =
-        "INSERT INTO player_taste_profiles (player_uuid, affinities_json, genres_json,"
-            + " dislikes_json, lineage_json, last_sync, genre_mass_json, affinity_ts_json,"
-            + " explore_ratio) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(player_uuid) DO"
-            + " UPDATE SET affinities_json = excluded.affinities_json, genres_json ="
-            + " excluded.genres_json, dislikes_json = excluded.dislikes_json, lineage_json ="
-            + " excluded.lineage_json, last_sync = excluded.last_sync, genre_mass_json ="
-            + " excluded.genre_mass_json, affinity_ts_json = excluded.affinity_ts_json,"
-            + " explore_ratio = excluded.explore_ratio;";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setString(2, affinitiesJson != null ? affinitiesJson : "{}");
-      ps.setString(3, genresJson != null ? genresJson : "{}");
-      ps.setString(4, dislikesJson != null ? dislikesJson : "{}");
-      ps.setString(5, lineageJson != null ? lineageJson : "{}");
-      ps.setLong(6, lastSync);
-      ps.setString(7, genreMassJson != null ? genreMassJson : "{}");
-      ps.setString(8, affinityTsJson != null ? affinityTsJson : "{}");
-      ps.setDouble(9, exploreRatio);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin
-          .getLogger()
-          .warning("[VibesInDev] Error saving player taste profile to SQLite: " + e.getMessage());
-    }
+    recommendationDao.saveTasteProfile(
+        playerUuid,
+        affinitiesJson,
+        genresJson,
+        dislikesJson,
+        lineageJson,
+        lastSync,
+        genreMassJson,
+        affinityTsJson,
+        exploreRatio);
   }
 
   public void saveTasteProfile(
@@ -1118,7 +980,7 @@ public final class TrackCache implements AutoCloseable {
       long lastSync,
       String genreMassJson,
       String affinityTsJson) {
-    saveTasteProfile(
+    recommendationDao.saveTasteProfile(
         playerUuid,
         affinitiesJson,
         genresJson,
@@ -1126,8 +988,7 @@ public final class TrackCache implements AutoCloseable {
         lineageJson,
         lastSync,
         genreMassJson,
-        affinityTsJson,
-        0.20);
+        affinityTsJson);
   }
 
   public void saveTasteProfile(
@@ -1138,15 +999,14 @@ public final class TrackCache implements AutoCloseable {
       String lineageJson,
       long lastSync,
       String genreMassJson) {
-    saveTasteProfile(
+    recommendationDao.saveTasteProfile(
         playerUuid,
         affinitiesJson,
         genresJson,
         dislikesJson,
         lineageJson,
         lastSync,
-        genreMassJson,
-        "{}");
+        genreMassJson);
   }
 
   @Deprecated
@@ -1157,147 +1017,17 @@ public final class TrackCache implements AutoCloseable {
       String dislikesJson,
       String lineageJson,
       long lastSync) {
-    saveTasteProfile(
+    recommendationDao.saveTasteProfile(
         playerUuid, affinitiesJson, genresJson, dislikesJson, lineageJson, lastSync, "{}", "{}");
   }
 
   public TasteProfileSnapshot loadTasteProfile(UUID playerUuid) {
-    if (playerUuid == null) return null;
-    String sql =
-        "SELECT affinities_json, genres_json, dislikes_json, lineage_json, last_sync,"
-            + " genre_mass_json, affinity_ts_json, explore_ratio FROM player_taste_profiles WHERE"
-            + " player_uuid = ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          String affJson = rs.getString("affinities_json");
-          String genJson = rs.getString("genres_json");
-          String disJson = rs.getString("dislikes_json");
-          String linJson = rs.getString("lineage_json");
-          long lastSync = rs.getLong("last_sync");
-          String massJson = null;
-          try {
-            massJson = rs.getString("genre_mass_json");
-          } catch (SQLException ignored) {
-          }
-          String tsJson = null;
-          try {
-            tsJson = rs.getString("affinity_ts_json");
-          } catch (SQLException ignored) {
-          }
-
-          double exploreRatio = 0.20;
-          try {
-            double er = rs.getDouble("explore_ratio");
-            if (!rs.wasNull() && er > 0.0) {
-              exploreRatio = er;
-            }
-          } catch (SQLException ignored) {
-          }
-
-          Gson gson = new Gson();
-          java.lang.reflect.Type mapDouble = new TypeToken<Map<String, Double>>() {}.getType();
-          java.lang.reflect.Type mapLong = new TypeToken<Map<String, Long>>() {}.getType();
-          java.lang.reflect.Type mapSet = new TypeToken<Map<String, Set<String>>>() {}.getType();
-          java.lang.reflect.Type mapMapDouble =
-              new TypeToken<Map<String, Map<String, Double>>>() {}.getType();
-
-          Map<String, Double> affinities =
-              affJson != null && !affJson.isBlank()
-                  ? gson.fromJson(affJson, mapDouble)
-                  : Collections.emptyMap();
-          Map<String, Double> genres =
-              genJson != null && !genJson.isBlank()
-                  ? gson.fromJson(genJson, mapDouble)
-                  : Collections.emptyMap();
-          Map<String, Long> dislikes =
-              disJson != null && !disJson.isBlank()
-                  ? gson.fromJson(disJson, mapLong)
-                  : Collections.emptyMap();
-          Map<String, Set<String>> lineage =
-              linJson != null && !linJson.isBlank()
-                  ? gson.fromJson(linJson, mapSet)
-                  : Collections.emptyMap();
-          Map<String, Long> affinityTimestamps =
-              tsJson != null && !tsJson.isBlank()
-                  ? gson.fromJson(tsJson, mapLong)
-                  : Collections.emptyMap();
-
-          Map<String, Double> playMass = null;
-          Map<String, Double> spotifyMass = null;
-
-          if (massJson != null && !massJson.isBlank() && !massJson.equals("{}")) {
-            try {
-              Map<String, Map<String, Double>> parsedMasses = gson.fromJson(massJson, mapMapDouble);
-              if (parsedMasses != null) {
-                playMass = parsedMasses.get("play");
-                spotifyMass = parsedMasses.get("spotify");
-              }
-            } catch (Exception e) {
-              try {
-                playMass = gson.fromJson(massJson, mapDouble);
-              } catch (Exception ignored) {
-              }
-            }
-          }
-
-          return new TasteProfileSnapshot(
-              affinities != null ? affinities : Collections.emptyMap(),
-              genres != null ? genres : Collections.emptyMap(),
-              dislikes != null ? dislikes : Collections.emptyMap(),
-              lineage != null ? lineage : Collections.emptyMap(),
-              lastSync,
-              playMass,
-              spotifyMass,
-              affinityTimestamps != null ? affinityTimestamps : Collections.emptyMap(),
-              exploreRatio);
-        }
-      }
-    } catch (Exception e) {
-      plugin
-          .getLogger()
-          .warning(
-              "[VibesInDev] Error loading player taste profile from SQLite: " + e.getMessage());
-    }
-    return null;
+    return recommendationDao.loadTasteProfile(playerUuid);
   }
 
-  public List<dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile.FatigueEntry>
-      getRecentFatigueHistory(UUID playerUuid, int limit, long maxAgeMs) {
-    List<dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile.FatigueEntry> list =
-        new ArrayList<>();
-    if (playerUuid == null) return list;
-    long cutoff = System.currentTimeMillis() - maxAgeMs;
-    String sql =
-        "SELECT ph.track_id, t.artist, t.title, ph.played_at "
-            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
-            + "WHERE ph.player_uuid = ? AND ph.played_at > ? "
-            + "ORDER BY ph.played_at ASC LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setLong(2, cutoff);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String trackId = rs.getString("track_id");
-          String artist = rs.getString("artist");
-          String title = rs.getString("title");
-          long playedAt = rs.getLong("played_at");
-          list.add(
-              new dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile.FatigueEntry(
-                  trackId != null ? trackId : "",
-                  artist != null ? artist : "unknown",
-                  title != null ? title : "",
-                  playedAt));
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error loading fatigue history: " + e.getMessage());
-    }
-    return list;
+  public List<PlayerTasteProfile.FatigueEntry> getRecentFatigueHistory(
+      UUID playerUuid, int limit, long maxAgeMs) {
+    return recommendationDao.getRecentFatigueHistory(playerUuid, limit, maxAgeMs);
   }
 
   // =======================================================
@@ -1307,47 +1037,11 @@ public final class TrackCache implements AutoCloseable {
   public record CachedArtistGenres(List<String> genres, String source, long fetchedAt) {}
 
   public CachedArtistGenres getCachedArtistGenres(String artistNorm) {
-    if (artistNorm == null || artistNorm.isBlank()) return null;
-    String sql = "SELECT genres_json, source, fetched_at FROM artist_genres WHERE artist_norm = ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          String json = rs.getString("genres_json");
-          String src = rs.getString("source");
-          long ts = rs.getLong("fetched_at");
-          Gson gson = new Gson();
-          java.lang.reflect.Type type = new TypeToken<List<String>>() {}.getType();
-          List<String> list =
-              (json != null && !json.isBlank())
-                  ? gson.fromJson(json, type)
-                  : Collections.emptyList();
-          return new CachedArtistGenres(list != null ? list : Collections.emptyList(), src, ts);
-        }
-      }
-    } catch (Exception e) {
-      plugin.getLogger().warning("[VibesInDev] Error reading artist_genres: " + e.getMessage());
-    }
-    return null;
+    return recommendationDao.getCachedArtistGenres(artistNorm);
   }
 
   public void saveArtistGenres(String artistNorm, List<String> genres, String source) {
-    if (artistNorm == null || artistNorm.isBlank()) return;
-    String sql =
-        "INSERT INTO artist_genres (artist_norm, genres_json, source, fetched_at) VALUES (?, ?, ?,"
-            + " ?) ON CONFLICT(artist_norm) DO UPDATE SET genres_json = excluded.genres_json,"
-            + " source = excluded.source, fetched_at = excluded.fetched_at";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      ps.setString(2, new Gson().toJson(genres != null ? genres : Collections.emptyList()));
-      ps.setString(3, source != null ? source : "UNKNOWN");
-      ps.setLong(4, System.currentTimeMillis());
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error saving artist_genres: " + e.getMessage());
-    }
+    recommendationDao.saveArtistGenres(artistNorm, genres, source);
   }
 
   // =======================================================
@@ -1359,94 +1053,19 @@ public final class TrackCache implements AutoCloseable {
 
   public void saveArtistRelation(
       String aNorm, String bNorm, String kind, double weight, String source) {
-    if (aNorm == null || bNorm == null || aNorm.isBlank() || bNorm.isBlank()) return;
-    String sql =
-        "INSERT INTO artist_relations (a_norm, b_norm, kind, weight, source, fetched_at) VALUES (?,"
-            + " ?, ?, ?, ?, ?) ON CONFLICT(a_norm, b_norm) DO UPDATE SET kind = excluded.kind,"
-            + " weight = excluded.weight, source = excluded.source, fetched_at ="
-            + " excluded.fetched_at";
-    long now = System.currentTimeMillis();
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, aNorm.toLowerCase(Locale.ROOT).trim());
-      ps.setString(2, bNorm.toLowerCase(Locale.ROOT).trim());
-      ps.setString(3, kind != null ? kind : "similar");
-      ps.setDouble(4, Math.max(0.0, Math.min(1.0, weight)));
-      ps.setString(5, source != null ? source : "UNKNOWN");
-      ps.setLong(6, now);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error saving artist_relation: " + e.getMessage());
-    }
+    recommendationDao.saveArtistRelation(aNorm, bNorm, kind, weight, source);
   }
 
   public void saveArtistRelations(List<ArtistRelation> relations) {
-    if (relations == null || relations.isEmpty()) return;
-    String sql =
-        "INSERT INTO artist_relations (a_norm, b_norm, kind, weight, source, fetched_at) VALUES (?,"
-            + " ?, ?, ?, ?, ?) ON CONFLICT(a_norm, b_norm) DO UPDATE SET kind = excluded.kind,"
-            + " weight = excluded.weight, source = excluded.source, fetched_at ="
-            + " excluded.fetched_at";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (ArtistRelation rel : relations) {
-        if (rel == null || rel.aNorm() == null || rel.bNorm() == null) continue;
-        ps.setString(1, rel.aNorm().toLowerCase(Locale.ROOT).trim());
-        ps.setString(2, rel.bNorm().toLowerCase(Locale.ROOT).trim());
-        ps.setString(3, rel.kind() != null ? rel.kind() : "similar");
-        ps.setDouble(4, Math.max(0.0, Math.min(1.0, rel.weight())));
-        ps.setString(5, rel.source() != null ? rel.source() : "UNKNOWN");
-        ps.setLong(6, rel.fetchedAt() > 0 ? rel.fetchedAt() : System.currentTimeMillis());
-        ps.addBatch();
-      }
-      ps.executeBatch();
-    } catch (SQLException e) {
-      plugin
-          .getLogger()
-          .warning("[VibesInDev] Error batch saving artist_relations: " + e.getMessage());
-    }
+    recommendationDao.saveArtistRelations(relations);
   }
 
   public Map<String, Double> getArtistRelations(String artistNorm) {
-    if (artistNorm == null || artistNorm.isBlank()) return Collections.emptyMap();
-    String sql = "SELECT b_norm, weight FROM artist_relations WHERE a_norm = ?";
-    Map<String, Double> map = new HashMap<>();
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          map.put(rs.getString("b_norm"), rs.getDouble("weight"));
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Error reading artist_relations: " + e.getMessage());
-    }
-    return map;
+    return recommendationDao.getArtistRelations(artistNorm);
   }
 
   public List<ArtistRelation> getAllArtistRelations() {
-    String sql = "SELECT a_norm, b_norm, kind, weight, source, fetched_at FROM artist_relations";
-    List<ArtistRelation> list = new ArrayList<>();
-    try (Connection conn = getConnection();
-        Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery(sql)) {
-      while (rs.next()) {
-        list.add(
-            new ArtistRelation(
-                rs.getString("a_norm"),
-                rs.getString("b_norm"),
-                rs.getString("kind"),
-                rs.getDouble("weight"),
-                rs.getString("source"),
-                rs.getLong("fetched_at")));
-      }
-    } catch (SQLException e) {
-      plugin
-          .getLogger()
-          .warning("[VibesInDev] Error reading all artist_relations: " + e.getMessage());
-    }
-    return list;
+    return recommendationDao.getAllArtistRelations();
   }
 
   // =======================================================
@@ -1484,126 +1103,34 @@ public final class TrackCache implements AutoCloseable {
       long latencyMs,
       String selectedTrackId,
       List<CandidateTelemetry> candidates) {
-    CompletableFuture.runAsync(
-        () -> {
-          String insertImpression =
-              "INSERT INTO rec_impressions (impression_id, ts, player_uuid, party_uuid,"
-                  + " seed_track_id, engine_version, model_version, requested_mode, effective_mode,"
-                  + " mode_probability, mode_fallbacks_json, relaxation_level, raw_candidates,"
-                  + " eligible_candidates, rejection_counts_json, provider_status_json, latency_ms,"
-                  + " selected_track_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
-                  + " ?)";
-          String insertCandidate =
-              "INSERT INTO rec_candidates (impression_id, track_id, rank, source, score,"
-                  + " heuristic_score, learned_score, selection_probability, selected,"
-                  + " features_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-          try (Connection conn = getConnection()) {
-            conn.setAutoCommit(false);
-            try (PreparedStatement ps = conn.prepareStatement(insertImpression)) {
-              ps.setString(1, impressionId);
-              ps.setLong(2, ts);
-              ps.setString(3, playerUuid != null ? playerUuid.toString() : "");
-              ps.setString(4, partyUuid != null ? partyUuid.toString() : null);
-              ps.setString(5, seedTrackId);
-              ps.setString(6, engineVersion != null ? engineVersion : "v1");
-              ps.setString(7, modelVersion);
-              ps.setString(8, requestedMode);
-              ps.setString(9, effectiveMode);
-              ps.setDouble(10, modeProbability);
-              ps.setString(11, modeFallbacksJson);
-              ps.setInt(12, relaxationLevel);
-              ps.setInt(13, rawCandidates);
-              ps.setInt(14, eligibleCandidates);
-              ps.setString(15, rejectionCountsJson);
-              ps.setString(16, providerStatusJson);
-              ps.setLong(17, latencyMs);
-              ps.setString(18, selectedTrackId);
-              ps.executeUpdate();
-            }
-
-            if (candidates != null && !candidates.isEmpty()) {
-              try (PreparedStatement ps = conn.prepareStatement(insertCandidate)) {
-                for (CandidateTelemetry c : candidates) {
-                  ps.setString(1, impressionId);
-                  ps.setString(2, c.trackId());
-                  ps.setInt(3, c.rank());
-                  ps.setString(4, c.source());
-                  ps.setDouble(5, c.score());
-                  ps.setDouble(6, c.heuristicScore());
-                  if (c.learnedScore() != null) {
-                    ps.setDouble(7, c.learnedScore());
-                  } else {
-                    ps.setNull(7, java.sql.Types.REAL);
-                  }
-                  ps.setDouble(8, c.selectionProbability());
-                  ps.setInt(9, c.selected() ? 1 : 0);
-                  ps.setString(10, c.featuresJson());
-                  ps.addBatch();
-                }
-                ps.executeBatch();
-              }
-            }
-            conn.commit();
-          } catch (SQLException e) {
-            if (plugin != null && plugin.getLogger() != null) {
-              plugin
-                  .getLogger()
-                  .warning(
-                      "[VibesInDev] Error logging recommendation telemetry: " + e.getMessage());
-            }
-          }
-        });
+    recommendationDao.logRecImpression(
+        impressionId,
+        ts,
+        playerUuid,
+        partyUuid,
+        seedTrackId,
+        engineVersion,
+        modelVersion,
+        requestedMode,
+        effectiveMode,
+        modeProbability,
+        modeFallbacksJson,
+        relaxationLevel,
+        rawCandidates,
+        eligibleCandidates,
+        rejectionCountsJson,
+        providerStatusJson,
+        latencyMs,
+        selectedTrackId,
+        candidates);
   }
 
   public void updateRecImpressionOutcome(String impressionId, double completion, String outcome) {
-    if (impressionId == null || impressionId.isBlank()) return;
-    CompletableFuture.runAsync(
-        () -> {
-          String sql =
-              "UPDATE rec_impressions SET completion = ?, outcome = ? WHERE impression_id = ?";
-          try (Connection conn = getConnection();
-              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setDouble(1, completion);
-            ps.setString(2, outcome);
-            ps.setString(3, impressionId);
-            ps.executeUpdate();
-          } catch (SQLException e) {
-            if (plugin != null && plugin.getLogger() != null) {
-              plugin
-                  .getLogger()
-                  .warning("[VibesInDev] Error updating recommendation outcome: " + e.getMessage());
-            }
-          }
-        });
+    recommendationDao.updateRecImpressionOutcome(impressionId, completion, outcome);
   }
 
   public void pruneRecTelemetry(int retentionDays) {
-    if (retentionDays <= 0) return;
-    CompletableFuture.runAsync(
-        () -> {
-          long cutoff = System.currentTimeMillis() - (retentionDays * 86_400_000L);
-          String deleteImpr = "DELETE FROM rec_impressions WHERE ts < ?";
-          String deleteCand =
-              "DELETE FROM rec_candidates WHERE impression_id NOT IN (SELECT impression_id FROM"
-                  + " rec_impressions)";
-          try (Connection conn = getConnection()) {
-            try (PreparedStatement ps = conn.prepareStatement(deleteImpr)) {
-              ps.setLong(1, cutoff);
-              ps.executeUpdate();
-            }
-            try (Statement stmt = conn.createStatement()) {
-              stmt.execute(deleteCand);
-            }
-          } catch (SQLException e) {
-            if (plugin != null && plugin.getLogger() != null) {
-              plugin
-                  .getLogger()
-                  .warning(
-                      "[VibesInDev] Error pruning recommendation telemetry: " + e.getMessage());
-            }
-          }
-        });
+    recommendationDao.pruneRecTelemetry(retentionDays);
   }
 
   public record TelemetryStats(
@@ -1625,227 +1152,22 @@ public final class TrackCache implements AutoCloseable {
       Map<String, Integer> relaxationLevels) {}
 
   public TelemetryStats getRecommendationStats(int lastDays) {
-    long cutoff = System.currentTimeMillis() - (Math.max(1, lastDays) * 86_400_000L);
-    int total = 0, v2 = 0, v1 = 0, solo = 0, party = 0;
-    int completed = 0, earlySkip = 0, lateSkip = 0;
-    List<Long> latencies = new ArrayList<>();
-    Map<String, Integer> modeCounts = new HashMap<>();
-    Map<String, Integer> relaxationLevels = new HashMap<>();
-    Map<String, Integer> sourceCounts = new HashMap<>();
-
-    String imprSql =
-        "SELECT engine_version, party_uuid, effective_mode, relaxation_level, latency_ms, outcome "
-            + "FROM rec_impressions WHERE ts >= ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(imprSql)) {
-      ps.setLong(1, cutoff);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          total++;
-          String eng = rs.getString("engine_version");
-          if ("v2".equalsIgnoreCase(eng)) v2++;
-          else v1++;
-          String partyUuid = rs.getString("party_uuid");
-          if (partyUuid != null && !partyUuid.isBlank()) party++;
-          else solo++;
-
-          String mode = rs.getString("effective_mode");
-          if (mode != null) modeCounts.merge(mode, 1, Integer::sum);
-
-          int lvl = rs.getInt("relaxation_level");
-          relaxationLevels.merge("L" + lvl, 1, Integer::sum);
-
-          latencies.add(rs.getLong("latency_ms"));
-
-          String outcome = rs.getString("outcome");
-          if (outcome != null) {
-            if ("COMPLETED".equalsIgnoreCase(outcome)) completed++;
-            else if ("SKIPPED_EARLY".equalsIgnoreCase(outcome)) earlySkip++;
-            else if ("SKIPPED_LATE".equalsIgnoreCase(outcome)) lateSkip++;
-          }
-        }
-      }
-
-      String candSql =
-          "SELECT c.source, count(*) as cnt FROM rec_candidates c "
-              + "JOIN rec_impressions i ON c.impression_id = i.impression_id "
-              + "WHERE c.selected = 1 AND i.ts >= ? GROUP BY c.source";
-      try (PreparedStatement ps2 = conn.prepareStatement(candSql)) {
-        ps2.setLong(1, cutoff);
-        try (ResultSet rs2 = ps2.executeQuery()) {
-          while (rs2.next()) {
-            String src = rs2.getString("source");
-            if (src != null) sourceCounts.put(src, rs2.getInt("cnt"));
-          }
-        }
-      }
-    } catch (SQLException e) {
-      if (plugin != null) {
-        plugin
-            .getLogger()
-            .warning("[VibesInDev] Error fetching recommendation stats: " + e.getMessage());
-      }
-    }
-
-    Collections.sort(latencies);
-    long p50 = 0, p95 = 0;
-    if (!latencies.isEmpty()) {
-      p50 = latencies.get((int) (latencies.size() * 0.50));
-      p95 = latencies.get(Math.min(latencies.size() - 1, (int) (latencies.size() * 0.95)));
-    }
-
-    int totalEvaluatedOutcomes = completed + earlySkip + lateSkip;
-    double compRate =
-        totalEvaluatedOutcomes > 0 ? (double) completed / totalEvaluatedOutcomes : 0.0;
-    double skipRate =
-        totalEvaluatedOutcomes > 0 ? (double) earlySkip / totalEvaluatedOutcomes : 0.0;
-
-    return new TelemetryStats(
-        total,
-        v2,
-        v1,
-        solo,
-        party,
-        totalEvaluatedOutcomes,
-        completed,
-        earlySkip,
-        lateSkip,
-        compRate,
-        skipRate,
-        p50,
-        p95,
-        modeCounts,
-        sourceCounts,
-        relaxationLevels);
+    return recommendationDao.getRecommendationStats(lastDays);
   }
 
   public void savePlayerSpotifyTracks(UUID playerUuid, String source, List<Track> tracks) {
-    if (playerUuid == null || source == null || tracks == null || tracks.isEmpty()) return;
-    long now = System.currentTimeMillis();
-    String sql =
-        "INSERT OR REPLACE INTO player_spotify_tracks (player_uuid, track_id, source, title,"
-            + " artist, duration_s, added_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (Track t : tracks) {
-        if (t == null || t.id() == null || t.id().isBlank()) continue;
-        ps.setString(1, playerUuid.toString());
-        ps.setString(2, t.id());
-        ps.setString(3, source);
-        ps.setString(4, t.title() != null ? t.title() : "");
-        ps.setString(5, t.artist() != null ? t.artist() : "");
-        ps.setLong(6, t.durationSeconds());
-        ps.setLong(7, now);
-        ps.setLong(8, now);
-        ps.addBatch();
-      }
-      ps.executeBatch();
-    } catch (SQLException e) {
-      if (plugin != null && plugin.getLogger() != null) {
-        plugin
-            .getLogger()
-            .warning("[VibesInDev] Failed to save player Spotify tracks: " + e.getMessage());
-      }
-    }
+    recommendationDao.savePlayerSpotifyTracks(playerUuid, source, tracks);
   }
 
   public List<Track> getPlayerSpotifyTracks(UUID playerUuid, int limit) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
-    String sql =
-        "SELECT track_id, title, artist, duration_s, source FROM player_spotify_tracks "
-            + "WHERE player_uuid = ? ORDER BY synced_at DESC LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String trackId = rs.getString("track_id");
-          String title = rs.getString("title");
-          String artist = rs.getString("artist");
-          long dur = rs.getLong("duration_s");
-          String lazyUrl = "spotify-lazy:" + artist + " - " + title + "::" + dur;
-          list.add(new Track(trackId, title, artist, dur, lazyUrl));
-        }
-      }
-    } catch (SQLException e) {
-      if (plugin != null && plugin.getLogger() != null) {
-        plugin
-            .getLogger()
-            .warning("[VibesInDev] Failed to get player Spotify tracks: " + e.getMessage());
-      }
-    }
-    return list;
+    return recommendationDao.getPlayerSpotifyTracks(playerUuid, limit);
   }
 
   public List<Track> getLikedTracksForPlayer(UUID playerUuid, int limit) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
-    String sql =
-        "SELECT t.id, t.title, t.artist, t.duration, t.source "
-            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
-            + "WHERE ph.player_uuid = ? AND ph.liked = 1 "
-            + "GROUP BY t.id "
-            + "ORDER BY MAX(ph.played_at) DESC LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          list.add(
-              new Track(
-                  rs.getString("id"),
-                  rs.getString("title"),
-                  rs.getString("artist"),
-                  rs.getLong("duration"),
-                  rs.getString("source")));
-        }
-      }
-    } catch (SQLException e) {
-      if (plugin != null && plugin.getLogger() != null) {
-        plugin
-            .getLogger()
-            .warning("[VibesInDev] Failed to get liked tracks for player: " + e.getMessage());
-      }
-    }
-    return list;
+    return recommendationDao.getLikedTracksForPlayer(playerUuid, limit);
   }
 
   public List<Track> getTopPlayedTracksForPlayer(UUID playerUuid, int limit, long maxAgeMs) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
-    long cutoff = System.currentTimeMillis() - maxAgeMs;
-    String sql =
-        "SELECT t.id, t.title, t.artist, t.duration, t.source, COUNT(*) as play_count "
-            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
-            + "WHERE ph.player_uuid = ? AND ph.played_at > ? "
-            + "GROUP BY t.id "
-            + "ORDER BY play_count DESC, MAX(ph.played_at) DESC LIMIT ?";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setLong(2, cutoff);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          list.add(
-              new Track(
-                  rs.getString("id"),
-                  rs.getString("title"),
-                  rs.getString("artist"),
-                  rs.getLong("duration"),
-                  rs.getString("source")));
-        }
-      }
-    } catch (SQLException e) {
-      if (plugin != null && plugin.getLogger() != null) {
-        plugin
-            .getLogger()
-            .warning("[VibesInDev] Failed to get top played tracks for player: " + e.getMessage());
-      }
-    }
-    return list;
+    return recommendationDao.getTopPlayedTracksForPlayer(playerUuid, limit, maxAgeMs);
   }
 }

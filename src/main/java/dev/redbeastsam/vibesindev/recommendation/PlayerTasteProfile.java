@@ -1,5 +1,6 @@
 package dev.redbeastsam.vibesindev.recommendation;
 
+import com.google.gson.Gson;
 import dev.redbeastsam.vibesindev.model.Track;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -30,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @SuppressWarnings("null")
 public final class PlayerTasteProfile {
+  private static final Gson GSON = new Gson();
+
   /** Timestamped record of a played track to enforce time-based and count-based cooldowns. */
   public record FatigueEntry(String trackId, String artist, String title, long playedAt) {}
 
@@ -68,6 +71,16 @@ public final class PlayerTasteProfile {
    */
   private double miseryLambda = 0.5;
 
+  /** Configurable signal gains and penalties (defaults match config.yml). */
+  private double completionGain = 0.08;
+  private double playlistAddGain = 0.20;
+  private double likeGain = 0.25;
+  private double artistSkipPenalty = 0.10;
+  private double dislikeArtistFactor = 0.15;
+
+  /** Configurable recent-artist monopoly window size (default 4). */
+  private int monopolyWindow = 4;
+
   /** Cached read-time normalized probability distribution (P(genre), sum = 1.0). */
   private volatile Map<String, Double> cachedGenreDistribution = null;
 
@@ -98,25 +111,75 @@ public final class PlayerTasteProfile {
   /** Total plays count for cold-start detection. */
   private int totalPlays = 0;
 
-  /** Adaptive exploration probability ratio (clamped between 0.05 and 0.40). Default 0.20. */
+  /** Adaptive exploration probability ratio (clamped between exploreMin and exploreMax). Default 0.20. */
   private double exploreRatio = 0.20;
+
+  private boolean exploreAdaptive = false;
+  private double exploreMin = 0.05;
+  private double exploreMax = 0.40;
+  private int exploreMinOutcomes = 10;
+  private boolean exploreRatioCustomized = false;
+  private boolean configuredFromConfig = false;
 
   /** Count of meaningful outcomes in EXPLORE mode. */
   private int exploreOutcomesCount = 0;
 
-  public double getExploreRatio() {
+  public synchronized double getExploreRatio() {
     return exploreRatio;
   }
 
-  public void setExploreRatio(double exploreRatio) {
-    this.exploreRatio = Math.max(0.05, Math.min(0.40, exploreRatio));
+  public synchronized void setExploreRatio(double exploreRatio) {
+    this.exploreRatio = Math.max(exploreMin, Math.min(exploreMax, exploreRatio));
+    this.exploreRatioCustomized = true;
   }
 
-  public int getExploreOutcomesCount() {
+  public synchronized boolean isExploreAdaptive() {
+    return exploreAdaptive;
+  }
+
+  public synchronized void setExploreAdaptive(boolean exploreAdaptive) {
+    this.exploreAdaptive = exploreAdaptive;
+  }
+
+  public synchronized double getExploreMin() {
+    return exploreMin;
+  }
+
+  public synchronized void setExploreMin(double exploreMin) {
+    this.exploreMin = Math.max(0.0, Math.min(1.0, exploreMin));
+    if (this.exploreMax < this.exploreMin) {
+      this.exploreMax = this.exploreMin;
+    }
+    this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, this.exploreRatio));
+  }
+
+  public synchronized double getExploreMax() {
+    return exploreMax;
+  }
+
+  public synchronized void setExploreMax(double exploreMax) {
+    this.exploreMax = Math.max(0.0, Math.min(1.0, exploreMax));
+    if (this.exploreMin > this.exploreMax) {
+      this.exploreMin = this.exploreMax;
+    }
+    this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, this.exploreRatio));
+  }
+
+  public synchronized int getExploreMinOutcomes() {
+    return exploreMinOutcomes;
+  }
+
+  public synchronized void setExploreMinOutcomes(int minOutcomes) {
+    if (minOutcomes > 0) {
+      this.exploreMinOutcomes = minOutcomes;
+    }
+  }
+
+  public synchronized int getExploreOutcomesCount() {
     return exploreOutcomesCount;
   }
 
-  public void setExploreOutcomesCount(int count) {
+  public synchronized void setExploreOutcomesCount(int count) {
     this.exploreOutcomesCount = Math.max(0, count);
   }
 
@@ -132,18 +195,32 @@ public final class PlayerTasteProfile {
     }
 
     int minOutcomes =
-        (config != null) ? config.getInt("recommendations.exploration.min-outcomes", 10) : 10;
+        (config != null)
+            ? readPositiveInt(
+                config, "recommendations.exploration.min-outcomes", this.exploreMinOutcomes)
+            : this.exploreMinOutcomes;
     double minRatio =
-        (config != null) ? config.getDouble("recommendations.exploration.min", 0.05) : 0.05;
+        (config != null)
+            ? readNonNegativeDouble(config, "recommendations.exploration.min", this.exploreMin)
+            : this.exploreMin;
     double maxRatio =
-        (config != null) ? config.getDouble("recommendations.exploration.max", 0.40) : 0.40;
+        (config != null)
+            ? readPositiveDouble(config, "recommendations.exploration.max", this.exploreMax)
+            : this.exploreMax;
+    if (minRatio > maxRatio) {
+      double tmp = minRatio;
+      minRatio = maxRatio;
+      maxRatio = tmp;
+    }
 
     exploreOutcomesCount++;
     if (exploreOutcomesCount >= minOutcomes) {
       if (outcome == RecommendationManager.Outcome.COMPLETED) {
         this.exploreRatio = Math.min(maxRatio, this.exploreRatio + 0.01);
+        this.exploreRatioCustomized = true;
       } else if (outcome == RecommendationManager.Outcome.SKIPPED_EARLY) {
         this.exploreRatio = Math.max(minRatio, this.exploreRatio - 0.01);
+        this.exploreRatioCustomized = true;
       }
     }
   }
@@ -305,9 +382,12 @@ public final class PlayerTasteProfile {
   }
 
   public void setHalfLifeDays(double days) {
-    this.halfLifeDays = (days > 0.0) ? days : 30.0;
-    invalidateAffinityCache();
-    this.cachedGenreDistribution = null;
+    double sanitized = (days > 0.0) ? days : 30.0;
+    if (this.halfLifeDays != sanitized) {
+      this.halfLifeDays = sanitized;
+      invalidateAffinityCache();
+      this.cachedGenreDistribution = null;
+    }
   }
 
   public double getHalfLifeDays() {
@@ -315,12 +395,154 @@ public final class PlayerTasteProfile {
   }
 
   public void setMiseryLambda(double lambda) {
-    this.miseryLambda = lambda;
-    invalidateAffinityCache();
+    if (this.miseryLambda != lambda) {
+      this.miseryLambda = lambda;
+      invalidateAffinityCache();
+    }
   }
 
   public double getMiseryLambda() {
     return this.miseryLambda;
+  }
+
+  public synchronized double getCompletionGain() {
+    return completionGain;
+  }
+
+  public synchronized void setCompletionGain(double completionGain) {
+    if (completionGain >= 0.0) {
+      this.completionGain = completionGain;
+    }
+  }
+
+  public synchronized double getPlaylistAddGain() {
+    return playlistAddGain;
+  }
+
+  public synchronized void setPlaylistAddGain(double playlistAddGain) {
+    if (playlistAddGain >= 0.0) {
+      this.playlistAddGain = playlistAddGain;
+    }
+  }
+
+  public synchronized double getLikeGain() {
+    return likeGain;
+  }
+
+  public synchronized void setLikeGain(double likeGain) {
+    if (likeGain >= 0.0) {
+      this.likeGain = likeGain;
+    }
+  }
+
+  public synchronized double getArtistSkipPenalty() {
+    return artistSkipPenalty;
+  }
+
+  public synchronized void setArtistSkipPenalty(double artistSkipPenalty) {
+    this.artistSkipPenalty = Math.max(0.0, Math.min(1.0, artistSkipPenalty));
+  }
+
+  public synchronized double getDislikeArtistFactor() {
+    return dislikeArtistFactor;
+  }
+
+  public synchronized void setDislikeArtistFactor(double dislikeArtistFactor) {
+    this.dislikeArtistFactor = Math.max(0.0, Math.min(1.0, dislikeArtistFactor));
+  }
+
+  public synchronized int getMonopolyWindow() {
+    return monopolyWindow;
+  }
+
+  public synchronized void setMonopolyWindow(int window) {
+    if (window <= 0 || this.monopolyWindow == window) return;
+    this.monopolyWindow = window;
+    if (!fatigueHistory.isEmpty()) {
+      recentArtists.clear();
+      List<String> artists = new ArrayList<>();
+      Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
+      while (it.hasNext() && artists.size() < monopolyWindow) {
+        FatigueEntry fe = it.next();
+        if (fe != null && fe.artist() != null && !fe.artist().isBlank()) {
+          String norm = ArtistNames.normalize(fe.artist());
+          if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
+            artists.add(norm);
+          }
+        }
+      }
+      for (int i = artists.size() - 1; i >= 0; i--) {
+        recentArtists.addLast(artists.get(i));
+      }
+    } else {
+      while (recentArtists.size() > monopolyWindow) {
+        recentArtists.removeFirst();
+      }
+    }
+  }
+
+  /** Applies recommendation configuration values (signals, monopoly, decay, exploration, party). */
+  public synchronized void configureFromConfig(
+      org.bukkit.configuration.ConfigurationSection config) {
+    if (config == null) return;
+    this.configuredFromConfig = true;
+
+    setHalfLifeDays(readPositiveDouble(config, "recommendations.affinity-half-life-days", 30.0));
+    setMiseryLambda(readNonNegativeDouble(config, "recommendations.party.misery-lambda", 0.5));
+
+    setCompletionGain(
+        readNonNegativeDouble(config, "recommendations.signals.completion-gain", 0.08));
+    setPlaylistAddGain(
+        readNonNegativeDouble(config, "recommendations.signals.playlist-add-gain", 0.20));
+    setLikeGain(readNonNegativeDouble(config, "recommendations.signals.like-gain", 0.25));
+    setArtistSkipPenalty(
+        readNonNegativeDouble(config, "recommendations.signals.artist-skip-penalty", 0.10));
+    setDislikeArtistFactor(
+        readNonNegativeDouble(config, "recommendations.signals.dislike-artist-factor", 0.15));
+
+    setMonopolyWindow(readPositiveInt(config, "recommendations.monopoly.window", 4));
+
+    this.exploreAdaptive = config.getBoolean("recommendations.exploration.adaptive", false);
+    double minR = readNonNegativeDouble(config, "recommendations.exploration.min", 0.05);
+    double maxR = readPositiveDouble(config, "recommendations.exploration.max", 0.40);
+    if (minR > maxR) {
+      double tmp = minR;
+      minR = maxR;
+      maxR = tmp;
+    }
+    this.exploreMin = Math.max(0.0, Math.min(1.0, minR));
+    this.exploreMax = Math.max(this.exploreMin, Math.min(1.0, maxR));
+    this.exploreMinOutcomes =
+        readPositiveInt(config, "recommendations.exploration.min-outcomes", 10);
+
+    double configuredRatio =
+        readPositiveDouble(config, "recommendations.exploration-ratio", 0.20);
+    if (!this.exploreAdaptive || !this.exploreRatioCustomized) {
+      this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, configuredRatio));
+    } else {
+      this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, this.exploreRatio));
+    }
+  }
+
+  private static double readPositiveDouble(
+      org.bukkit.configuration.ConfigurationSection config, String path, double def) {
+    double val = config.getDouble(path, def);
+    return (val > 0.0) ? val : def;
+  }
+
+  private static double readNonNegativeDouble(
+      org.bukkit.configuration.ConfigurationSection config, String path, double def) {
+    if (!config.contains(path)) {
+      double val = config.getDouble(path, def);
+      return (val > 0.0) ? val : def;
+    }
+    return config.getDouble(path, def);
+  }
+
+  private static int readPositiveInt(
+      org.bukkit.configuration.ConfigurationSection config, String path, int def) {
+    int val = config.getInt(path, def);
+    return (val > 0) ? val : def;
   }
 
   public synchronized Map<String, Long> getArtistAffinityTimestamps() {
@@ -328,7 +550,7 @@ public final class PlayerTasteProfile {
   }
 
   public synchronized String exportAffinityTimestampsJson() {
-    return new com.google.gson.Gson().toJson(artistAffinityTimestamps);
+    return GSON.toJson(artistAffinityTimestamps);
   }
 
   public double getEffectiveArtistAffinity(String artistNorm) {
@@ -374,12 +596,12 @@ public final class PlayerTasteProfile {
   // =========================================================
 
   /**
-   * Records stream start: adds exactly one fatigue entry and updates recentArtists (window of 4).
+   * Records stream start: adds exactly one fatigue entry and updates recentArtists (monopolyWindow).
    * No affinity changes here (fixes F11).
    */
   public synchronized void recordStart(Track track) {
     if (track == null) return;
-    long now = System.currentTimeMillis();
+    long now = currentTimeMillis();
 
     // 1. Fatigue tracking: exactly one entry per played track
     fatigueHistory.addLast(new FatigueEntry(track.id(), track.artist(), track.title(), now));
@@ -387,11 +609,11 @@ public final class PlayerTasteProfile {
       fatigueHistory.removeFirst();
     }
 
-    // 2. Recent artists tracking (window is 4)
+    // 2. Recent artists tracking (window is configurable monopolyWindow)
     String artist = ArtistNames.normalize(track.artist());
     if (!artist.isEmpty() && !artist.equalsIgnoreCase("unknown")) {
       recentArtists.addLast(artist);
-      while (recentArtists.size() > 4) {
+      while (recentArtists.size() > monopolyWindow) {
         recentArtists.removeFirst();
       }
     }
@@ -428,11 +650,15 @@ public final class PlayerTasteProfile {
       org.bukkit.configuration.ConfigurationSection config) {
     if (track == null) return;
     double completionGain =
-        config != null ? config.getDouble("recommendations.signals.completion-gain", 0.08) : 0.08;
+        config != null
+            ? readNonNegativeDouble(
+                config, "recommendations.signals.completion-gain", this.completionGain)
+            : this.completionGain;
     double artistSkipPenalty =
         config != null
-            ? config.getDouble("recommendations.signals.artist-skip-penalty", 0.10)
-            : 0.10;
+            ? readNonNegativeDouble(
+                config, "recommendations.signals.artist-skip-penalty", this.artistSkipPenalty)
+            : this.artistSkipPenalty;
 
     // Neutral non-listening outcomes
     if (outcome == RecommendationManager.Outcome.AFK_OR_UNKNOWN
@@ -488,7 +714,7 @@ public final class PlayerTasteProfile {
   public synchronized void recordPlaylistAdd(Track track) {
     if (track == null) return;
     String artist = ArtistNames.normalize(track.artist());
-    boostArtistDiminishing(artist, 0.20);
+    boostArtistDiminishing(artist, playlistAddGain);
   }
 
   /** Ingests an explicit thumbs-up like (likeGain with diminishing returns, clears dislike). */
@@ -499,12 +725,12 @@ public final class PlayerTasteProfile {
       customTrackCooldowns.remove(track.id());
     }
     String artist = ArtistNames.normalize(track.artist());
-    boostArtistDiminishing(artist, 0.25);
+    boostArtistDiminishing(artist, likeGain);
   }
 
   /**
    * Ingests an explicit thumbs-down dislike: applies a 7-day soft ban and downweights artist by
-   * 15%.
+   * dislikeArtistFactor.
    */
   public synchronized void recordDislike(Track track) {
     if (track == null) return;
@@ -515,7 +741,7 @@ public final class PlayerTasteProfile {
     if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, now + sevenDays);
 
     String artist = ArtistNames.normalize(track.artist());
-    downweightArtist(artist, 0.15);
+    downweightArtist(artist, dislikeArtistFactor);
   }
 
   private void boostArtistDiminishing(String artist, double gain) {
@@ -1062,12 +1288,13 @@ public final class PlayerTasteProfile {
   public synchronized boolean isFatigued(
       String trackId, String title, String artist, int cooldownTracks, long cooldownMs) {
     if (trackId == null && title == null) return false;
+    long now = currentTimeMillis();
 
     // Check 7-day dislike soft ban
     if (trackId != null) {
       Long dislikeExpiry = dislikedTracks.get(trackId);
       if (dislikeExpiry != null) {
-        if (System.currentTimeMillis() < dislikeExpiry) {
+        if (now < dislikeExpiry) {
           return true;
         } else {
           dislikedTracks.remove(trackId);
@@ -1079,7 +1306,7 @@ public final class PlayerTasteProfile {
     if (trackId != null) {
       Long customExpiry = customTrackCooldowns.get(trackId);
       if (customExpiry != null) {
-        if (System.currentTimeMillis() < customExpiry) {
+        if (now < customExpiry) {
           return true;
         } else {
           customTrackCooldowns.remove(trackId);
@@ -1091,7 +1318,7 @@ public final class PlayerTasteProfile {
       if (!compKey.isEmpty()) {
         Long compExpiry = customTrackCooldowns.get(compKey);
         if (compExpiry != null) {
-          if (System.currentTimeMillis() < compExpiry) {
+          if (now < compExpiry) {
             return true;
           } else {
             customTrackCooldowns.remove(compKey);
@@ -1101,7 +1328,7 @@ public final class PlayerTasteProfile {
     }
 
     String canTitle = RecordingIdentity.compositionTitleKey(title, artist);
-    long cutoff = System.currentTimeMillis() - cooldownMs;
+    long cutoff = now - cooldownMs;
 
     int indexFromEnd = 0;
     Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
@@ -1138,7 +1365,7 @@ public final class PlayerTasteProfile {
     return isFatigued(trackId, null, null, cooldownTracks, cooldownMs);
   }
 
-  /** Returns the number of occurrences of this artist in the recent plays window (window of 4). */
+  /** Returns the number of occurrences of this artist in the recent plays window (monopolyWindow). */
   public synchronized int getRecentArtistCount(String artist) {
     if (artist == null || artist.isBlank()) return 0;
     int count = 0;
@@ -1160,9 +1387,10 @@ public final class PlayerTasteProfile {
 
   public synchronized boolean isDisliked(String trackId) {
     if (trackId == null) return false;
+    long now = currentTimeMillis();
     Long expiry = dislikedTracks.get(trackId);
     if (expiry != null) {
-      if (System.currentTimeMillis() < expiry) {
+      if (now < expiry) {
         return true;
       }
       dislikedTracks.remove(trackId);
@@ -1198,11 +1426,15 @@ public final class PlayerTasteProfile {
     if (profiles == null || profiles.isEmpty()) {
       return new PlayerTasteProfile(partyUuid != null ? partyUuid : UUID.randomUUID());
     }
+    java.time.Clock blendClock = profiles.get(0).getClock();
+    int window = Math.max(1, profiles.get(0).getMonopolyWindow());
     PlayerTasteProfile blend =
-        new PlayerTasteProfile(partyUuid != null ? partyUuid : UUID.randomUUID(), profiles);
+        new PlayerTasteProfile(
+            partyUuid != null ? partyUuid : UUID.randomUUID(), profiles, blendClock);
+    blend.setMonopolyWindow(window);
 
     int n = profiles.size();
-    long blendNow = System.currentTimeMillis();
+    long blendNow = blend.currentTimeMillis();
 
     // 1. Blend artist affinities
     for (PlayerTasteProfile p : profiles) {
@@ -1264,8 +1496,8 @@ public final class PlayerTasteProfile {
       blend.fatigueHistory.add(fe);
     }
 
-    // Rebuild recentArtists from the last 4 plays across the merged list
-    int recentStart = Math.max(0, sortedFatigue.size() - 4);
+    // Rebuild recentArtists from the last monopolyWindow plays across the merged list
+    int recentStart = Math.max(0, sortedFatigue.size() - window);
     for (int i = recentStart; i < sortedFatigue.size(); i++) {
       FatigueEntry fe = sortedFatigue.get(i);
       String norm = ArtistNames.normalize(fe.artist());
@@ -1277,7 +1509,7 @@ public final class PlayerTasteProfile {
     // 4. Merge dislike soft bans across all party members
     for (PlayerTasteProfile p : profiles) {
       for (Map.Entry<String, Long> entry : p.dislikedTracks.entrySet()) {
-        if (System.currentTimeMillis() < entry.getValue()) {
+        if (blendNow < entry.getValue()) {
           blend.dislikedTracks.put(entry.getKey(), entry.getValue());
         }
       }
@@ -1286,7 +1518,7 @@ public final class PlayerTasteProfile {
     // 5. Merge custom track cooldowns across all party members
     for (PlayerTasteProfile p : profiles) {
       for (Map.Entry<String, Long> entry : p.customTrackCooldowns.entrySet()) {
-        if (System.currentTimeMillis() < entry.getValue()) {
+        if (blendNow < entry.getValue()) {
           blend.customTrackCooldowns.merge(entry.getKey(), entry.getValue(), Math::max);
         }
       }
@@ -1366,26 +1598,26 @@ public final class PlayerTasteProfile {
   }
 
   public synchronized String exportAffinitiesJson() {
-    return new com.google.gson.Gson().toJson(artistAffinities);
+    return GSON.toJson(artistAffinities);
   }
 
   public synchronized String exportGenresJson() {
-    return new com.google.gson.Gson().toJson(getGenreDistribution());
+    return GSON.toJson(getGenreDistribution());
   }
 
   public synchronized String exportGenreMassJson() {
     Map<String, Map<String, Double>> root = new HashMap<>();
     root.put("play", new HashMap<>(playGenreMass));
     root.put("spotify", new HashMap<>(spotifyGenreMass));
-    return new com.google.gson.Gson().toJson(root);
+    return GSON.toJson(root);
   }
 
   public synchronized String exportDislikesJson() {
-    return new com.google.gson.Gson().toJson(dislikedTracks);
+    return GSON.toJson(dislikedTracks);
   }
 
   public synchronized String exportLineageJson() {
-    return new com.google.gson.Gson().toJson(dynamicLineage);
+    return GSON.toJson(dynamicLineage);
   }
 
   @Deprecated
@@ -1487,7 +1719,10 @@ public final class PlayerTasteProfile {
         lastSync,
         affinityTimestamps);
     if (exploreRatio != null && exploreRatio > 0.0) {
-      this.exploreRatio = Math.max(0.05, Math.min(0.40, exploreRatio));
+      if (this.exploreAdaptive || !this.configuredFromConfig) {
+        this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, exploreRatio));
+        this.exploreRatioCustomized = true;
+      }
     }
   }
 
@@ -1509,7 +1744,7 @@ public final class PlayerTasteProfile {
           String norm = ArtistNames.normalize(fe.artist());
           if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
             this.recentArtists.add(norm);
-            while (this.recentArtists.size() > 4) {
+            while (this.recentArtists.size() > monopolyWindow) {
               this.recentArtists.removeFirst();
             }
           }

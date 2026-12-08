@@ -1,5 +1,6 @@
 package dev.redbeastsam.vibesindev.spotify;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -10,6 +11,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class SpotifyJson {
+  record PageMeta(
+      int rawItemsCount,
+      int limit,
+      int total,
+      boolean hasExplicitNextNull,
+      boolean hasNextUrl) {}
+
   private SpotifyJson() {}
 
   static String enc(String value) {
@@ -71,49 +79,33 @@ final class SpotifyJson {
 
   static List<SpotifyTrack> parseAlbumItems(String json) {
     List<SpotifyTrack> result = new ArrayList<>();
-
-    com.google.gson.JsonObject obj = com.google.gson.JsonParser.parseString(json).getAsJsonObject();
-
-    if (!obj.has("items") || !obj.get("items").isJsonArray()) {
+    if (json == null || json.isBlank()) {
       return result;
     }
 
-    com.google.gson.JsonArray items = obj.getAsJsonArray("items");
+    try {
+      JsonElement rootEl = JsonParser.parseString(json);
+      if (!rootEl.isJsonObject()) {
+        return result;
+      }
 
-    for (com.google.gson.JsonElement el : items) {
-      if (!el.isJsonObject()) continue;
+      JsonObject obj = rootEl.getAsJsonObject();
+      if (!obj.has("items") || !obj.get("items").isJsonArray()) {
+        return result;
+      }
 
-      com.google.gson.JsonObject track = el.getAsJsonObject();
-
-      String title =
-          track.has("name") && !track.get("name").isJsonNull()
-              ? track.get("name").getAsString()
-              : null;
-
-      String id =
-          track.has("id") && !track.get("id").isJsonNull() ? track.get("id").getAsString() : null;
-
-      long durationMs =
-          track.has("duration_ms") && !track.get("duration_ms").isJsonNull()
-              ? track.get("duration_ms").getAsLong()
-              : 0;
-
-      String artist = "Unknown";
-
-      if (track.has("artists")
-          && track.get("artists").isJsonArray()
-          && track.getAsJsonArray("artists").size() > 0) {
-        com.google.gson.JsonObject firstArtist =
-            track.getAsJsonArray("artists").get(0).getAsJsonObject();
-
-        if (firstArtist.has("name") && !firstArtist.get("name").isJsonNull()) {
-          artist = firstArtist.get("name").getAsString();
+      JsonArray items = obj.getAsJsonArray("items");
+      for (JsonElement el : items) {
+        if (el == null || !el.isJsonObject()) {
+          continue;
+        }
+        SpotifyTrack parsed = parseSpotifyTrack(el.getAsJsonObject());
+        if (parsed != null) {
+          result.add(parsed);
         }
       }
-
-      if (id != null && title != null && !id.isBlank()) {
-        result.add(new SpotifyTrack(id, title, artist, durationMs / 1000));
-      }
+    } catch (Exception ignored) {
+      // Malformed JSON — return whatever we collected so far
     }
 
     return result;
@@ -121,70 +113,146 @@ final class SpotifyJson {
 
   static List<SpotifyTrack> parsePlaylistItems(String json) {
     List<SpotifyTrack> result = new ArrayList<>();
+    if (json == null || json.isBlank()) {
+      return result;
+    }
 
     try {
-      com.google.gson.JsonObject root =
-          com.google.gson.JsonParser.parseString(json).getAsJsonObject();
+      JsonElement rootEl = JsonParser.parseString(json);
+      if (!rootEl.isJsonObject()) {
+        return result;
+      }
 
-      com.google.gson.JsonArray items =
+      JsonObject root = rootEl.getAsJsonObject();
+      JsonArray items =
           root.has("items") && root.get("items").isJsonArray()
               ? root.getAsJsonArray("items")
               : null;
 
-      if (items == null) return result;
+      if (items == null) {
+        return result;
+      }
 
-      for (com.google.gson.JsonElement el : items) {
-        if (!el.isJsonObject()) continue;
+      for (JsonElement el : items) {
+        if (el == null || !el.isJsonObject()) {
+          continue;
+        }
 
-        com.google.gson.JsonObject item = el.getAsJsonObject();
+        JsonObject item = el.getAsJsonObject();
 
         // Each playlist item wraps the actual track in a "track" field
-
-        if (!item.has("track") || item.get("track").isJsonNull()) continue;
-
-        com.google.gson.JsonObject track = item.getAsJsonObject("track");
-
-        // Skip local files (no Spotify ID)
-
-        if (!track.has("id") || track.get("id").isJsonNull()) continue;
-
-        String id = track.get("id").getAsString();
-
-        if (id.isBlank()) continue;
-
-        String title =
-            track.has("name") && !track.get("name").isJsonNull()
-                ? track.get("name").getAsString()
-                : null;
-
-        long durationMs =
-            track.has("duration_ms") && !track.get("duration_ms").isJsonNull()
-                ? track.get("duration_ms").getAsLong()
-                : 0L;
-
-        String artist = "Unknown";
-
-        if (track.has("artists") && track.get("artists").isJsonArray()) {
-          com.google.gson.JsonArray artists = track.getAsJsonArray("artists");
-
-          if (!artists.isEmpty() && artists.get(0).isJsonObject()) {
-            com.google.gson.JsonObject first = artists.get(0).getAsJsonObject();
-
-            if (first.has("name") && !first.get("name").isJsonNull()) {
-              artist = first.get("name").getAsString();
-            }
-          }
+        if (!item.has("track") || !item.get("track").isJsonObject()) {
+          continue;
         }
 
-        if (title != null && !title.isBlank()) {
-          result.add(new SpotifyTrack(id, title, artist, durationMs / 1000));
+        SpotifyTrack parsed = parseSpotifyTrack(item.getAsJsonObject("track"));
+        if (parsed != null) {
+          result.add(parsed);
         }
       }
-    } catch (Exception e) {
+    } catch (Exception ignored) {
       // Malformed JSON — return whatever we collected so far
     }
 
     return result;
+  }
+
+  static PageMeta parsePageMeta(String json, int defaultLimit) {
+    if (json == null || json.isBlank()) {
+      return new PageMeta(0, defaultLimit, 0, true, false);
+    }
+    try {
+      JsonElement rootEl = JsonParser.parseString(json);
+      if (!rootEl.isJsonObject()) {
+        return new PageMeta(0, defaultLimit, 0, true, false);
+      }
+      JsonObject root = rootEl.getAsJsonObject();
+      int rawItemsCount =
+          root.has("items") && root.get("items").isJsonArray()
+              ? root.getAsJsonArray("items").size()
+              : 0;
+      int limit =
+          root.has("limit")
+                  && root.get("limit").isJsonPrimitive()
+                  && !root.get("limit").isJsonNull()
+              ? Math.max(1, (int) Math.round(root.get("limit").getAsDouble()))
+              : (rawItemsCount > 0 ? rawItemsCount : defaultLimit);
+      int total =
+          root.has("total")
+                  && root.get("total").isJsonPrimitive()
+                  && !root.get("total").isJsonNull()
+              ? (int) Math.round(root.get("total").getAsDouble())
+              : rawItemsCount;
+      boolean hasNextField = root.has("next");
+      boolean hasExplicitNextNull = hasNextField && root.get("next").isJsonNull();
+      boolean hasNextUrl =
+          hasNextField
+              && root.get("next").isJsonPrimitive()
+              && !root.get("next").isJsonNull()
+              && !root.get("next").getAsString().isBlank();
+      return new PageMeta(rawItemsCount, limit, total, hasExplicitNextNull, hasNextUrl);
+    } catch (Exception ignored) {
+      return new PageMeta(0, defaultLimit, 0, true, false);
+    }
+  }
+
+  private static SpotifyTrack parseSpotifyTrack(JsonObject track) {
+    if (track == null) {
+      return null;
+    }
+
+    String id =
+        track.has("id") && track.get("id").isJsonPrimitive() && !track.get("id").isJsonNull()
+            ? track.get("id").getAsString()
+            : null;
+    if (id == null || id.isBlank()) {
+      return null;
+    }
+
+    String title =
+        track.has("name")
+                && track.get("name").isJsonPrimitive()
+                && !track.get("name").isJsonNull()
+            ? track.get("name").getAsString()
+            : null;
+    if (title == null || title.isBlank()) {
+      return null;
+    }
+
+    long durationMs = 0L;
+    if (track.has("duration_ms")
+        && track.get("duration_ms").isJsonPrimitive()
+        && !track.get("duration_ms").isJsonNull()) {
+      try {
+        durationMs = track.get("duration_ms").getAsLong();
+      } catch (Exception ignored) {
+      }
+    }
+
+    String artist = extractArtists(track);
+    return new SpotifyTrack(id, title, artist, durationMs / 1000L);
+  }
+
+  private static String extractArtists(JsonObject track) {
+    if (!track.has("artists") || !track.get("artists").isJsonArray()) {
+      return "Unknown";
+    }
+
+    List<String> artistNames = new ArrayList<>();
+    for (JsonElement aEl : track.getAsJsonArray("artists")) {
+      if (aEl != null && aEl.isJsonObject()) {
+        JsonObject aObj = aEl.getAsJsonObject();
+        if (aObj.has("name")
+            && aObj.get("name").isJsonPrimitive()
+            && !aObj.get("name").isJsonNull()) {
+          String aName = aObj.get("name").getAsString();
+          if (!aName.isBlank()) {
+            artistNames.add(aName);
+          }
+        }
+      }
+    }
+    return artistNames.isEmpty() ? "Unknown" : String.join(", ", artistNames);
   }
 
   static String extractId(String input, String marker) {

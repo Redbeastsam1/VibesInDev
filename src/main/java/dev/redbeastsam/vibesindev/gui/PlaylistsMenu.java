@@ -1,7 +1,9 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.party.MusicParty;
 import dev.redbeastsam.vibesindev.playlist.MusicPlaylistManager.CustomPlaylist;
 import java.util.*;
 import org.bukkit.Bukkit;
@@ -15,31 +17,10 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 
 public final class PlaylistsMenu implements Listener {
   private static final String TITLE =
       ChatColor.DARK_PURPLE + "" + ChatColor.BOLD + "Custom Playlists";
-  private static final Material[] DISC_MATERIALS = {
-    Material.MUSIC_DISC_CAT,
-    Material.MUSIC_DISC_13,
-    Material.MUSIC_DISC_BLOCKS,
-    Material.MUSIC_DISC_CHIRP,
-    Material.MUSIC_DISC_FAR,
-    Material.MUSIC_DISC_MALL,
-    Material.MUSIC_DISC_MELLOHI,
-    Material.MUSIC_DISC_STAL,
-    Material.MUSIC_DISC_STRAD,
-    Material.MUSIC_DISC_WARD,
-    Material.MUSIC_DISC_11,
-    Material.MUSIC_DISC_WAIT,
-    Material.MUSIC_DISC_OTHERSIDE,
-    Material.MUSIC_DISC_5,
-    Material.MUSIC_DISC_PIGSTEP,
-    Material.MUSIC_DISC_RELIC
-  };
 
   private final VibesInDevPlugin plugin;
   private final Map<UUID, Map<Integer, String>> slotPlaylistMap = new HashMap<>();
@@ -65,7 +46,7 @@ public final class PlaylistsMenu implements Listener {
 
   private void populate(Inventory inv, Player player) {
     inv.clear();
-    fillBorder(inv);
+    GuiUtils.fillBorder(inv, Material.GRAY_STAINED_GLASS_PANE);
 
     Map<String, CustomPlaylist> userPlaylists =
         plugin.playlists().getPlaylists(player.getUniqueId());
@@ -74,7 +55,7 @@ public final class PlaylistsMenu implements Listener {
     if (userPlaylists.isEmpty()) {
       inv.setItem(
           22,
-          item(
+          GuiUtils.item(
               Material.NOTE_BLOCK,
               ChatColor.YELLOW + "" + ChatColor.BOLD + "No Saved Playlists",
               List.of(
@@ -101,7 +82,7 @@ public final class PlaylistsMenu implements Listener {
         int slot = contentSlots[idx];
         slotMap.put(slot, pl.name());
 
-        Material mat = DISC_MATERIALS[idx % DISC_MATERIALS.length];
+        Material mat = GuiUtils.discForPosition(idx);
         List<String> lore = new ArrayList<>();
         lore.add(ChatColor.GRAY + "Tracks: " + ChatColor.WHITE + pl.tracks().size());
         lore.add(
@@ -124,7 +105,7 @@ public final class PlaylistsMenu implements Listener {
         lore.add(ChatColor.GREEN + "▶ Left-Click to Play");
         lore.add(ChatColor.RED + "✖ Right-Click to Delete");
 
-        inv.setItem(slot, item(mat, ChatColor.GOLD + "" + ChatColor.BOLD + pl.name(), lore));
+        inv.setItem(slot, GuiUtils.item(mat, ChatColor.GOLD + "" + ChatColor.BOLD + pl.name(), lore));
         idx++;
       }
     }
@@ -134,7 +115,7 @@ public final class PlaylistsMenu implements Listener {
     // Control buttons on bottom row
     inv.setItem(
         48,
-        item(
+        GuiUtils.item(
             Material.WRITABLE_BOOK,
             ChatColor.YELLOW + "" + ChatColor.BOLD + "Save Current Queue",
             List.of(
@@ -144,14 +125,14 @@ public final class PlaylistsMenu implements Listener {
 
     inv.setItem(
         49,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.RED + "◀ Back to Music Menu",
             List.of(ChatColor.GRAY + "Return to main menu")));
 
     inv.setItem(
         50,
-        item(
+        GuiUtils.item(
             Material.BOOK,
             ChatColor.AQUA + "" + ChatColor.BOLD + "Playlist Commands",
             List.of(
@@ -196,11 +177,31 @@ public final class PlaylistsMenu implements Listener {
       if (pl == null) return;
 
       if (event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         // Delete playlist
         plugin.playlists().deletePlaylist(player.getUniqueId(), playlistName);
         player.sendMessage(ChatColor.RED + "Deleted playlist: " + ChatColor.GOLD + playlistName);
-        Bukkit.getScheduler().runTask(plugin, () -> populate(top, player));
+        Bukkit.getScheduler()
+            .runTask(
+                plugin,
+                () -> {
+                  if (!GuiUtils.isViewingTopInventory(player, top)) return;
+                  populate(top, player);
+                });
       } else {
+        if (!CommandUtils.has(player, "vibesindev.play")) {
+          CommandUtils.deny(player);
+          return;
+        }
+        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+        if (party != null && !party.isOwner(player.getUniqueId())) {
+          player.sendMessage(
+              ChatColor.RED + "Only the party owner can start playlists for the party.");
+          return;
+        }
         // Play playlist
         player.closeInventory();
         plugin.playback().playCustomPlaylist(player, pl.name(), pl.tracks());
@@ -213,28 +214,6 @@ public final class PlaylistsMenu implements Listener {
     if (event.getView().getTopInventory().getHolder() instanceof PlaylistsHolder) {
       event.setCancelled(true);
     }
-  }
-
-  private void fillBorder(Inventory inv) {
-    ItemStack border = item(Material.GRAY_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < 9; i++) inv.setItem(i, border);
-    for (int i = 45; i < 54; i++) inv.setItem(i, border);
-    for (int i = 9; i < 45; i += 9) {
-      inv.setItem(i, border);
-      inv.setItem(i + 8, border);
-    }
-  }
-
-  private ItemStack item(Material mat, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(mat);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-      stack.setItemMeta(meta);
-    }
-    return stack;
   }
 
   private static final class PlaylistsHolder implements InventoryHolder {

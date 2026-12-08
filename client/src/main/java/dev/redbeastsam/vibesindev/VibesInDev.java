@@ -35,11 +35,5 @@ public class VibesInDev implements ModInitializer {
     PayloadTypeRegistry.serverboundPlay().register(MusicPayload.TYPE, MusicPayload.CODEC);
 
     PayloadTypeRegistry.clientboundPlay().register(MusicPayload.TYPE, MusicPayload.CODEC);
-
-    LOGGER.info("Hello Fabric world!");
-  }
-
-  public static Identifier id(String path) {
-    return Identifier.fromNamespaceAndPath(MOD_ID, path);
   }
 }

@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,9 +16,7 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.SkullMeta;
 
 public final class PartyInfoMenu implements Listener {
@@ -39,11 +38,11 @@ public final class PartyInfoMenu implements Listener {
 
     Inventory inventory = Bukkit.createInventory(new PartyInfoHolder(), 54, INFO_TITLE);
 
-    fill(inventory);
+    GuiUtils.fill(inventory, Material.GRAY_STAINED_GLASS_PANE);
 
     inventory.setItem(
         4,
-        item(
+        GuiUtils.item(
             Material.NOTE_BLOCK,
             ChatColor.LIGHT_PURPLE + "Party Information",
             List.of(
@@ -84,7 +83,7 @@ public final class PartyInfoMenu implements Listener {
 
     inventory.setItem(
         49,
-        item(
+        GuiUtils.item(
             Material.BARRIER,
             ChatColor.RED + "Close",
             List.of(ChatColor.GRAY + "Close this menu")));
@@ -105,11 +104,11 @@ public final class PartyInfoMenu implements Listener {
 
     Inventory inventory = Bukkit.createInventory(new PartyConfirmHolder(target), 27, CONFIRM_TITLE);
 
-    fill(inventory);
+    GuiUtils.fill(inventory, Material.GRAY_STAINED_GLASS_PANE);
 
     inventory.setItem(
         11,
-        item(
+        GuiUtils.item(
             Material.RED_WOOL,
             ChatColor.RED + "Kick Player",
             List.of(
@@ -125,7 +124,7 @@ public final class PartyInfoMenu implements Listener {
 
     inventory.setItem(
         15,
-        item(
+        GuiUtils.item(
             Material.GOLD_BLOCK,
             ChatColor.GOLD + "Transfer Ownership",
             List.of(
@@ -134,7 +133,7 @@ public final class PartyInfoMenu implements Listener {
 
     inventory.setItem(
         22,
-        item(
+        GuiUtils.item(
             Material.ARROW,
             ChatColor.YELLOW + "Back",
             List.of(ChatColor.GRAY + "Return to party info")));
@@ -157,14 +156,15 @@ public final class PartyInfoMenu implements Listener {
 
     event.setCancelled(true);
 
-    if (event.getRawSlot() >= top.getSize()) {
+    int slot = event.getRawSlot();
+    if (slot < 0 || slot >= top.getSize()) {
       return;
     }
 
     if (holder instanceof PartyInfoHolder) {
-      handleInfoClick(player, event.getRawSlot());
+      handleInfoClick(player, slot);
     } else if (holder instanceof PartyConfirmHolder confirm) {
-      handleConfirmClick(player, confirm.target(), event.getRawSlot());
+      handleConfirmClick(player, confirm.target(), slot);
     }
   }
 
@@ -201,6 +201,12 @@ public final class PartyInfoMenu implements Listener {
 
       UUID target = party.getMembers().get(i);
       if (!party.isOwner(target)) {
+        if (!CommandUtils.has(player, "vibesindev.party.manage")
+            && !CommandUtils.has(player, "vibesindev.party.kick")
+            && !CommandUtils.has(player, "vibesindev.party.transfer")) {
+          CommandUtils.deny(player);
+          return;
+        }
         openConfirmation(player, target);
       }
       return;
@@ -225,6 +231,10 @@ public final class PartyInfoMenu implements Listener {
     }
 
     if (slot == 11) {
+      if (!CommandUtils.has(player, "vibesindev.party.kick")) {
+        CommandUtils.deny(player);
+        return;
+      }
       Player targetPlayer = Bukkit.getPlayer(target);
 
       if (!plugin.parties().kickMember(player.getUniqueId(), target)) {
@@ -257,6 +267,10 @@ public final class PartyInfoMenu implements Listener {
     }
 
     if (slot == 15) {
+      if (!CommandUtils.has(player, "vibesindev.party.transfer")) {
+        CommandUtils.deny(player);
+        return;
+      }
       if (!plugin.parties().transferOwnership(player.getUniqueId(), target)) {
         player.sendMessage(ChatColor.RED + "Could not transfer party ownership.");
         return;
@@ -285,25 +299,6 @@ public final class PartyInfoMenu implements Listener {
   private String playerName(UUID uuid) {
     Player player = Bukkit.getPlayer(uuid);
     return player != null ? player.getName() : uuid.toString();
-  }
-
-  private void fill(Inventory inventory) {
-    ItemStack filler = item(Material.GRAY_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < inventory.getSize(); i++) {
-      inventory.setItem(i, filler);
-    }
-  }
-
-  private ItemStack item(Material material, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(material);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-      stack.setItemMeta(meta);
-    }
-    return stack;
   }
 
   private ItemStack playerHead(UUID uuid, String name, List<String> lore) {

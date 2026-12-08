@@ -95,15 +95,15 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
 * **Minecraft**: Java Edition 26.3 (Java 25).
 * **Fabric Loader**: [Fabric Loader](https://fabricmc.net/use/installer/) installed on the player's launcher.
 * **Fabric API**: Latest [Fabric API](https://modrinth.com/mod/fabric-api) jar in `.minecraft/mods/`.
-* **Companion Mod**: `vibesindev-1.0.0.jar` placed in `.minecraft/mods/`.
+* **Companion Mod**: `vibesindev-1.0.2.jar` (or `VibesInDev-Client-Fabric-1.0.2.jar` from GitHub Releases) placed in `.minecraft/mods/`.
 
 ---
 
 ## Step-by-Step Setup Guide
 
 ### 1. Server Installation
-1. Download the latest `VibesInDev-1.0.0.jar` from the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
-2. Place `VibesInDev-1.0.0.jar` into your Minecraft server's `plugins/` directory.
+1. Download the latest `VibesInDev-1.0.2.jar` from the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
+2. Place `VibesInDev-1.0.2.jar` into your Minecraft server's `plugins/` directory.
 3. Start the server once to generate the default configuration file, then shut down or prepare to edit `plugins/VibesInDev/config.yml`.
 4. Verify `tools.yt-dlp` and `tools.ffmpeg` in `config.yml`:
    * If both binaries are in your system's `PATH`, the defaults (`"yt-dlp"` and `"ffmpeg"`) work out of the box.
@@ -178,7 +178,7 @@ If you do not run a tunnel or reverse proxy:
 ### 4. Client Companion Mod Setup (For Players)
 1. Install [Fabric Loader](https://fabricmc.net/) for Minecraft **26.3**.
 2. Download [Fabric API](https://modrinth.com/mod/fabric-api) and place it in `.minecraft/mods/`.
-3. Download `vibesindev-1.0.0.jar` from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) and place it in `.minecraft/mods/`.
+3. Download `VibesInDev-Client-Fabric-1.0.2.jar` (or `vibesindev-1.0.2.jar` if built locally) from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) and place it in `.minecraft/mods/`.
 4. Launch Minecraft and join the server. Audio will stream natively through your client!
 
 ---
@@ -221,7 +221,7 @@ YouTube frequently blocks requests originating from cloud hosting / datacenter I
   or export a Netscape-format cookie file and point `tools.cookies-file: "C:/path/to/cookies.txt"`.
 
 #### Q: Players can't hear any music.
-1. Ensure the player has installed `vibesindev-1.0.0.jar` and `fabric-api` in their local client `.minecraft/mods/` folder.
+1. Ensure the player has installed `vibesindev-1.0.2.jar` (or `VibesInDev-Client-Fabric-1.0.2.jar`) and `fabric-api` in their local client `.minecraft/mods/` folder.
 2. Ensure their in-game volume for **Jukebox / Note Blocks** and **Master Volume** is turned up.
 3. Test running `/music volume 100`.
 

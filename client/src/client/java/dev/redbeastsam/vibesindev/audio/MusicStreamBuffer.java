@@ -11,6 +11,7 @@ import java.util.UUID;
 public final class MusicStreamBuffer {
   private static final long READ_WAIT_MILLIS = 250L;
   private static final long MAX_UNDERRUN_WAIT_MILLIS = 15000L;
+  private static final long MAX_STREAM_BYTES = 128L * 1024L * 1024L;
   private static volatile StreamSession current;
 
   private MusicStreamBuffer() {}
@@ -26,37 +27,56 @@ public final class MusicStreamBuffer {
     VibesInDev.LOGGER.info("Audio stream started: " + title);
   }
 
-  public static synchronized void append(
+  public static synchronized boolean append(
       UUID streamId, int sequence, byte[] data, int offset, int length) {
     StreamSession session = current;
 
-    if (session == null || !session.streamId.equals(streamId) || session.closed) {
-      return;
+    if (session == null
+        || !session.streamId.equals(streamId)
+        || session.closed
+        || session.ended) {
+      return false;
+    }
+
+    if (data == null || offset < 0 || length <= 0 || offset > data.length - length) {
+      return false;
     }
 
     if (sequence != session.nextSequence) {
-      VibesInDev.LOGGER.error("Audio packet sequence error. Expected "
+      VibesInDev.LOGGER.error(
+          "Audio packet sequence error. Expected "
               + session.nextSequence
               + ", received "
               + sequence);
 
       session.close();
-      return;
+      return false;
     }
-
-    if (data == null || offset < 0 || length <= 0 || offset + length > data.length) {
-      return;
-    }
-
-    session.nextSequence++;
-
-    byte[] copy = new byte[length];
-    System.arraycopy(data, offset, copy, 0, length);
 
     synchronized (session.lock) {
+      if (session.closed || session.ended) {
+        return false;
+      }
+
+      if (session.receivedBytes + length > MAX_STREAM_BYTES) {
+        VibesInDev.LOGGER.error(
+            "Audio stream exceeded maximum buffer limit ("
+                + MAX_STREAM_BYTES
+                + " bytes); closing stream.");
+
+        session.close();
+        return false;
+      }
+
+      session.nextSequence++;
+
+      byte[] copy = new byte[length];
+      System.arraycopy(data, offset, copy, 0, length);
+
       session.chunks.add(copy);
       session.receivedBytes += length;
       session.lock.notifyAll();
+      return true;
     }
   }
 

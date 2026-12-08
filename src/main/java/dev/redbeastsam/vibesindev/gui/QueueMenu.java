@@ -1,11 +1,14 @@
 package dev.redbeastsam.vibesindev.gui;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import dev.redbeastsam.vibesindev.queue.RepeatMode;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
@@ -16,9 +19,6 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemFlag;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
 
 /**
  * Queue browser sub-menu — opens from the main music GUI (slot 21).
@@ -51,31 +51,38 @@ public final class QueueMenu implements Listener {
   }
 
   private void open(Player player, int page) {
+    QueueHolder holder = new QueueHolder(page, new HashMap<>());
     Inventory inv =
         Bukkit.createInventory(
-            new QueueHolder(page), 54, TITLE + (page > 0 ? " (" + (page + 1) + ")" : ""));
-    fill(inv);
-    populate(inv, player, page);
+            holder, 54, TITLE + (page > 0 ? " (" + (page + 1) + ")" : ""));
+    GuiUtils.fill(inv, Material.GRAY_STAINED_GLASS_PANE);
+    populate(inv, player, page, holder.slotTrackIds());
     player.openInventory(inv);
   }
 
-  private void populate(Inventory inv, Player player, int page) {
+  private void populate(
+      Inventory inv, Player player, int page, Map<Integer, String> slotTrackIds) {
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
 
     List<Track> queue;
     Track current;
     String repeatName;
+    ChatColor repeatColor;
     boolean shuffle;
 
     if (party != null) {
       queue = new ArrayList<>(party.getQueue());
       current = party.getCurrentTrack();
-      repeatName = party.getRepeatMode().name();
+      MusicParty.RepeatMode repeatMode = party.getRepeatMode();
+      repeatName = repeatMode.name();
+      repeatColor = GuiUtils.repeatColor(repeatMode);
       shuffle = party.isShuffle();
     } else {
       queue = plugin.queues().list(player.getUniqueId());
       current = plugin.queues().current(player.getUniqueId());
-      repeatName = plugin.queues().getRepeatMode(player.getUniqueId()).name();
+      RepeatMode repeatMode = plugin.queues().getRepeatMode(player.getUniqueId());
+      repeatName = repeatMode.name();
+      repeatColor = GuiUtils.repeatColor(repeatMode);
       shuffle = plugin.queues().isShuffle(player.getUniqueId());
     }
 
@@ -90,13 +97,14 @@ public final class QueueMenu implements Listener {
             + ChatColor.WHITE
             + (current != null ? current.title() : "None"));
     summaryLore.add(ChatColor.GRAY + "Queued: " + ChatColor.WHITE + queue.size() + " tracks");
-    summaryLore.add(ChatColor.GRAY + "Repeat: " + repeatColor(repeatName) + repeatName);
+    summaryLore.add(ChatColor.GRAY + "Repeat: " + repeatColor + repeatName);
     summaryLore.add(
         ChatColor.GRAY + "Shuffle: " + (shuffle ? ChatColor.GREEN + "ON" : ChatColor.GRAY + "OFF"));
 
-    inv.setItem(4, item(Material.CHEST, ChatColor.GOLD + "Queue Info", summaryLore));
+    inv.setItem(4, GuiUtils.item(Material.CHEST, ChatColor.GOLD + "Queue Info", summaryLore));
 
     // --- Slots 9-44: track list ---
+    slotTrackIds.clear();
     int start = page * PAGE_SIZE;
     int end = Math.min(start + PAGE_SIZE, queue.size());
 
@@ -104,6 +112,7 @@ public final class QueueMenu implements Listener {
       Track t = queue.get(i);
       int slot = 9 + (i - start);
       int pos = i + 1;
+      slotTrackIds.put(slot, t.id());
 
       List<String> lore = new ArrayList<>();
       lore.add(ChatColor.GRAY + "Artist: " + ChatColor.WHITE + t.artist());
@@ -111,15 +120,16 @@ public final class QueueMenu implements Listener {
       lore.add("");
       lore.add(ChatColor.RED + "Click to remove from queue");
 
-      Material disc = discForPosition(pos);
-      inv.setItem(slot, item(disc, ChatColor.WHITE.toString() + pos + ". " + t.title(), lore));
+      Material disc = GuiUtils.discForPosition(i);
+      inv.setItem(
+          slot, GuiUtils.item(disc, ChatColor.WHITE.toString() + pos + ". " + t.title(), lore));
     }
 
     // --- Bottom bar ---
     // Slot 45: clear queue
     inv.setItem(
         45,
-        item(
+        GuiUtils.item(
             Material.LAVA_BUCKET,
             ChatColor.RED + "✖ Clear Queue",
             List.of(ChatColor.GRAY + "Remove all tracks from the queue")));
@@ -127,7 +137,7 @@ public final class QueueMenu implements Listener {
     // Slot 47: history
     inv.setItem(
         47,
-        item(
+        GuiUtils.item(
             Material.BOOK,
             ChatColor.LIGHT_PURPLE + "History",
             List.of(ChatColor.GRAY + "View your previously played tracks")));
@@ -135,7 +145,7 @@ public final class QueueMenu implements Listener {
     // Slot 48: shuffle
     inv.setItem(
         48,
-        item(
+        GuiUtils.item(
             shuffle ? Material.COMPARATOR : Material.CLOCK,
             (shuffle ? ChatColor.GREEN : ChatColor.GRAY) + "Shuffle: " + (shuffle ? "ON" : "OFF"),
             List.of(ChatColor.GRAY + "Toggle queue shuffle")));
@@ -143,9 +153,9 @@ public final class QueueMenu implements Listener {
     // Slot 49: repeat
     inv.setItem(
         49,
-        item(
+        GuiUtils.item(
             Material.REPEATER,
-            repeatColor(repeatName) + "Repeat: " + repeatName,
+            repeatColor + "Repeat: " + repeatName,
             List.of(
                 ChatColor.GRAY
                     + (party != null
@@ -156,7 +166,7 @@ public final class QueueMenu implements Listener {
     if (page > 0) {
       inv.setItem(
           46,
-          item(
+          GuiUtils.item(
               Material.ARROW,
               ChatColor.YELLOW + "◀ Previous Page",
               List.of(ChatColor.GRAY + "Page " + page)));
@@ -166,7 +176,7 @@ public final class QueueMenu implements Listener {
     if (end < queue.size()) {
       inv.setItem(
           52,
-          item(
+          GuiUtils.item(
               Material.ARROW,
               ChatColor.YELLOW + "Next Page ▶",
               List.of(ChatColor.GRAY + "Page " + (page + 2))));
@@ -175,7 +185,7 @@ public final class QueueMenu implements Listener {
     // Slot 53: back
     inv.setItem(
         53,
-        item(
+        GuiUtils.item(
             Material.BARRIER,
             ChatColor.RED + "← Back",
             List.of(ChatColor.GRAY + "Return to main menu")));
@@ -193,15 +203,23 @@ public final class QueueMenu implements Listener {
     if (!(top.getHolder() instanceof QueueHolder qh)) return;
 
     event.setCancelled(true);
-    if (event.getRawSlot() >= top.getSize()) return;
-
     int slot = event.getRawSlot();
+    if (slot < 0 || slot >= top.getSize()) return;
+
     int page = qh.page();
 
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
 
     // --- Track slots 9-44 ---
     if (slot >= 9 && slot <= 44) {
+      String expectedTrackId = qh.slotTrackIds().get(slot);
+      if (expectedTrackId == null) {
+        return;
+      }
+      if (!CommandUtils.has(player, "vibesindev.queue")) {
+        CommandUtils.deny(player);
+        return;
+      }
       if (party != null && !party.isOwner(player.getUniqueId())) {
         player.sendMessage(ChatColor.RED + "Only the party owner can modify the queue.");
         return;
@@ -212,21 +230,28 @@ public final class QueueMenu implements Listener {
           party != null
               ? new ArrayList<>(party.getQueue())
               : plugin.queues().list(player.getUniqueId());
-      if (index < queue.size()) {
-        boolean removed =
-            party != null
-                ? party.removeFromQueue(index)
-                : plugin.queues().remove(player.getUniqueId(), index);
-        if (removed) {
-          player.sendMessage(ChatColor.GREEN + "Removed track from queue.");
-        }
+      if (index < 0 || index >= queue.size() || !expectedTrackId.equals(queue.get(index).id())) {
+        player.sendMessage(ChatColor.YELLOW + "Queue updated; refreshing view.");
+        refreshLater(top, player, page);
+        return;
       }
-      refreshLater(player, page);
+      boolean removed =
+          party != null
+              ? party.removeFromQueue(index)
+              : plugin.queues().remove(player.getUniqueId(), index);
+      if (removed) {
+        player.sendMessage(ChatColor.GREEN + "Removed track from queue.");
+      }
+      refreshLater(top, player, page);
       return;
     }
 
     switch (slot) {
       case 45 -> {
+        if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
+        }
         if (party != null && !party.isOwner(player.getUniqueId())) {
           player.sendMessage(ChatColor.RED + "Only the party owner can clear the queue.");
           return;
@@ -237,15 +262,24 @@ public final class QueueMenu implements Listener {
           plugin.queues().clearQueue(player.getUniqueId());
         }
         player.sendMessage(ChatColor.RED + "Queue cleared.");
-        refreshLater(player, 0);
+        refreshLater(top, player, 0);
       }
       case 46 -> {
-        if (page > 0) reopenLater(player, page - 1);
+        if (page > 0) reopenLater(top, player, page - 1);
       }
       case 47 -> plugin.historyMenu().open(player);
       case 48 -> {
-        if (party != null && !party.isOwner(player.getUniqueId())) {
-          player.sendMessage(ChatColor.RED + "Only the party owner can shuffle.");
+        if (party != null) {
+          if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+            CommandUtils.deny(player);
+            return;
+          }
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can shuffle.");
+            return;
+          }
+        } else if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
           return;
         }
         boolean was =
@@ -256,11 +290,20 @@ public final class QueueMenu implements Listener {
           plugin.queues().setShuffle(player.getUniqueId(), !was);
         }
         player.sendMessage(ChatColor.GREEN + "Shuffle: " + (!was ? "ON" : "OFF"));
-        refreshLater(player, page);
+        refreshLater(top, player, page);
       }
       case 49 -> {
-        if (party != null && !party.isOwner(player.getUniqueId())) {
-          player.sendMessage(ChatColor.RED + "Only the party owner can change repeat mode.");
+        if (party != null) {
+          if (!CommandUtils.has(player, "vibesindev.party.manage")) {
+            CommandUtils.deny(player);
+            return;
+          }
+          if (!party.isOwner(player.getUniqueId())) {
+            player.sendMessage(ChatColor.RED + "Only the party owner can change repeat mode.");
+            return;
+          }
+        } else if (!CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
           return;
         }
 
@@ -287,14 +330,14 @@ public final class QueueMenu implements Listener {
           nextName = next.name();
         }
         player.sendMessage(ChatColor.GREEN + "Repeat mode: " + nextName);
-        refreshLater(player, page);
+        refreshLater(top, player, page);
       }
       case 52 -> {
         List<Track> queue =
             party != null
                 ? new ArrayList<>(party.getQueue())
                 : plugin.queues().list(player.getUniqueId());
-        if ((page + 1) * PAGE_SIZE < queue.size()) reopenLater(player, page + 1);
+        if ((page + 1) * PAGE_SIZE < queue.size()) reopenLater(top, player, page + 1);
       }
       case 53 -> plugin.musicMenu().open(player);
       default -> {
@@ -314,64 +357,26 @@ public final class QueueMenu implements Listener {
   // HELPERS
   // =========================================================
 
-  private void refreshLater(Player player, int page) {
-    Bukkit.getScheduler().runTask(plugin, () -> open(player, page));
+  private void refreshLater(Inventory expectedTop, Player player, int page) {
+    Bukkit.getScheduler()
+        .runTask(
+            plugin,
+            () -> {
+              if (!GuiUtils.isViewingTopInventory(player, expectedTop)) return;
+              open(player, page);
+            });
   }
 
-  private void reopenLater(Player player, int page) {
-    Bukkit.getScheduler().runTask(plugin, () -> open(player, page));
-  }
-
-  /** Pick a visually distinct disc per position (cycles through available discs). */
-  private Material discForPosition(int pos) {
-    Material[] discs = {
-      Material.MUSIC_DISC_13,
-      Material.MUSIC_DISC_CAT,
-      Material.MUSIC_DISC_BLOCKS,
-      Material.MUSIC_DISC_CHIRP,
-      Material.MUSIC_DISC_FAR,
-      Material.MUSIC_DISC_MALL,
-      Material.MUSIC_DISC_MELLOHI,
-      Material.MUSIC_DISC_STAL,
-      Material.MUSIC_DISC_STRAD,
-      Material.MUSIC_DISC_WARD,
-      Material.MUSIC_DISC_11,
-      Material.MUSIC_DISC_WAIT
-    };
-    return discs[(pos - 1) % discs.length];
-  }
-
-  private ChatColor repeatColor(String mode) {
-    return switch (mode) {
-      case "OFF" -> ChatColor.GRAY;
-      case "TRACK", "ONE" -> ChatColor.YELLOW;
-      case "QUEUE", "ALL" -> ChatColor.GREEN;
-      default -> ChatColor.GREEN;
-    };
-  }
-
-  private void fill(Inventory inv) {
-    ItemStack filler = item(Material.GRAY_STAINED_GLASS_PANE, " ", List.of());
-    for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, filler);
-  }
-
-  private ItemStack item(Material mat, String name, List<String> lore) {
-    ItemStack stack = new ItemStack(mat);
-    ItemMeta meta = stack.getItemMeta();
-    if (meta != null) {
-      meta.setDisplayName(name);
-      meta.setLore(lore);
-      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-      stack.setItemMeta(meta);
-    }
-    return stack;
+  private void reopenLater(Inventory expectedTop, Player player, int page) {
+    refreshLater(expectedTop, player, page);
   }
 
   // =========================================================
   // HOLDER
   // =========================================================
 
-  private record QueueHolder(int page) implements InventoryHolder {
+  private record QueueHolder(int page, Map<Integer, String> slotTrackIds)
+      implements InventoryHolder {
     @Override
     public Inventory getInventory() {
       return null;

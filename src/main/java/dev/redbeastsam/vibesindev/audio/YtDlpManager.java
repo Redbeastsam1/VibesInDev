@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.audio;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.util.ProcessRunner;
 import java.io.IOException;
@@ -71,6 +72,7 @@ public final class YtDlpManager {
             args.add("--no-playlist");
             args.add("--print");
             args.add(printFormat);
+            args.add("--");
             args.add(input);
 
             ProcessRunner.Result result = ProcessRunner.run(args, timeout);
@@ -125,7 +127,9 @@ public final class YtDlpManager {
 
             return new Track(id, title, uploader, duration, webpageUrl);
           } catch (IOException | InterruptedException e) {
-            Thread.currentThread().interrupt();
+            if (e instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+            }
 
             throw new RuntimeException("Could not run yt-dlp", e);
           }
@@ -148,6 +152,7 @@ public final class YtDlpManager {
                         "--no-warnings",
                         "--print",
                         printFormat,
+                        "--",
                         input),
                     timeout);
 
@@ -202,7 +207,9 @@ public final class YtDlpManager {
 
             return tracks;
           } catch (IOException | InterruptedException e) {
-            Thread.currentThread().interrupt();
+            if (e instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+            }
 
             throw new RuntimeException("Could not read playlist with yt-dlp", e);
           }
@@ -235,6 +242,7 @@ public final class YtDlpManager {
             args.add("2-8"); // skip item 1 (the seed track itself)
             args.add("--print");
             args.add(printFormat);
+            args.add("--");
             args.add(radioUrl);
 
             ProcessRunner.Result result = ProcessRunner.run(args, timeout);
@@ -274,7 +282,9 @@ public final class YtDlpManager {
 
             return tracks;
           } catch (IOException | InterruptedException e) {
-            Thread.currentThread().interrupt();
+            if (e instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+            }
             throw new RuntimeException("Could not resolve YouTube radio mix", e);
           }
         },
@@ -333,6 +343,7 @@ public final class YtDlpManager {
             args.add("--flat-playlist");
             args.add("--print");
             args.add(printFormat);
+            args.add("--");
             args.add("ytsearch8:" + query);
 
             ProcessRunner.Result result = ProcessRunner.run(args, timeout);
@@ -412,7 +423,9 @@ public final class YtDlpManager {
             checkDuration(bestMatch.durationSeconds());
             return bestMatch;
           } catch (IOException | InterruptedException e) {
-            Thread.currentThread().interrupt();
+            if (e instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+            }
             throw new RuntimeException("Could not run yt-dlp", e);
           }
         },
@@ -569,10 +582,18 @@ public final class YtDlpManager {
     java.util.concurrent.Future<?> task =
         downloadExecutor.submit(
             () -> {
+              String safeId = null;
+              boolean completed = false;
               try {
                 Files.createDirectories(outputDirectory);
 
-                Path template = outputDirectory.resolve(track.id() + ".%(ext)s");
+                safeId = TrackCache.sanitizeFileId(track.id());
+                Path normalizedOutputDir = outputDirectory.normalize();
+                Path template = normalizedOutputDir.resolve(safeId + ".%(ext)s").normalize();
+                if (!template.startsWith(normalizedOutputDir)) {
+                  throw new IllegalArgumentException(
+                      "Track id escapes output directory: " + track.id());
+                }
 
                 List<String> dlArgs = baseArgs();
                 dlArgs.add("--no-playlist");
@@ -581,6 +602,7 @@ public final class YtDlpManager {
                 dlArgs.add("--no-part");
                 dlArgs.add("-o");
                 dlArgs.add(template.toString());
+                dlArgs.add("--");
                 dlArgs.add(track.sourceUrl());
 
                 ProcessRunner.Result result = ProcessRunner.run(dlArgs, timeout);
@@ -590,26 +612,37 @@ public final class YtDlpManager {
                   throw new IllegalStateException("yt-dlp download failed: " + cleanError(result));
                 }
 
+                String expectedPrefix = safeId + ".";
                 try (var files = Files.list(outputDirectory)) {
                   Path path =
                       files
                           .filter(Files::isRegularFile)
-                          .filter(p -> p.getFileName().toString().startsWith(track.id() + "."))
+                          .filter(p -> p.getFileName().toString().startsWith(expectedPrefix))
                           .filter(p -> !p.getFileName().toString().endsWith(".part"))
                           .findFirst()
                           .orElseThrow(
                               () ->
                                   new IllegalStateException(
                                       "yt-dlp completed but no downloaded file was found."));
+                  if (Files.size(path) == 0) {
+                    throw new IllegalStateException("yt-dlp completed but downloaded file was empty.");
+                  }
+                  completed = true;
                   future.complete(path);
                 }
               } catch (IOException | InterruptedException e) {
-                Thread.currentThread().interrupt();
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
 
                 future.completeExceptionally(
                     new RuntimeException("Could not download audio with yt-dlp", e));
               } catch (Throwable t) {
                 future.completeExceptionally(t);
+              } finally {
+                if (!completed) {
+                  cleanupPartialDownloads(outputDirectory, safeId);
+                }
               }
             });
 
@@ -619,6 +652,21 @@ public final class YtDlpManager {
             task.cancel(true);
           }
         });
+  }
+
+  private static void cleanupPartialDownloads(Path outputDirectory, String safeId) {
+    if (outputDirectory == null || safeId == null || !Files.isDirectory(outputDirectory)) {
+      return;
+    }
+    String prefix = safeId + ".";
+    try (var files = Files.list(outputDirectory)) {
+      for (Path file : files.toList()) {
+        if (Files.isRegularFile(file) && file.getFileName().toString().startsWith(prefix)) {
+          Files.deleteIfExists(file);
+        }
+      }
+    } catch (IOException ignored) {
+    }
   }
 
   public CompletableFuture<Track> search(String query) {

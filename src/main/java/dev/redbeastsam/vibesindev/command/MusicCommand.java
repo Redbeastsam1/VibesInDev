@@ -97,6 +97,13 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
       case "resume" -> playbackHandler.handleResume(player);
       case "stop" -> playbackHandler.handleStop(player);
       case "volume", "vol" -> playbackHandler.handleVolume(player, args);
+      case "history" -> {
+        if (!CommandUtils.has(player, "vibesindev.play")
+            && !CommandUtils.has(player, "vibesindev.queue")) {
+          return CommandUtils.deny(player);
+        }
+        plugin.historyMenu().open(player);
+      }
       case "playlist", "playlists" -> queuePlaylistHandler.handlePlaylist(player, args);
       case "status", "diagnostics", "metrics" -> adminHandler.statusCmd(player);
       case "why" -> playbackHandler.handleWhy(player);
@@ -130,15 +137,31 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
 
     sender.sendMessage(ChatColor.GRAY + "/music queue");
 
+    sender.sendMessage(ChatColor.GRAY + "/music history");
+
     sender.sendMessage(ChatColor.GRAY + "/music previous");
 
     sender.sendMessage(ChatColor.GRAY + "/music skip");
+
+    sender.sendMessage(ChatColor.GRAY + "/music seek <time>");
 
     sender.sendMessage(ChatColor.GRAY + "/music pause");
 
     sender.sendMessage(ChatColor.GRAY + "/music resume");
 
     sender.sendMessage(ChatColor.GRAY + "/music stop");
+
+    sender.sendMessage(ChatColor.GRAY + "/music shuffle");
+
+    sender.sendMessage(ChatColor.GRAY + "/music repeat <off|track|queue>");
+
+    sender.sendMessage(ChatColor.GRAY + "/music autoplay [on|off]");
+
+    sender.sendMessage(ChatColor.GRAY + "/music like");
+
+    sender.sendMessage(ChatColor.GRAY + "/music dislike");
+
+    sender.sendMessage(ChatColor.GRAY + "/music why");
 
     sender.sendMessage(
         ChatColor.GRAY + "/music party" + ChatColor.WHITE + " - Music party commands");
@@ -153,36 +176,34 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
       CommandSender sender, Command command, String alias, String[] args) {
     
     if (args.length == 1) {
-      return CommandUtils.fuzzyComplete(
-          List.of(
-              "play",
-              "nowplaying",
-              "queue",
-              "previous",
-              "skip",
-              "seek",
-              "pause",
-              "resume",
-              "stop",
-              "shuffle",
-              "repeat",
-              "party",
-              "autoplay",
-              "like",
-              "dislike",
-              "spotify",
-              "reload",
-              "status",
-              "diagnostics",
-              "metrics",
-              "debug",
-              "history",
-              "volume",
-              "playlist",
-              "why",
-              "rec",
-              "recstats"),
-          args[0]);
+      List<String> subcommands =
+          new ArrayList<>(
+              List.of(
+                  "play",
+                  "nowplaying",
+                  "queue",
+                  "previous",
+                  "skip",
+                  "seek",
+                  "pause",
+                  "resume",
+                  "stop",
+                  "shuffle",
+                  "repeat",
+                  "party",
+                  "autoplay",
+                  "like",
+                  "dislike",
+                  "spotify",
+                  "history",
+                  "volume",
+                  "playlist",
+                  "why"));
+      if (CommandUtils.has(sender, "vibesindev.admin")) {
+        subcommands.addAll(
+            List.of("reload", "status", "diagnostics", "metrics", "debug", "rec", "recstats"));
+      }
+      return CommandUtils.fuzzyComplete(subcommands, args[0]);
     }
 
     if ((args[0].equalsIgnoreCase("playlist") || args[0].equalsIgnoreCase("playlists"))
@@ -214,14 +235,23 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
     }
 
     if (args[0].equalsIgnoreCase("rec") && args.length == 2) {
+      if (!CommandUtils.has(sender, "vibesindev.admin")) {
+        return List.of();
+      }
       return CommandUtils.fuzzyComplete(List.of("stats"), args[1]);
     }
 
     if (args[0].equalsIgnoreCase("rec") && args.length == 3 && args[1].equalsIgnoreCase("stats")) {
+      if (!CommandUtils.has(sender, "vibesindev.admin")) {
+        return List.of();
+      }
       return CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[2]);
     }
 
     if (args[0].equalsIgnoreCase("recstats") && args.length == 2) {
+      if (!CommandUtils.has(sender, "vibesindev.admin")) {
+        return List.of();
+      }
       return CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[1]);
     }
 

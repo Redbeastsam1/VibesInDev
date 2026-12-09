@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -220,7 +221,9 @@ public final class RecommendationEngine {
   }
 
   private Map<String, List<String>> buildArtistGenreMap(
-      List<RecommendationCandidate> scored, List<Track> lastFive) {
+      List<RecommendationCandidate> scored,
+      List<Track> lastFive,
+      Map<String, List<String>> cachedByNormArtist) {
     Map<String, List<String>> artistGenreMap = new HashMap<>();
     if (genreResolver == null) {
       return artistGenreMap;
@@ -229,7 +232,13 @@ public final class RecommendationEngine {
       for (RecommendationCandidate c : scored) {
         if (c != null && c.track() != null && c.track().artist() != null) {
           String normA = ArtistNames.normalize(c.track().artist());
-          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(c.track().artist()));
+          if (!artistGenreMap.containsKey(normA)) {
+            List<String> genres =
+                (cachedByNormArtist != null && cachedByNormArtist.containsKey(normA))
+                    ? cachedByNormArtist.get(normA)
+                    : genreResolver.getCachedGenres(c.track().artist());
+            artistGenreMap.put(normA, genres != null ? genres : Collections.emptyList());
+          }
         }
       }
     }
@@ -237,7 +246,13 @@ public final class RecommendationEngine {
       for (Track t : lastFive) {
         if (t != null && t.artist() != null) {
           String normA = ArtistNames.normalize(t.artist());
-          artistGenreMap.putIfAbsent(normA, genreResolver.getCachedGenres(t.artist()));
+          if (!artistGenreMap.containsKey(normA)) {
+            List<String> genres =
+                (cachedByNormArtist != null && cachedByNormArtist.containsKey(normA))
+                    ? cachedByNormArtist.get(normA)
+                    : genreResolver.getCachedGenres(t.artist());
+            artistGenreMap.put(normA, genres != null ? genres : Collections.emptyList());
+          }
         }
       }
     }
@@ -307,17 +322,21 @@ public final class RecommendationEngine {
       MinecraftContextSampler.ContextSnapshot contextSnapshot) {
     if (seed == null) {
       // Task 4.4: Cold start without seed — seed from server trending filtered through Stream C
-      Track trendingSeed = null;
-      if (plugin != null && plugin.cache() != null) {
-        List<Track> trending = plugin.cache().getTrendingTracks(1);
-        if (trending != null && !trending.isEmpty()) {
-          trendingSeed = trending.get(0);
-        }
+      if (plugin != null && plugin.cache() != null && plugin.ytDlp() != null) {
+        return CompletableFuture.supplyAsync(
+                () -> plugin.cache().getTrendingTracks(1), providerExecutor)
+            .thenCompose(
+                trending -> {
+                  Track trendingSeed =
+                      (trending != null && !trending.isEmpty()) ? trending.get(0) : null;
+                  if (trendingSeed != null) {
+                    return recommendNextRanked(
+                        trendingSeed, profile, sessionContext, contextSnapshot);
+                  }
+                  return fallbackTrendingRanked(null, profile);
+                });
       }
-      if (trendingSeed != null && plugin != null && plugin.ytDlp() != null) {
-        return recommendNextRanked(trendingSeed, profile, sessionContext, contextSnapshot);
-      }
-      return fallbackTrendingRanked(seed, profile);
+      return fallbackTrendingRanked(null, profile);
     }
 
     List<CompletableFuture<List<RecommendationCandidate>>> futures = new ArrayList<>();
@@ -334,13 +353,19 @@ public final class RecommendationEngine {
         && plugin != null
         && plugin.cache() != null
         && plugin.ytDlp() != null) {
-      List<Track> trending = plugin.cache().getTrendingTracks(1);
-      if (trending != null && !trending.isEmpty()) {
-        Track trendingSeed = trending.get(0);
-        if (!trendingSeed.id().equals(seed.id())) {
-          futures.add(fetchYouTubeRadioCandidates(trendingSeed, sessionContext));
-        }
-      }
+      futures.add(
+          CompletableFuture.supplyAsync(
+                  () -> plugin.cache().getTrendingTracks(1), providerExecutor)
+              .thenCompose(
+                  trending -> {
+                    if (trending != null && !trending.isEmpty()) {
+                      Track trendingSeed = trending.get(0);
+                      if (trendingSeed != null && !Objects.equals(trendingSeed.id(), seed.id())) {
+                        return fetchYouTubeRadioCandidates(trendingSeed, sessionContext);
+                      }
+                    }
+                    return CompletableFuture.completedFuture(Collections.emptyList());
+                  }));
     }
 
     // Stream D: Local Server Collaborative Filtering (instant SQLite graph)
@@ -415,7 +440,7 @@ public final class RecommendationEngine {
             .completeOnTimeout(null, totalTimeoutMs, TimeUnit.MILLISECONDS);
 
     return allGather
-        .thenApply(
+        .thenApplyAsync(
             ignored -> {
               List<RecommendationCandidate> allCandidates = new ArrayList<>();
               for (CompletableFuture<List<RecommendationCandidate>> f : guardedFutures) {
@@ -428,8 +453,9 @@ public final class RecommendationEngine {
                 }
               }
               return capCandidatePool(allCandidates);
-            })
-        .thenCompose(
+            },
+            providerExecutor)
+        .thenComposeAsync(
             candidates -> {
               if (candidates.isEmpty()) {
                 return fallbackTrendingRanked(seed, profile);
@@ -443,7 +469,8 @@ public final class RecommendationEngine {
                 return CompletableFuture.completedFuture(picks);
               }
               return fallbackTrendingRanked(seed, profile);
-            })
+            },
+            providerExecutor)
         .exceptionallyCompose(err -> fallbackTrendingRanked(seed, profile));
   }
 
@@ -682,22 +709,41 @@ public final class RecommendationEngine {
     List<RecommendationCandidate> list = new CopyOnWriteArrayList<>();
     List<CompletableFuture<Void>> asyncFutures = new ArrayList<>();
 
-    // Stream A: Local catalog same-artist tracks
+    // Stream A: Local catalog same-artist tracks (off caller thread)
     if (plugin != null && plugin.cache() != null && seed != null && seed.artist() != null) {
-      List<Track> sameArtistTracks = plugin.cache().getTracksByArtist(seed.artist(), 3);
-      if (sameArtistTracks != null) {
-        for (Track t : sameArtistTracks) {
-          if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
-            list.add(
-                new RecommendationCandidate(
-                    t,
-                    0.0,
-                    RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
-                    "local catalog + Spotify (if available): " + seed.artist(),
-                    plugin.cache().hasAudio(t.id())));
-          }
-        }
-      }
+      asyncFutures.add(
+          CompletableFuture.runAsync(
+                  () -> {
+                    List<Track> sameArtistTracks =
+                        plugin.cache().getTracksByArtist(seed.artist(), 3);
+                    if (sameArtistTracks != null) {
+                      for (Track t : sameArtistTracks) {
+                        if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
+                          synchronized (list) {
+                            boolean exists = false;
+                            for (RecommendationCandidate c : list) {
+                              if (c.track() != null
+                                  && RecordingIdentity.sameRecording(c.track(), t)) {
+                                exists = true;
+                                break;
+                              }
+                            }
+                            if (!exists) {
+                              list.add(
+                                  new RecommendationCandidate(
+                                      t,
+                                      0.0,
+                                      RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
+                                      "local catalog + Spotify (if available): " + seed.artist(),
+                                      plugin.cache().hasAudio(t.id())));
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  providerExecutor)
+              .exceptionally(err -> null));
     }
 
     // Stream A: Spotify artist top tracks if seed artist Spotify ID is known and feature is
@@ -719,22 +765,24 @@ public final class RecommendationEngine {
                       if (topTracks != null) {
                         for (Track t : topTracks) {
                           if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
-                            boolean exists = false;
-                            for (RecommendationCandidate c : list) {
-                              if (c.track() != null
-                                  && RecordingIdentity.sameRecording(c.track(), t)) {
-                                exists = true;
-                                break;
+                            synchronized (list) {
+                              boolean exists = false;
+                              for (RecommendationCandidate c : list) {
+                                if (c.track() != null
+                                    && RecordingIdentity.sameRecording(c.track(), t)) {
+                                  exists = true;
+                                  break;
+                                }
                               }
-                            }
-                            if (!exists) {
-                              list.add(
-                                  new RecommendationCandidate(
-                                      t,
-                                      0.0,
-                                      RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
-                                      "local catalog + Spotify (if available): " + seed.artist(),
-                                      plugin.cache() != null && plugin.cache().hasAudio(t.id())));
+                              if (!exists) {
+                                list.add(
+                                    new RecommendationCandidate(
+                                        t,
+                                        0.0,
+                                        RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
+                                        "local catalog + Spotify (if available): " + seed.artist(),
+                                        plugin.cache() != null && plugin.cache().hasAudio(t.id())));
+                              }
                             }
                           }
                         }
@@ -1466,6 +1514,7 @@ public final class RecommendationEngine {
       }
       genreResolver.warmCandidateGenres(artists);
     }
+    Map<String, List<String>> candidateGenreCache = new HashMap<>();
 
     int minEligible = configInt(cfg, "recommendations.min-eligible", 3);
     int baseCooldownTracks = configInt(cfg, "recommendations.cooldown-tracks", 20);
@@ -1638,10 +1687,17 @@ public final class RecommendationEngine {
         double artistAffinity = profile != null ? profile.getArtistAffinity(t.artist()) : 0.2;
 
         // Genre similarity
-        List<String> candidateGenres =
-            (genreResolver != null && t.artist() != null)
-                ? genreResolver.getCachedGenres(t.artist())
-                : Collections.emptyList();
+        List<String> candidateGenres = Collections.emptyList();
+        if (genreResolver != null && t.artist() != null) {
+          String normArtist = ArtistNames.normalize(t.artist());
+          candidateGenres =
+              candidateGenreCache.computeIfAbsent(
+                  normArtist,
+                  k -> {
+                    List<String> g = genreResolver.getCachedGenres(t.artist());
+                    return g != null ? g : Collections.emptyList();
+                  });
+        }
         boolean hasGenre = !candidateGenres.isEmpty();
         double genreCosine =
             (profile != null && hasGenre)
@@ -1890,8 +1946,15 @@ public final class RecommendationEngine {
           if (tf != null && tf.energy() != null) {
             candidateEnergy = tf.energy();
           } else if (genreResolver != null && ev.candidate.track().artist() != null) {
-            List<String> cGenres = genreResolver.getCachedGenres(ev.candidate.track().artist());
-            if (cGenres != null && !cGenres.isEmpty()) {
+            String normArtist = ArtistNames.normalize(ev.candidate.track().artist());
+            List<String> cGenres =
+                candidateGenreCache.computeIfAbsent(
+                    normArtist,
+                    k -> {
+                      List<String> g = genreResolver.getCachedGenres(ev.candidate.track().artist());
+                      return g != null ? g : Collections.emptyList();
+                    });
+            if (!cGenres.isEmpty()) {
               candidateEnergy = estimateEnergyFromGenre(cGenres);
             }
           }
@@ -1941,7 +2004,8 @@ public final class RecommendationEngine {
 
     // MMR Diversity and Softmax Selection (Task 2.8)
     List<Track> lastFive = extractLastFive(profile);
-    Map<String, List<String>> artistGenreMap = buildArtistGenreMap(scored, lastFive);
+    Map<String, List<String>> artistGenreMap =
+        buildArtistGenreMap(scored, lastFive, candidateGenreCache);
 
     double lambda = configDouble(cfg, "recommendations.mmr-lambda", 0.70);
     double softmaxTemp =
@@ -2185,7 +2249,7 @@ public final class RecommendationEngine {
 
     // MMR Diversity and Softmax Selection (Task 2.8)
     List<Track> lastFive = extractLastFive(profile);
-    Map<String, List<String>> artistGenreMap = buildArtistGenreMap(scored, lastFive);
+    Map<String, List<String>> artistGenreMap = buildArtistGenreMap(scored, lastFive, null);
 
     double lambda = configDouble(cfg, "recommendations.mmr-lambda", 0.70);
     double softmaxTemp =

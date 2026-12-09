@@ -9,6 +9,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,6 +33,9 @@ import java.util.concurrent.ConcurrentHashMap;
 @SuppressWarnings("null")
 public final class PlayerTasteProfile {
   private static final Gson GSON = new Gson();
+  private static final int MAX_AFFINITY_CACHE_SIZE = 2048;
+  private static final int MAX_RECENT_EARLY_SKIPS = 512;
+  private static final long EARLY_SKIP_WINDOW_MS = 24L * 3600_000L;
 
   /** Timestamped record of a played track to enforce time-based and count-based cooldowns. */
   public record FatigueEntry(String trackId, String artist, String title, long playedAt) {}
@@ -57,29 +61,29 @@ public final class PlayerTasteProfile {
   private final Map<String, Double> spotifyGenreMass = new ConcurrentHashMap<>();
 
   /** Configurable clock for time injection in tests and deterministic decay. */
-  private java.time.Clock clock = java.time.Clock.systemUTC();
+  private volatile java.time.Clock clock = java.time.Clock.systemUTC();
 
   /**
    * Affinity half life in days (default 30 days, configurable via
    * recommendations.affinity-half-life-days).
    */
-  private double halfLifeDays = 30.0;
+  private volatile double halfLifeDays = 30.0;
 
   /**
    * Least-misery penalty multiplier for party blends (default 0.5, configurable via
    * recommendations.party.misery-lambda).
    */
-  private double miseryLambda = 0.5;
+  private volatile double miseryLambda = 0.5;
 
   /** Configurable signal gains and penalties (defaults match config.yml). */
-  private double completionGain = 0.08;
-  private double playlistAddGain = 0.20;
-  private double likeGain = 0.25;
-  private double artistSkipPenalty = 0.10;
-  private double dislikeArtistFactor = 0.15;
+  private volatile double completionGain = 0.08;
+  private volatile double playlistAddGain = 0.20;
+  private volatile double likeGain = 0.25;
+  private volatile double artistSkipPenalty = 0.10;
+  private volatile double dislikeArtistFactor = 0.15;
 
   /** Configurable recent-artist monopoly window size (default 4). */
-  private int monopolyWindow = 4;
+  private volatile int monopolyWindow = 4;
 
   /** Cached read-time normalized probability distribution (P(genre), sum = 1.0). */
   private volatile Map<String, Double> cachedGenreDistribution = null;
@@ -94,12 +98,25 @@ public final class PlayerTasteProfile {
   private final Map<String, Long> dislikedTracks = new ConcurrentHashMap<>();
 
   /** Inverted token index and lookup cache for artist affinity (fixes F7). */
-  private final Map<String, Double> affinityLookupCache = new ConcurrentHashMap<>();
+  private final Object affinityCacheLock = new Object();
+  private long affinityCacheEpoch = 0L;
+  private final Map<String, Double> affinityLookupCache =
+      new LinkedHashMap<>(256, 0.75f, true) {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
+          return size() > MAX_AFFINITY_CACHE_SIZE;
+        }
+      };
   private volatile Map<String, List<String>> tokenIndex;
 
   public void invalidateAffinityCache() {
-    affinityLookupCache.clear();
-    tokenIndex = null;
+    synchronized (affinityCacheLock) {
+      affinityCacheEpoch++;
+      affinityLookupCache.clear();
+      tokenIndex = null;
+    }
   }
 
   /** Custom track cooldowns for skipped tracks (trackId / compositionKey -> expiry timestamp). */
@@ -109,15 +126,15 @@ public final class PlayerTasteProfile {
   private final Map<String, Long> recentArtistEarlySkips = new ConcurrentHashMap<>();
 
   /** Total plays count for cold-start detection. */
-  private int totalPlays = 0;
+  private volatile int totalPlays = 0;
 
   /** Adaptive exploration probability ratio (clamped between exploreMin and exploreMax). Default 0.20. */
-  private double exploreRatio = 0.20;
+  private volatile double exploreRatio = 0.20;
 
-  private boolean exploreAdaptive = false;
-  private double exploreMin = 0.05;
-  private double exploreMax = 0.40;
-  private int exploreMinOutcomes = 10;
+  private volatile boolean exploreAdaptive = false;
+  private volatile double exploreMin = 0.05;
+  private volatile double exploreMax = 0.40;
+  private volatile int exploreMinOutcomes = 10;
   private boolean exploreRatioCustomized = false;
   private boolean configuredFromConfig = false;
 
@@ -231,7 +248,7 @@ public final class PlayerTasteProfile {
 
   private static final java.util.concurrent.atomic.AtomicInteger GLOBAL_LINEAGE_VERSION =
       new java.util.concurrent.atomic.AtomicInteger(0);
-  private int observedGlobalLineageVersion = 0;
+  private volatile int observedGlobalLineageVersion = 0;
 
   /**
    * Shared dynamic artist relationships loaded from the database or external enrichers. Normalized
@@ -367,7 +384,7 @@ public final class PlayerTasteProfile {
     this.clock = (clock != null) ? clock : java.time.Clock.systemUTC();
   }
 
-  public void setClock(java.time.Clock clock) {
+  public synchronized void setClock(java.time.Clock clock) {
     this.clock = (clock != null) ? clock : java.time.Clock.systemUTC();
     invalidateAffinityCache();
     this.cachedGenreDistribution = null;
@@ -378,10 +395,11 @@ public final class PlayerTasteProfile {
   }
 
   private long currentTimeMillis() {
-    return clock != null ? clock.millis() : System.currentTimeMillis();
+    java.time.Clock c = this.clock;
+    return c != null ? c.millis() : System.currentTimeMillis();
   }
 
-  public void setHalfLifeDays(double days) {
+  public synchronized void setHalfLifeDays(double days) {
     double sanitized = (days > 0.0) ? days : 30.0;
     if (this.halfLifeDays != sanitized) {
       this.halfLifeDays = sanitized;
@@ -394,7 +412,7 @@ public final class PlayerTasteProfile {
     return this.halfLifeDays;
   }
 
-  public void setMiseryLambda(double lambda) {
+  public synchronized void setMiseryLambda(double lambda) {
     if (this.miseryLambda != lambda) {
       this.miseryLambda = lambda;
       invalidateAffinityCache();
@@ -696,11 +714,31 @@ public final class PlayerTasteProfile {
       // Artist penalized only if 2nd+ early skip in 24h
       String normArtist = ArtistNames.normalize(track.artist());
       if (!normArtist.isEmpty()) {
+        long expiryCutoff = now - EARLY_SKIP_WINDOW_MS;
+        recentArtistEarlySkips
+            .entrySet()
+            .removeIf(
+                entry -> entry.getValue() == null || entry.getValue().longValue() <= expiryCutoff);
         Long lastSkip = recentArtistEarlySkips.get(normArtist);
-        if (lastSkip != null && (now - lastSkip) < 24 * 3600_000L) {
+        if (lastSkip != null && (now - lastSkip.longValue()) < EARLY_SKIP_WINDOW_MS) {
           downweightArtist(normArtist, artistSkipPenalty);
         }
         recentArtistEarlySkips.put(normArtist, now);
+        while (recentArtistEarlySkips.size() > MAX_RECENT_EARLY_SKIPS) {
+          String oldestKey = null;
+          long oldestTs = Long.MAX_VALUE;
+          for (Map.Entry<String, Long> entry : recentArtistEarlySkips.entrySet()) {
+            long ts = entry.getValue() != null ? entry.getValue().longValue() : Long.MIN_VALUE;
+            if (ts < oldestTs) {
+              oldestTs = ts;
+              oldestKey = entry.getKey();
+            }
+          }
+          if (oldestKey == null) {
+            break;
+          }
+          recentArtistEarlySkips.remove(oldestKey);
+        }
       }
     }
   }
@@ -1002,7 +1040,7 @@ public final class PlayerTasteProfile {
    * Registers a dynamic bidirectional connection between two artists with an explicit relation
    * strength (0.0 to 1.0).
    */
-  public void registerLineage(String artistA, String artistB, double strength) {
+  public synchronized void registerLineage(String artistA, String artistB, double strength) {
     if (artistA == null || artistB == null || artistA.isBlank() || artistB.isBlank()) return;
     String aNorm = ArtistNames.normalize(artistA);
     String bNorm = ArtistNames.normalize(artistB);
@@ -1103,14 +1141,20 @@ public final class PlayerTasteProfile {
     String key = artist.toLowerCase(Locale.ROOT).trim();
     String normKey = ArtistNames.normalize(key);
 
-    if (observedGlobalLineageVersion != GLOBAL_LINEAGE_VERSION.get()) {
-      affinityLookupCache.clear();
-      observedGlobalLineageVersion = GLOBAL_LINEAGE_VERSION.get();
+    long startEpoch;
+    synchronized (affinityCacheLock) {
+      int globalVer = GLOBAL_LINEAGE_VERSION.get();
+      if (observedGlobalLineageVersion != globalVer) {
+        affinityCacheEpoch++;
+        affinityLookupCache.clear();
+        observedGlobalLineageVersion = globalVer;
+      }
+      Double cached = affinityLookupCache.get(normKey);
+      if (cached != null) return cached;
+      startEpoch = affinityCacheEpoch;
     }
 
-    Double cached = affinityLookupCache.get(normKey);
-    if (cached != null) return cached;
-
+    double result;
     // Task 3.3: Fairer party blending (least-misery) when sourceProfiles is non-empty
     // affinity = mean - lambda * stddev over members' individual affinities
     if (sourceProfiles != null && !sourceProfiles.isEmpty()) {
@@ -1128,14 +1172,23 @@ public final class PlayerTasteProfile {
         varSum += diff * diff;
       }
       double stddev = Math.sqrt(varSum / n);
-      double blendAff = Math.max(0.0, Math.min(1.0, mean - (miseryLambda * stddev)));
-      affinityLookupCache.put(normKey, blendAff);
-      return blendAff;
+      result = Math.max(0.0, Math.min(1.0, mean - (miseryLambda * stddev)));
+    } else {
+      result = calculateArtistAffinity(key, normKey);
     }
 
-    double calculated = calculateArtistAffinity(key, normKey);
-    affinityLookupCache.put(normKey, calculated);
-    return calculated;
+    synchronized (affinityCacheLock) {
+      int globalVer = GLOBAL_LINEAGE_VERSION.get();
+      if (observedGlobalLineageVersion != globalVer) {
+        affinityCacheEpoch++;
+        affinityLookupCache.clear();
+        observedGlobalLineageVersion = globalVer;
+      }
+      if (affinityCacheEpoch == startEpoch) {
+        affinityLookupCache.put(normKey, Double.valueOf(result));
+      }
+    }
+    return result;
   }
 
   private double calculateArtistAffinity(String key, String normKey) {
@@ -1199,20 +1252,32 @@ public final class PlayerTasteProfile {
   }
 
   private Map<String, List<String>> getOrCreateTokenIndex() {
-    Map<String, List<String>> idx = tokenIndex;
-    if (idx == null) {
-      Map<String, List<String>> newIdx = new HashMap<>();
-      for (String affArtist : artistAffinities.keySet()) {
-        for (String token : ArtistNames.splitTokens(affArtist)) {
-          if (token.length() >= 2) {
-            newIdx.computeIfAbsent(token, k -> new ArrayList<>()).add(affArtist);
-          }
+    long startEpoch;
+    synchronized (affinityCacheLock) {
+      Map<String, List<String>> idx = tokenIndex;
+      if (idx != null) {
+        return idx;
+      }
+      startEpoch = affinityCacheEpoch;
+    }
+    Map<String, List<String>> newIdx = new HashMap<>();
+    for (String affArtist : artistAffinities.keySet()) {
+      for (String token : ArtistNames.splitTokens(affArtist)) {
+        if (token.length() >= 2) {
+          newIdx.computeIfAbsent(token, k -> new ArrayList<>()).add(affArtist);
         }
       }
-      tokenIndex = newIdx;
+    }
+    synchronized (affinityCacheLock) {
+      Map<String, List<String>> existing = tokenIndex;
+      if (existing != null) {
+        return existing;
+      }
+      if (affinityCacheEpoch == startEpoch) {
+        tokenIndex = newIdx;
+      }
       return newIdx;
     }
-    return idx;
   }
 
   /**
@@ -1436,41 +1501,39 @@ public final class PlayerTasteProfile {
     int n = profiles.size();
     long blendNow = blend.currentTimeMillis();
 
-    // 1. Blend artist affinities
-    for (PlayerTasteProfile p : profiles) {
-      for (Map.Entry<String, Double> e : p.artistAffinities.entrySet()) {
-        double effective = p.getEffectiveArtistAffinity(e.getKey());
-        blend.artistAffinities.merge(
-            e.getKey(),
-            Double.valueOf(effective / n),
-            (Double a, Double b) -> {
-              double va = (a != null) ? a.doubleValue() : 0.0;
-              double vb = (b != null) ? b.doubleValue() : 0.0;
-              return Double.valueOf(va + vb);
-            });
-        blend.artistAffinityTimestamps.put(e.getKey(), blendNow);
-      }
-    }
-
-    // 2. Blend genre distributions across profiles: mean-based over normalized views
-    for (PlayerTasteProfile p : profiles) {
-      Map<String, Double> normDist = p.getGenreDistribution();
-      for (Map.Entry<String, Double> e : normDist.entrySet()) {
-        blend.playGenreMass.merge(
-            e.getKey(),
-            Double.valueOf(e.getValue().doubleValue() / n),
-            (Double a, Double b) -> {
-              double va = (a != null) ? a.doubleValue() : 0.0;
-              double vb = (b != null) ? b.doubleValue() : 0.0;
-              return Double.valueOf(va + vb);
-            });
-      }
-    }
-
-    // 3. Merge fatigue histories: deduplicate by composition key and sort by playedAt ascending
+    // Read each source profile's mutable state atomically under its monitor
     Map<String, FatigueEntry> latestFatigueByComp = new java.util.HashMap<>();
     for (PlayerTasteProfile p : profiles) {
+      if (p == null) continue;
       synchronized (p) {
+        // 1. Blend artist affinities
+        for (Map.Entry<String, Double> e : p.artistAffinities.entrySet()) {
+          double effective = p.getEffectiveArtistAffinity(e.getKey());
+          blend.artistAffinities.merge(
+              e.getKey(),
+              Double.valueOf(effective / n),
+              (Double a, Double b) -> {
+                double va = (a != null) ? a.doubleValue() : 0.0;
+                double vb = (b != null) ? b.doubleValue() : 0.0;
+                return Double.valueOf(va + vb);
+              });
+          blend.artistAffinityTimestamps.put(e.getKey(), blendNow);
+        }
+
+        // 2. Blend genre distributions across profiles: mean-based over normalized views
+        Map<String, Double> normDist = p.getGenreDistribution();
+        for (Map.Entry<String, Double> e : normDist.entrySet()) {
+          blend.playGenreMass.merge(
+              e.getKey(),
+              Double.valueOf(e.getValue().doubleValue() / n),
+              (Double a, Double b) -> {
+                double va = (a != null) ? a.doubleValue() : 0.0;
+                double vb = (b != null) ? b.doubleValue() : 0.0;
+                return Double.valueOf(va + vb);
+              });
+        }
+
+        // 3. Merge fatigue histories: deduplicate by composition key and sort by playedAt ascending
         for (FatigueEntry fe : p.fatigueHistory) {
           if (fe == null) continue;
           String compKey = RecordingIdentity.compositionTitleKey(fe.title(), fe.artist());
@@ -1480,6 +1543,36 @@ public final class PlayerTasteProfile {
           FatigueEntry existing = latestFatigueByComp.get(compKey);
           if (existing == null || fe.playedAt() > existing.playedAt()) {
             latestFatigueByComp.put(compKey, fe);
+          }
+        }
+
+        // 4. Merge dislike soft bans across all party members
+        for (Map.Entry<String, Long> entry : p.dislikedTracks.entrySet()) {
+          if (blendNow < entry.getValue()) {
+            blend.dislikedTracks.merge(entry.getKey(), entry.getValue(), Math::max);
+          }
+        }
+
+        // 5. Merge custom track cooldowns across all party members
+        for (Map.Entry<String, Long> entry : p.customTrackCooldowns.entrySet()) {
+          if (blendNow < entry.getValue()) {
+            blend.customTrackCooldowns.merge(entry.getKey(), entry.getValue(), Math::max);
+          }
+        }
+
+        // 6. Merge dynamic lineage across party members
+        for (Map.Entry<String, Set<String>> entry : p.dynamicLineage.entrySet()) {
+          blend
+              .dynamicLineage
+              .computeIfAbsent(entry.getKey(), k -> ConcurrentHashMap.newKeySet())
+              .addAll(entry.getValue());
+        }
+        for (Map.Entry<String, Map<String, Double>> entry : p.dynamicLineageWeights.entrySet()) {
+          for (Map.Entry<String, Double> wEntry : entry.getValue().entrySet()) {
+            blend
+                .dynamicLineageWeights
+                .computeIfAbsent(entry.getKey(), k -> new ConcurrentHashMap<>())
+                .merge(wEntry.getKey(), wEntry.getValue(), Math::max);
           }
         }
       }
@@ -1503,42 +1596,6 @@ public final class PlayerTasteProfile {
       String norm = ArtistNames.normalize(fe.artist());
       if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
         blend.recentArtists.add(norm);
-      }
-    }
-
-    // 4. Merge dislike soft bans across all party members
-    for (PlayerTasteProfile p : profiles) {
-      for (Map.Entry<String, Long> entry : p.dislikedTracks.entrySet()) {
-        if (blendNow < entry.getValue()) {
-          blend.dislikedTracks.put(entry.getKey(), entry.getValue());
-        }
-      }
-    }
-
-    // 5. Merge custom track cooldowns across all party members
-    for (PlayerTasteProfile p : profiles) {
-      for (Map.Entry<String, Long> entry : p.customTrackCooldowns.entrySet()) {
-        if (blendNow < entry.getValue()) {
-          blend.customTrackCooldowns.merge(entry.getKey(), entry.getValue(), Math::max);
-        }
-      }
-    }
-
-    // 6. Merge dynamic lineage across party members
-    for (PlayerTasteProfile p : profiles) {
-      for (Map.Entry<String, Set<String>> entry : p.dynamicLineage.entrySet()) {
-        blend
-            .dynamicLineage
-            .computeIfAbsent(entry.getKey(), k -> ConcurrentHashMap.newKeySet())
-            .addAll(entry.getValue());
-      }
-      for (Map.Entry<String, Map<String, Double>> entry : p.dynamicLineageWeights.entrySet()) {
-        for (Map.Entry<String, Double> wEntry : entry.getValue().entrySet()) {
-          blend
-              .dynamicLineageWeights
-              .computeIfAbsent(entry.getKey(), k -> new ConcurrentHashMap<>())
-              .merge(wEntry.getKey(), wEntry.getValue(), Math::max);
-        }
       }
     }
 

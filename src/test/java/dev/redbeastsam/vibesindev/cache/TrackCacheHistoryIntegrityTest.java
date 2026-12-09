@@ -9,12 +9,15 @@ import dev.redbeastsam.vibesindev.model.Track;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.junit.jupiter.api.Test;
@@ -236,6 +239,137 @@ public class TrackCacheHistoryIntegrityTest {
       assertThrows(IllegalArgumentException.class, () -> cache.audio(".."));
       assertThrows(IllegalArgumentException.class, () -> cache.audio("   "));
       assertThrows(IllegalArgumentException.class, () -> cache.audio(null));
+    }
+  }
+
+  @Test
+  void hasAudioIsPureFilesystemCheckAndWorksWithClosedPool(@TempDir Path tempDir)
+      throws Exception {
+    VibesInDevPlugin plugin = mockPlugin(tempDir, 20.0);
+    Track track =
+        new Track("trk_fs_1", "FS Song", "FS Artist", 120, "https://youtu.be/trk_fs_1");
+    TrackCache cache = new TrackCache(plugin);
+    try {
+      Path audioFile = cache.audio(track.id());
+      Files.write(audioFile, new byte[] {1, 2, 3, 4});
+      cache.writeMetadata(track);
+
+      long initialLastUsed = 12_000L;
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement("UPDATE tracks SET last_used = ? WHERE id = ?")) {
+        ps.setLong(1, initialLastUsed);
+        ps.setString(2, track.id());
+        ps.executeUpdate();
+      }
+      FileTime initialMtime = FileTime.fromMillis(initialLastUsed);
+      Files.setLastModifiedTime(audioFile, initialMtime);
+
+      assertTrue(cache.hasAudio(track.id()));
+
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement("SELECT last_used FROM tracks WHERE id = ?")) {
+        ps.setString(1, track.id());
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          assertEquals(initialLastUsed, rs.getLong("last_used"));
+        }
+      }
+      assertEquals(initialMtime, Files.getLastModifiedTime(audioFile));
+    } finally {
+      cache.shutdown();
+    }
+
+    assertTrue(cache.hasAudio(track.id()));
+  }
+
+  @Test
+  void touchAudioUsageUpdatesLastUsedAsyncAndThrottles(@TempDir Path tempDir) throws Exception {
+    VibesInDevPlugin plugin = mockPlugin(tempDir, 20.0);
+    Track track =
+        new Track("trk_touch_1", "Touch Song", "Touch Artist", 120, "https://youtu.be/trk_touch_1");
+
+    try (TrackCache cache = new TrackCache(plugin)) {
+      Path audioFile = cache.audio(track.id());
+      Files.write(audioFile, new byte[] {1, 2, 3, 4});
+      long initialMtimeMs = 1_700_000_000_000L;
+      Files.setLastModifiedTime(audioFile, FileTime.fromMillis(initialMtimeMs));
+
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "INSERT INTO tracks (id, title, artist, duration, source, last_used) VALUES"
+                      + " (?, ?, ?, ?, ?, ?)")) {
+        ps.setString(1, track.id());
+        ps.setString(2, track.title());
+        ps.setString(3, track.artist());
+        ps.setLong(4, track.durationSeconds());
+        ps.setString(5, track.sourceUrl());
+        ps.setLong(6, 10_000L);
+        ps.executeUpdate();
+      }
+
+      cache.touchUsageAsync(track.id()).get(5, TimeUnit.SECONDS);
+
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement("SELECT last_used FROM tracks WHERE id = ?")) {
+        ps.setString(1, track.id());
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          assertTrue(rs.getLong("last_used") > 10_000L);
+        }
+      }
+      assertTrue(Files.getLastModifiedTime(audioFile).toMillis() > initialMtimeMs);
+
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement("UPDATE tracks SET last_used = ? WHERE id = ?")) {
+        ps.setLong(1, 5_000L);
+        ps.setString(2, track.id());
+        ps.executeUpdate();
+      }
+
+      cache.touchAudioUsage(track.id());
+      cache.touchUsageAsync(track.id()).get(5, TimeUnit.SECONDS);
+
+      try (Connection conn = cache.getConnection();
+          PreparedStatement ps =
+              conn.prepareStatement("SELECT last_used FROM tracks WHERE id = ?")) {
+        ps.setString(1, track.id());
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          assertEquals(5_000L, rs.getLong("last_used"));
+        }
+      }
+    }
+  }
+
+  @Test
+  void validateCacheReconcilesOrphanFilesAndMissingAudioFiles(@TempDir Path tempDir)
+      throws Exception {
+    VibesInDevPlugin plugin = mockPlugin(tempDir, 20.0);
+    Track present = new Track("trk_present", "Present", "Artist", 120, "https://youtu.be/p");
+    Track missingAudio = new Track("trk_missing", "Missing", "Artist", 120, "https://youtu.be/m");
+
+    try (TrackCache cache = new TrackCache(plugin)) {
+      Files.write(cache.audio(present.id()), new byte[] {1, 2, 3});
+      cache.writeMetadata(present);
+
+      Files.write(cache.audio(missingAudio.id()), new byte[] {1, 2, 3});
+      cache.writeMetadata(missingAudio);
+
+      Files.deleteIfExists(cache.audio(missingAudio.id()));
+      Path orphanFile = cache.audio("trk_orphan");
+      Files.write(orphanFile, new byte[] {4, 5, 6});
+
+      cache.validateCache();
+
+      assertTrue(Files.exists(cache.audio(present.id())));
+      assertNotNull(cache.readMetadata(present.id()));
+      assertNull(cache.readMetadata(missingAudio.id()));
+      assertFalse(Files.exists(orphanFile));
     }
   }
 }

@@ -240,112 +240,143 @@ final class AdminCommandHandler {
           try {
             dev.redbeastsam.vibesindev.cache.TrackCache.TelemetryStats stats =
                 plugin.cache().getRecommendationStats(queryDays);
-            if (stats == null || stats.totalImpressions() == 0) {
-              sender.sendMessage(
-                  ChatColor.YELLOW
-                      + "No recommendation impressions recorded in the last "
-                      + queryDays
-                      + " days.");
-              return;
-            }
+            runSync(
+                sender,
+                () -> {
+                  if (stats == null || stats.totalImpressions() == 0) {
+                    sender.sendMessage(
+                        ChatColor.YELLOW
+                            + "No recommendation impressions recorded in the last "
+                            + queryDays
+                            + " days.");
+                    return;
+                  }
 
-            sender.sendMessage(
-                ChatColor.GOLD
-                    + "=== Recommendation Engine Telemetry (Last "
-                    + queryDays
-                    + "d) ===");
-            sender.sendMessage(
-                ChatColor.GRAY
-                    + "Total Impressions: "
-                    + ChatColor.WHITE
-                    + stats.totalImpressions()
-                    + ChatColor.GRAY
-                    + " (v2: "
-                    + ChatColor.GREEN
-                    + stats.v2Count()
-                    + ChatColor.GRAY
-                    + ", v1: "
-                    + ChatColor.YELLOW
-                    + stats.v1Count()
-                    + ChatColor.GRAY
-                    + ")"
-                    + ChatColor.GRAY
-                    + " | Solo: "
-                    + ChatColor.WHITE
-                    + stats.soloCount()
-                    + ChatColor.GRAY
-                    + ", Party: "
-                    + ChatColor.WHITE
-                    + stats.partyCount());
+                  sender.sendMessage(
+                      ChatColor.GOLD
+                          + "=== Recommendation Engine Telemetry (Last "
+                          + queryDays
+                          + "d) ===");
+                  sender.sendMessage(
+                      ChatColor.GRAY
+                          + "Total Impressions: "
+                          + ChatColor.WHITE
+                          + stats.totalImpressions()
+                          + ChatColor.GRAY
+                          + " (v2: "
+                          + ChatColor.GREEN
+                          + stats.v2Count()
+                          + ChatColor.GRAY
+                          + ", v1: "
+                          + ChatColor.YELLOW
+                          + stats.v1Count()
+                          + ChatColor.GRAY
+                          + ")"
+                          + ChatColor.GRAY
+                          + " | Solo: "
+                          + ChatColor.WHITE
+                          + stats.soloCount()
+                          + ChatColor.GRAY
+                          + ", Party: "
+                          + ChatColor.WHITE
+                          + stats.partyCount());
 
-            sender.sendMessage(
-                ChatColor.GRAY
-                    + "Listening Outcomes: "
-                    + ChatColor.WHITE
-                    + stats.totalOutcomes()
-                    + ChatColor.GRAY
-                    + " (Completed: "
-                    + ChatColor.GREEN
-                    + String.format(java.util.Locale.ROOT, "%.1f%%", stats.completionRate() * 100)
-                    + ChatColor.GRAY
-                    + " ["
-                    + stats.completedCount()
-                    + "], Early Skip: "
-                    + ChatColor.RED
-                    + String.format(java.util.Locale.ROOT, "%.1f%%", stats.earlySkipRate() * 100)
-                    + ChatColor.GRAY
-                    + " ["
-                    + stats.earlySkipCount()
-                    + "], Late Skip: "
-                    + ChatColor.YELLOW
-                    + stats.lateSkipCount()
-                    + ")");
+                  sender.sendMessage(
+                      ChatColor.GRAY
+                          + "Listening Outcomes: "
+                          + ChatColor.WHITE
+                          + stats.totalOutcomes()
+                          + ChatColor.GRAY
+                          + " (Completed: "
+                          + ChatColor.GREEN
+                          + String.format(
+                              java.util.Locale.ROOT, "%.1f%%", stats.completionRate() * 100)
+                          + ChatColor.GRAY
+                          + " ["
+                          + stats.completedCount()
+                          + "], Early Skip: "
+                          + ChatColor.RED
+                          + String.format(
+                              java.util.Locale.ROOT, "%.1f%%", stats.earlySkipRate() * 100)
+                          + ChatColor.GRAY
+                          + " ["
+                          + stats.earlySkipCount()
+                          + "], Late Skip: "
+                          + ChatColor.YELLOW
+                          + stats.lateSkipCount()
+                          + ")");
 
-            sender.sendMessage(
-                ChatColor.GRAY
-                    + "Latency (ms): "
-                    + ChatColor.AQUA
-                    + "p50="
-                    + stats.p50LatencyMs()
-                    + "ms"
-                    + ChatColor.GRAY
-                    + ", "
-                    + ChatColor.AQUA
-                    + "p95="
-                    + stats.p95LatencyMs()
-                    + "ms");
+                  sender.sendMessage(
+                      ChatColor.GRAY
+                          + "Latency (ms): "
+                          + ChatColor.AQUA
+                          + "p50="
+                          + stats.p50LatencyMs()
+                          + "ms"
+                          + ChatColor.GRAY
+                          + ", "
+                          + ChatColor.AQUA
+                          + "p95="
+                          + stats.p95LatencyMs()
+                          + "ms");
 
-            if (!stats.modeCounts().isEmpty()) {
-              StringBuilder sb = new StringBuilder();
-              stats
-                  .modeCounts()
-                  .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-              sender.sendMessage(
-                  ChatColor.GRAY + "Modes: " + ChatColor.WHITE + sb.toString().trim());
-            }
+                  if (!stats.modeCounts().isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    stats
+                        .modeCounts()
+                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
+                    sender.sendMessage(
+                        ChatColor.GRAY + "Modes: " + ChatColor.WHITE + sb.toString().trim());
+                  }
 
-            if (!stats.sourceCounts().isEmpty()) {
-              StringBuilder sb = new StringBuilder();
-              stats
-                  .sourceCounts()
-                  .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-              sender.sendMessage(
-                  ChatColor.GRAY + "Selected Sources: " + ChatColor.WHITE + sb.toString().trim());
-            }
+                  if (!stats.sourceCounts().isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    stats
+                        .sourceCounts()
+                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
+                    sender.sendMessage(
+                        ChatColor.GRAY
+                            + "Selected Sources: "
+                            + ChatColor.WHITE
+                            + sb.toString().trim());
+                  }
 
-            if (!stats.relaxationLevels().isEmpty()) {
-              StringBuilder sb = new StringBuilder();
-              stats
-                  .relaxationLevels()
-                  .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-              sender.sendMessage(
-                  ChatColor.GRAY + "Relaxation: " + ChatColor.WHITE + sb.toString().trim());
-            }
+                  if (!stats.relaxationLevels().isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    stats
+                        .relaxationLevels()
+                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
+                    sender.sendMessage(
+                        ChatColor.GRAY + "Relaxation: " + ChatColor.WHITE + sb.toString().trim());
+                  }
+                });
           } catch (Exception e) {
-            sender.sendMessage(
-                ChatColor.RED + "Failed to retrieve telemetry stats: " + e.getMessage());
+            runSync(
+                sender,
+                () ->
+                    sender.sendMessage(
+                        ChatColor.RED + "Failed to retrieve telemetry stats: " + e.getMessage()));
           }
         });
+  }
+
+  private void runSync(CommandSender sender, Runnable task) {
+    Runnable guarded =
+        () -> {
+          if (!(sender instanceof Player p) || p.isOnline()) {
+            task.run();
+          }
+        };
+    if (plugin.getServer() == null || plugin.getServer().isPrimaryThread()) {
+      guarded.run();
+      return;
+    }
+    org.bukkit.scheduler.BukkitScheduler scheduler = plugin.getServer().getScheduler();
+    if (scheduler == null) {
+      guarded.run();
+      return;
+    }
+    scheduler.runTask(plugin, guarded);
   }
 
 }

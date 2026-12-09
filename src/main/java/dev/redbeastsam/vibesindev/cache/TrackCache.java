@@ -13,12 +13,18 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 public final class TrackCache implements AutoCloseable {
@@ -90,7 +96,12 @@ public final class TrackCache implements AutoCloseable {
   private final SqliteConnectionPool pool;
   private final RecommendationDao recommendationDao;
   private static final long CLEANUP_COOLDOWN_MS = 5 * 60 * 1000L;
-  private volatile long lastCleanupCheck = 0;
+  private static final long TOUCH_THROTTLE_MS = 60_000L;
+  private final Object cleanupLock = new Object();
+  private final ConcurrentHashMap<String, Long> lastTouchAt = new ConcurrentHashMap<>();
+  private final Set<CompletableFuture<?>> pendingAsyncTasks = ConcurrentHashMap.newKeySet();
+  private volatile boolean shuttingDown = false;
+  private long lastCleanupCheck = 0;
 
   public TrackCache(VibesInDevPlugin plugin) {
     this.plugin = plugin;
@@ -344,7 +355,46 @@ public final class TrackCache implements AutoCloseable {
   }
 
   public void shutdown() {
+    shuttingDown = true;
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    awaitFutures(pendingAsyncTasks, 2_000L);
+    long remainingMs =
+        Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+    recommendationDao.awaitPendingTasks(remainingMs);
     pool.shutdown();
+  }
+
+  private CompletableFuture<Void> trackAsyncTask(Runnable task) {
+    if (shuttingDown || pool.isClosed()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    CompletableFuture<Void> future =
+        CompletableFuture.runAsync(
+            () -> {
+              if (shuttingDown || pool.isClosed()) {
+                return;
+              }
+              task.run();
+            });
+    pendingAsyncTasks.add(future);
+    future.whenComplete((ignored, error) -> pendingAsyncTasks.remove(future));
+    return future;
+  }
+
+  private static void awaitFutures(Set<CompletableFuture<?>> futures, long timeoutMs) {
+    if (futures.isEmpty() || timeoutMs <= 0) {
+      return;
+    }
+    CompletableFuture<?>[] snapshot = futures.toArray(new CompletableFuture<?>[0]);
+    if (snapshot.length == 0) {
+      return;
+    }
+    try {
+      CompletableFuture.allOf(snapshot).get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException ignored) {
+    }
   }
 
   private void logInfo(String message) {
@@ -359,7 +409,7 @@ public final class TrackCache implements AutoCloseable {
     }
   }
 
-  private void validateCache() {
+  void validateCache() {
     logInfo("Validating cache database...");
     int cleaned = 0;
 
@@ -381,7 +431,7 @@ public final class TrackCache implements AutoCloseable {
 
     // 2. Validate audio and DB consistency
     try {
-      List<String> validIds = new ArrayList<>();
+      Set<String> validIds = new HashSet<>();
 
       if (Files.isDirectory(audio)) {
         try (Stream<Path> audioFiles = Files.list(audio)) {
@@ -408,7 +458,7 @@ public final class TrackCache implements AutoCloseable {
       // Sync database
       try (Connection conn = getConnection()) {
         // Delete tracks from DB that have no corresponding audio file
-        List<String> dbIds = new ArrayList<>();
+        Set<String> dbIds = new HashSet<>();
         try (Statement stmt = conn.createStatement();
             ResultSet rs = stmt.executeQuery("SELECT id FROM tracks")) {
           while (rs.next()) {
@@ -540,33 +590,73 @@ public final class TrackCache implements AutoCloseable {
     try {
       if (Files.size(file) == 0) {
         Files.deleteIfExists(file);
-        try (Connection conn = getConnection()) {
-          evictTrackMetadata(conn, id);
-        } catch (SQLException ignored) {
-        }
+        lastTouchAt.remove(id);
+        scheduleZeroByteMetadataEviction(id);
         return false;
       }
     } catch (IOException e) {
       return false;
     }
 
-    // Touch the file and DB whenever it is used
-    long now = System.currentTimeMillis();
-    try {
-      Files.setLastModifiedTime(file, FileTime.fromMillis(now));
-    } catch (IOException ignored) {
-    }
-
-    try (Connection conn = getConnection();
-        PreparedStatement ps =
-            conn.prepareStatement("UPDATE tracks SET last_used = ? WHERE id = ?")) {
-      ps.setLong(1, now);
-      ps.setString(2, id);
-      ps.executeUpdate();
-    } catch (SQLException ignored) {
-    }
-
     return true;
+  }
+
+  private void scheduleZeroByteMetadataEviction(String id) {
+    trackAsyncTask(
+        () -> {
+          try (Connection conn = getConnection()) {
+            evictTrackMetadata(conn, id);
+          } catch (SQLException ignored) {
+          }
+        });
+  }
+
+  /** Updates audio file mtime and SQLite {@code last_used} asynchronously, throttled per track. */
+  public void touchAudioUsage(String id) {
+    touchUsageAsync(id);
+  }
+
+  CompletableFuture<Void> touchUsageAsync(String id) {
+    if (id == null || id.isBlank() || shuttingDown || pool.isClosed()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    long now = System.currentTimeMillis();
+    AtomicBoolean shouldTouch = new AtomicBoolean(false);
+    lastTouchAt.compute(
+        id,
+        (key, prev) -> {
+          if (prev != null && (now - prev) < TOUCH_THROTTLE_MS) {
+            return prev;
+          }
+          shouldTouch.set(true);
+          return now;
+        });
+    if (!shouldTouch.get()) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    return trackAsyncTask(
+        () -> {
+          try {
+            Path file = audio(id);
+            if (Files.isRegularFile(file)) {
+              Files.setLastModifiedTime(file, FileTime.fromMillis(now));
+            }
+          } catch (IOException | IllegalArgumentException ignored) {
+          }
+
+          if (shuttingDown || pool.isClosed()) {
+            return;
+          }
+          try (Connection conn = getConnection();
+              PreparedStatement ps =
+                  conn.prepareStatement("UPDATE tracks SET last_used = ? WHERE id = ?")) {
+            ps.setLong(1, now);
+            ps.setString(2, id);
+            ps.executeUpdate();
+          } catch (SQLException ignored) {
+          }
+        });
   }
 
   public void writeMetadata(Track track) throws IOException {
@@ -590,6 +680,8 @@ public final class TrackCache implements AutoCloseable {
       throw new IOException("Failed to write metadata to database", e);
     }
 
+    lastTouchAt.put(track.id(), now);
+
     Path audioFile = audio(track.id());
     if (Files.isRegularFile(audioFile)) {
       try {
@@ -598,69 +690,78 @@ public final class TrackCache implements AutoCloseable {
       }
     }
 
-    CompletableFuture.runAsync(() -> cleanupOldTracks(track.id()));
+    trackAsyncTask(() -> cleanupOldTracks(track.id()));
   }
 
   public void cleanupOldTracks(String protectedId) {
-    if (!plugin.getConfig().getBoolean("cache.cleanup-enabled", true)) {
+    if (shuttingDown
+        || pool.isClosed()
+        || !plugin.getConfig().getBoolean("cache.cleanup-enabled", true)) {
       return;
     }
 
-    long now = System.currentTimeMillis();
-    if (protectedId != null && (now - lastCleanupCheck < CLEANUP_COOLDOWN_MS)) {
-      return;
-    }
-    lastCleanupCheck = now;
-
-    try {
-      if (!Files.isDirectory(audio)) {
+    synchronized (cleanupLock) {
+      if (shuttingDown || pool.isClosed()) {
         return;
       }
-
-      long totalSizeBytes = 0;
-      try (Stream<Path> audioFiles = Files.list(audio)) {
-        for (Path audioFile :
-            audioFiles
-                .filter(Files::isRegularFile)
-                .filter(p -> p.getFileName().toString().endsWith(".ogg"))
-                .toList()) {
-          totalSizeBytes += Files.size(audioFile);
-        }
-      }
-
-      double maxGb = plugin.getConfig().getDouble("cache.max-size-gb", 20.0);
-      long maxBytes = (long) (maxGb * 1024 * 1024 * 1024);
-
-      if (totalSizeBytes <= maxBytes) {
+      long now = System.currentTimeMillis();
+      if (protectedId != null && (now - lastCleanupCheck < CLEANUP_COOLDOWN_MS)) {
         return;
       }
+      lastCleanupCheck = now;
 
-      try (Connection conn = getConnection();
-          Statement stmt = conn.createStatement();
-          ResultSet rs =
-              stmt.executeQuery(
-                  "SELECT id FROM tracks ORDER BY CASE WHEN last_used > 0 THEN 0 ELSE 1 END,"
-                      + " last_used ASC")) {
-        while (rs.next() && totalSizeBytes > maxBytes) {
-          String id = rs.getString("id");
+      try {
+        if (!Files.isDirectory(audio)) {
+          return;
+        }
 
-          if (id.equals(protectedId)) {
-            continue;
+        long totalSizeBytes = 0;
+        try (Stream<Path> audioFiles = Files.list(audio)) {
+          for (Path audioFile :
+              audioFiles
+                  .filter(Files::isRegularFile)
+                  .filter(p -> p.getFileName().toString().endsWith(".ogg"))
+                  .toList()) {
+            totalSizeBytes += Files.size(audioFile);
           }
+        }
 
-          Path audioFile = audio(id);
-          if (Files.isRegularFile(audioFile)) {
-            long size = Files.size(audioFile);
-            Files.deleteIfExists(audioFile);
-            totalSizeBytes -= size;
-            logInfo("Removed old cached track to save space: " + id);
+        double maxGb = plugin.getConfig().getDouble("cache.max-size-gb", 20.0);
+        long maxBytes = (long) (maxGb * 1024 * 1024 * 1024);
+
+        if (totalSizeBytes <= maxBytes) {
+          return;
+        }
+
+        try (Connection conn = getConnection();
+            Statement stmt = conn.createStatement();
+            ResultSet rs =
+                stmt.executeQuery(
+                    "SELECT id FROM tracks ORDER BY CASE WHEN last_used > 0 THEN 0 ELSE 1 END,"
+                        + " last_used ASC")) {
+          while (rs.next() && totalSizeBytes > maxBytes) {
+            String id = rs.getString("id");
+
+            if (id.equals(protectedId)) {
+              continue;
+            }
+
+            Path audioFile = audio(id);
+            if (Files.isRegularFile(audioFile)) {
+              long size = Files.size(audioFile);
+              Files.deleteIfExists(audioFile);
+              totalSizeBytes -= size;
+              logInfo("Removed old cached track to save space: " + id);
+            }
+
+            evictTrackMetadata(conn, id);
           }
-
-          evictTrackMetadata(conn, id);
+        }
+      } catch (IOException | SQLException e) {
+        if (!shuttingDown && !pool.isClosed()) {
+          logWarning("Could not clean music cache: " + e.getMessage());
         }
       }
-    } catch (IOException | SQLException e) {
-      logWarning("Could not clean music cache: " + e.getMessage());
     }
   }
 
@@ -695,6 +796,8 @@ public final class TrackCache implements AutoCloseable {
       Track existing = readMetadata(track.id());
       if (existing == null) {
         writeMetadataSilent(track);
+      } else {
+        touchUsageAsync(track.id());
       }
     } catch (java.io.IOException ignored) {
     }
@@ -854,6 +957,7 @@ public final class TrackCache implements AutoCloseable {
    * marks last_used = 0 so history queries retaining JOINs to tracks stay intact.
    */
   private void evictTrackMetadata(Connection conn, String id) throws SQLException {
+    lastTouchAt.remove(id);
     try (PreparedStatement ps =
         conn.prepareStatement(
             "DELETE FROM tracks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM player_history WHERE"
@@ -871,6 +975,7 @@ public final class TrackCache implements AutoCloseable {
 
   public void invalidate(String id) {
     if (id == null || id.isBlank()) return;
+    lastTouchAt.remove(id);
     try {
       Files.deleteIfExists(audio(id));
       try (Connection conn = getConnection()) {

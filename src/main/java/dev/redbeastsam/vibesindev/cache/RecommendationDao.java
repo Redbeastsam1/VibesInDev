@@ -22,6 +22,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Logger;
 
 /**
@@ -45,10 +49,43 @@ public final class RecommendationDao {
 
   private final SqliteConnectionPool pool;
   private final Logger logger;
+  private final Set<CompletableFuture<?>> pendingAsyncTasks = ConcurrentHashMap.newKeySet();
 
   public RecommendationDao(SqliteConnectionPool pool, Logger logger) {
     this.pool = Objects.requireNonNull(pool, "pool");
     this.logger = logger;
+  }
+
+  private void trackAsyncTask(Runnable task) {
+    if (pool.isClosed()) {
+      return;
+    }
+    CompletableFuture<Void> future =
+        CompletableFuture.runAsync(
+            () -> {
+              if (pool.isClosed()) {
+                return;
+              }
+              task.run();
+            });
+    pendingAsyncTasks.add(future);
+    future.whenComplete((ignored, error) -> pendingAsyncTasks.remove(future));
+  }
+
+  void awaitPendingTasks(long timeoutMs) {
+    if (pendingAsyncTasks.isEmpty() || timeoutMs <= 0) {
+      return;
+    }
+    CompletableFuture<?>[] snapshot = pendingAsyncTasks.toArray(new CompletableFuture<?>[0]);
+    if (snapshot.length == 0) {
+      return;
+    }
+    try {
+      CompletableFuture.allOf(snapshot).get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException ignored) {
+    }
   }
 
   private void logWarning(String message) {
@@ -631,8 +668,14 @@ public final class RecommendationDao {
       long latencyMs,
       String selectedTrackId,
       List<TrackCache.CandidateTelemetry> candidates) {
-    CompletableFuture.runAsync(
+    if (pool.isClosed()) {
+      return;
+    }
+    trackAsyncTask(
         () -> {
+          if (pool.isClosed()) {
+            return;
+          }
           String insertImpression =
               "INSERT INTO rec_impressions (impression_id, ts, player_uuid, party_uuid,"
                   + " seed_track_id, engine_version, model_version, requested_mode, effective_mode,"
@@ -646,62 +689,82 @@ public final class RecommendationDao {
                   + " features_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
           try (Connection conn = pool.getConnection()) {
+            boolean oldAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
-            try (PreparedStatement ps = conn.prepareStatement(insertImpression)) {
-              ps.setString(1, impressionId);
-              ps.setLong(2, ts);
-              ps.setString(3, playerUuid != null ? playerUuid.toString() : "");
-              ps.setString(4, partyUuid != null ? partyUuid.toString() : null);
-              ps.setString(5, seedTrackId);
-              ps.setString(6, engineVersion != null ? engineVersion : "v1");
-              ps.setString(7, modelVersion);
-              ps.setString(8, requestedMode);
-              ps.setString(9, effectiveMode);
-              ps.setDouble(10, modeProbability);
-              ps.setString(11, modeFallbacksJson);
-              ps.setInt(12, relaxationLevel);
-              ps.setInt(13, rawCandidates);
-              ps.setInt(14, eligibleCandidates);
-              ps.setString(15, rejectionCountsJson);
-              ps.setString(16, providerStatusJson);
-              ps.setLong(17, latencyMs);
-              ps.setString(18, selectedTrackId);
-              ps.executeUpdate();
-            }
+            try {
+              try (PreparedStatement ps = conn.prepareStatement(insertImpression)) {
+                ps.setString(1, impressionId);
+                ps.setLong(2, ts);
+                ps.setString(3, playerUuid != null ? playerUuid.toString() : "");
+                ps.setString(4, partyUuid != null ? partyUuid.toString() : null);
+                ps.setString(5, seedTrackId);
+                ps.setString(6, engineVersion != null ? engineVersion : "v1");
+                ps.setString(7, modelVersion);
+                ps.setString(8, requestedMode);
+                ps.setString(9, effectiveMode);
+                ps.setDouble(10, modeProbability);
+                ps.setString(11, modeFallbacksJson);
+                ps.setInt(12, relaxationLevel);
+                ps.setInt(13, rawCandidates);
+                ps.setInt(14, eligibleCandidates);
+                ps.setString(15, rejectionCountsJson);
+                ps.setString(16, providerStatusJson);
+                ps.setLong(17, latencyMs);
+                ps.setString(18, selectedTrackId);
+                ps.executeUpdate();
+              }
 
-            if (candidates != null && !candidates.isEmpty()) {
-              try (PreparedStatement ps = conn.prepareStatement(insertCandidate)) {
-                for (TrackCache.CandidateTelemetry c : candidates) {
-                  ps.setString(1, impressionId);
-                  ps.setString(2, c.trackId());
-                  ps.setInt(3, c.rank());
-                  ps.setString(4, c.source());
-                  ps.setDouble(5, c.score());
-                  ps.setDouble(6, c.heuristicScore());
-                  if (c.learnedScore() != null) {
-                    ps.setDouble(7, c.learnedScore());
-                  } else {
-                    ps.setNull(7, Types.REAL);
+              if (candidates != null && !candidates.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement(insertCandidate)) {
+                  for (TrackCache.CandidateTelemetry c : candidates) {
+                    ps.setString(1, impressionId);
+                    ps.setString(2, c.trackId());
+                    ps.setInt(3, c.rank());
+                    ps.setString(4, c.source());
+                    ps.setDouble(5, c.score());
+                    ps.setDouble(6, c.heuristicScore());
+                    if (c.learnedScore() != null) {
+                      ps.setDouble(7, c.learnedScore());
+                    } else {
+                      ps.setNull(7, Types.REAL);
+                    }
+                    ps.setDouble(8, c.selectionProbability());
+                    ps.setInt(9, c.selected() ? 1 : 0);
+                    ps.setString(10, c.featuresJson());
+                    ps.addBatch();
                   }
-                  ps.setDouble(8, c.selectionProbability());
-                  ps.setInt(9, c.selected() ? 1 : 0);
-                  ps.setString(10, c.featuresJson());
-                  ps.addBatch();
+                  ps.executeBatch();
                 }
-                ps.executeBatch();
+              }
+              conn.commit();
+            } catch (SQLException e) {
+              try {
+                conn.rollback();
+              } catch (SQLException rollbackEx) {
+                e.addSuppressed(rollbackEx);
+              }
+              throw e;
+            } finally {
+              try {
+                conn.setAutoCommit(oldAutoCommit);
+              } catch (SQLException ignored) {
               }
             }
-            conn.commit();
           } catch (SQLException e) {
-            logWarning("[VibesInDev] Error logging recommendation telemetry: " + e.getMessage());
+            if (!pool.isClosed()) {
+              logWarning("[VibesInDev] Error logging recommendation telemetry: " + e.getMessage());
+            }
           }
         });
   }
 
   public void updateRecImpressionOutcome(String impressionId, double completion, String outcome) {
-    if (impressionId == null || impressionId.isBlank()) return;
-    CompletableFuture.runAsync(
+    if (impressionId == null || impressionId.isBlank() || pool.isClosed()) return;
+    trackAsyncTask(
         () -> {
+          if (pool.isClosed()) {
+            return;
+          }
           String sql =
               "UPDATE rec_impressions SET completion = ?, outcome = ? WHERE impression_id = ?";
           try (Connection conn = pool.getConnection();
@@ -711,15 +774,20 @@ public final class RecommendationDao {
             ps.setString(3, impressionId);
             ps.executeUpdate();
           } catch (SQLException e) {
-            logWarning("[VibesInDev] Error updating recommendation outcome: " + e.getMessage());
+            if (!pool.isClosed()) {
+              logWarning("[VibesInDev] Error updating recommendation outcome: " + e.getMessage());
+            }
           }
         });
   }
 
   public void pruneRecTelemetry(int retentionDays) {
-    if (retentionDays <= 0) return;
-    CompletableFuture.runAsync(
+    if (retentionDays <= 0 || pool.isClosed()) return;
+    trackAsyncTask(
         () -> {
+          if (pool.isClosed()) {
+            return;
+          }
           long cutoff = System.currentTimeMillis() - (retentionDays * 86_400_000L);
           String deleteImpr = "DELETE FROM rec_impressions WHERE ts < ?";
           String deleteCand =
@@ -734,7 +802,9 @@ public final class RecommendationDao {
               stmt.execute(deleteCand);
             }
           } catch (SQLException e) {
-            logWarning("[VibesInDev] Error pruning recommendation telemetry: " + e.getMessage());
+            if (!pool.isClosed()) {
+              logWarning("[VibesInDev] Error pruning recommendation telemetry: " + e.getMessage());
+            }
           }
         });
   }

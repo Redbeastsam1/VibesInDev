@@ -6,8 +6,12 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Lightweight thread-safe SQLite connection pool that returns {@link Connection} proxies which
@@ -17,7 +21,8 @@ public final class SqliteConnectionPool implements AutoCloseable {
   public static final int MAX_POOL_SIZE = 4;
 
   private final String dbUrl;
-  private final ConcurrentLinkedDeque<Connection> connectionPool = new ConcurrentLinkedDeque<>();
+  private final Object poolLock = new Object();
+  private final Deque<Connection> connectionPool = new ArrayDeque<>();
   private volatile boolean poolClosed = false;
 
   public SqliteConnectionPool(String dbUrl) {
@@ -28,9 +33,19 @@ public final class SqliteConnectionPool implements AutoCloseable {
   }
 
   public Connection getConnection() throws SQLException {
+    if (poolClosed) {
+      throw new SQLException("SQLite connection pool is closed");
+    }
+
     Connection physical = null;
     while (!poolClosed) {
-      Connection candidate = connectionPool.pollFirst();
+      Connection candidate;
+      synchronized (poolLock) {
+        if (poolClosed) {
+          break;
+        }
+        candidate = connectionPool.pollFirst();
+      }
       if (candidate == null) {
         break;
       }
@@ -44,8 +59,25 @@ public final class SqliteConnectionPool implements AutoCloseable {
       }
     }
 
+    if (poolClosed) {
+      if (physical != null) {
+        try {
+          physical.close();
+        } catch (SQLException ignored) {
+        }
+      }
+      throw new SQLException("SQLite connection pool is closed");
+    }
+
     if (physical == null) {
       physical = DriverManager.getConnection(dbUrl);
+      if (poolClosed) {
+        try {
+          physical.close();
+        } catch (SQLException ignored) {
+        }
+        throw new SQLException("SQLite connection pool is closed");
+      }
       try (Statement pragmaStmt = physical.createStatement()) {
         pragmaStmt.execute("PRAGMA busy_timeout = 5000;");
         pragmaStmt.execute("PRAGMA foreign_keys = ON;");
@@ -54,7 +86,7 @@ public final class SqliteConnectionPool implements AutoCloseable {
     }
 
     final Connection rawConn = physical;
-    final boolean[] returned = {false};
+    final AtomicBoolean returned = new AtomicBoolean(false);
 
     return (Connection)
         Proxy.newProxyInstance(
@@ -63,20 +95,24 @@ public final class SqliteConnectionPool implements AutoCloseable {
             (proxy, method, args) -> {
               String name = method.getName();
               if ("close".equals(name) && (args == null || args.length == 0)) {
-                if (!returned[0]) {
-                  returned[0] = true;
-                  if (!poolClosed && connectionPool.size() < MAX_POOL_SIZE) {
+                if (returned.compareAndSet(false, true)) {
+                  if (!poolClosed) {
                     try {
                       if (!rawConn.isClosed()) {
                         if (!rawConn.getAutoCommit()) {
                           rawConn.rollback();
                           rawConn.setAutoCommit(true);
                         }
-                        connectionPool.offerFirst(rawConn);
-                        if (poolClosed) {
-                          drainPool();
+                        boolean pooled = false;
+                        synchronized (poolLock) {
+                          if (!poolClosed && connectionPool.size() < MAX_POOL_SIZE) {
+                            connectionPool.offerFirst(rawConn);
+                            pooled = true;
+                          }
                         }
-                        return null;
+                        if (pooled) {
+                          return null;
+                        }
                       }
                     } catch (SQLException ignored) {
                     }
@@ -86,7 +122,7 @@ public final class SqliteConnectionPool implements AutoCloseable {
                 return null;
               }
               if ("isClosed".equals(name) && (args == null || args.length == 0)) {
-                return returned[0] || rawConn.isClosed();
+                return returned.get() || rawConn.isClosed();
               }
               try {
                 return method.invoke(rawConn, args);
@@ -102,21 +138,13 @@ public final class SqliteConnectionPool implements AutoCloseable {
   }
 
   public void shutdown() {
-    poolClosed = true;
-    drainPool();
-  }
-
-  int pooledCount() {
-    return connectionPool.size();
-  }
-
-  boolean isClosed() {
-    return poolClosed;
-  }
-
-  private void drainPool() {
-    Connection conn;
-    while ((conn = connectionPool.pollFirst()) != null) {
+    List<Connection> toClose;
+    synchronized (poolLock) {
+      poolClosed = true;
+      toClose = new ArrayList<>(connectionPool);
+      connectionPool.clear();
+    }
+    for (Connection conn : toClose) {
       try {
         if (!conn.isClosed()) {
           conn.close();
@@ -124,5 +152,15 @@ public final class SqliteConnectionPool implements AutoCloseable {
       } catch (SQLException ignored) {
       }
     }
+  }
+
+  int pooledCount() {
+    synchronized (poolLock) {
+      return connectionPool.size();
+    }
+  }
+
+  boolean isClosed() {
+    return poolClosed;
   }
 }

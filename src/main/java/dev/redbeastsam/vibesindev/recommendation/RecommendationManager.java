@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.ChatColor;
@@ -25,6 +26,17 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
   /** Per-player taste profile models. */
   private final Map<UUID, PlayerTasteProfile> tasteProfiles = new ConcurrentHashMap<>();
+
+  /** Tracks UUIDs whose canonical profile has been hydrated from SQLite. */
+  private final Set<UUID> hydratedProfiles = ConcurrentHashMap.newKeySet();
+
+  /** Deduplicates concurrent profile hydrations per UUID. */
+  private final ConcurrentHashMap<UUID, CompletableFuture<Void>> inflightHydrations =
+      new ConcurrentHashMap<>();
+
+  /** Serializes per-player SQLite profile saves in strict FIFO order. */
+  private final ConcurrentHashMap<UUID, CompletableFuture<Void>> saveChains =
+      new ConcurrentHashMap<>();
 
   /** Per-player autoplay toggle. Absent = use config/network default. */
   private final ConcurrentHashMap<UUID, Boolean> autoplayStates = new ConcurrentHashMap<>();
@@ -150,51 +162,131 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   // TASTE PROFILE MANAGEMENT
   // =========================================================
 
+  private PlayerTasteProfile getOrCreateCanonicalProfile(UUID playerUuid) {
+    return tasteProfiles.computeIfAbsent(
+        playerUuid,
+        id -> {
+          PlayerTasteProfile fresh = new PlayerTasteProfile(id, clock);
+          applyConfig(fresh);
+          return fresh;
+        });
+  }
+
+  private void awaitPendingSave(UUID playerUuid) {
+    CompletableFuture<Void> pendingSave = saveChains.get(playerUuid);
+    if (pendingSave != null) {
+      try {
+        pendingSave.join();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private CompletableFuture<Void> ensureHydratedAsync(
+      UUID playerUuid, PlayerTasteProfile canonical) {
+    if (playerUuid == null || canonical == null || plugin == null || plugin.cache() == null) {
+      return CompletableFuture.completedFuture(null);
+    }
+    if (hydratedProfiles.contains(playerUuid)) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    CompletableFuture<Void> existing = inflightHydrations.get(playerUuid);
+    if (existing != null) {
+      return existing;
+    }
+
+    CompletableFuture<Void> future = new CompletableFuture<>();
+    CompletableFuture<Void> previous = inflightHydrations.putIfAbsent(playerUuid, future);
+    if (previous != null) {
+      return previous;
+    }
+
+    CompletableFuture.runAsync(
+            () -> {
+              try {
+                awaitPendingSave(playerUuid);
+                if (tasteProfiles.get(playerUuid) == canonical
+                    && !hydratedProfiles.contains(playerUuid)) {
+                  hydrateProfileFromDiskSync(playerUuid, canonical);
+                  if (tasteProfiles.get(playerUuid) == canonical) {
+                    hydratedProfiles.add(playerUuid);
+                  }
+                }
+              } finally {
+                inflightHydrations.remove(playerUuid, future);
+              }
+            })
+        .whenComplete(
+            (v, ex) -> {
+              if (ex != null) {
+                future.completeExceptionally(ex);
+              } else {
+                future.complete(null);
+              }
+            });
+    return future;
+  }
+
   /**
    * Gets or creates the taste profile in-memory without blocking Bukkit's main thread on SQLite.
    */
   public PlayerTasteProfile getOrCreateProfile(UUID playerUuid) {
     if (playerUuid == null) return null;
-    PlayerTasteProfile existing = tasteProfiles.get(playerUuid);
-    if (existing != null) {
-      return existing;
-    }
+    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
 
-    PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid, clock);
-    applyConfig(fresh);
-    PlayerTasteProfile previous = tasteProfiles.putIfAbsent(playerUuid, fresh);
-    if (previous != null) {
-      return previous;
+    // Trigger async hydration if not already hydrated
+    if (plugin != null && plugin.cache() != null && !hydratedProfiles.contains(playerUuid)) {
+      ensureHydratedAsync(playerUuid, canonical);
     }
-
-    // Trigger async hydration if not already preloaded
-    if (plugin != null && plugin.cache() != null) {
-      CompletableFuture.runAsync(() -> hydrateProfileFromDiskSync(playerUuid, fresh));
-    }
-    return fresh;
+    return canonical;
   }
 
   public CompletableFuture<PlayerTasteProfile> loadProfileAsync(UUID playerUuid) {
     if (playerUuid == null) return CompletableFuture.completedFuture(null);
-    PlayerTasteProfile cached = tasteProfiles.get(playerUuid);
-    if (cached != null) return CompletableFuture.completedFuture(cached);
-
-    if (plugin == null || plugin.cache() == null) {
-      PlayerTasteProfile fresh = new PlayerTasteProfile(playerUuid, clock);
-      applyConfig(fresh);
-      PlayerTasteProfile prev = tasteProfiles.putIfAbsent(playerUuid, fresh);
-      return CompletableFuture.completedFuture(prev != null ? prev : fresh);
+    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
+    if (plugin == null || plugin.cache() == null || hydratedProfiles.contains(playerUuid)) {
+      return CompletableFuture.completedFuture(canonical);
     }
-
-    return CompletableFuture.supplyAsync(() -> loadProfileFromDiskSync(playerUuid));
+    return ensureHydratedAsync(playerUuid, canonical).thenApply(ignored -> canonical);
   }
 
   public PlayerTasteProfile loadProfileFromDiskSync(UUID playerUuid) {
     if (playerUuid == null) return null;
-    PlayerTasteProfile profile = new PlayerTasteProfile(playerUuid, clock);
-    hydrateProfileFromDiskSync(playerUuid, profile);
-    tasteProfiles.put(playerUuid, profile);
-    return profile;
+    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
+    if (plugin == null || plugin.cache() == null || hydratedProfiles.contains(playerUuid)) {
+      return canonical;
+    }
+
+    CompletableFuture<Void> existing = inflightHydrations.get(playerUuid);
+    if (existing != null) {
+      existing.join();
+      return canonical;
+    }
+
+    CompletableFuture<Void> future = new CompletableFuture<>();
+    CompletableFuture<Void> previous = inflightHydrations.putIfAbsent(playerUuid, future);
+    if (previous != null) {
+      previous.join();
+      return canonical;
+    }
+
+    try {
+      awaitPendingSave(playerUuid);
+      if (tasteProfiles.get(playerUuid) == canonical && !hydratedProfiles.contains(playerUuid)) {
+        hydrateProfileFromDiskSync(playerUuid, canonical);
+        if (tasteProfiles.get(playerUuid) == canonical) {
+          hydratedProfiles.add(playerUuid);
+        }
+      }
+      future.complete(null);
+    } catch (Throwable t) {
+      future.completeExceptionally(t);
+      throw t;
+    } finally {
+      inflightHydrations.remove(playerUuid, future);
+    }
+    return canonical;
   }
 
   private void hydrateProfileFromDiskSync(UUID playerUuid, PlayerTasteProfile profile) {
@@ -229,7 +321,9 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
       Map<String, Integer> top = plugin.cache().getTopArtistsForPlayer(playerUuid, 50);
       if (!top.isEmpty()) {
         List<String> artists = new ArrayList<>(top.keySet());
+        long previousLastSync = profile.getLastSyncTimestamp();
         profile.ingestSpotifyArtists(artists, null);
+        profile.setLastSyncTimestamp(previousLastSync);
       }
     }
 
@@ -293,10 +387,22 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
               : profile.getCompletionGain();
       List<String> cachedGenres = Collections.emptyList();
       if (genreResolver != null && track.artist() != null) {
-        List<String> genres = genreResolver.getCachedGenres(track.artist());
+        List<String> genres = genreResolver.getMemoryCachedGenres(track.artist());
         if (genres != null && !genres.isEmpty()) {
           cachedGenres = genres;
           profile.ingestArtistGenres(genres, gain);
+        } else if (plugin != null && plugin.cache() != null) {
+          final String artist = track.artist();
+          CompletableFuture.runAsync(
+              () -> {
+                List<String> dbGenres = genreResolver.getCachedGenres(artist);
+                if (dbGenres != null
+                    && !dbGenres.isEmpty()
+                    && tasteProfiles.get(playerUuid) == profile) {
+                  profile.ingestArtistGenres(dbGenres, gain);
+                  saveProfile(playerUuid);
+                }
+              });
         }
       }
 
@@ -600,13 +706,31 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     if (playerUuid == null || plugin == null || plugin.cache() == null) return;
     PlayerTasteProfile profile = tasteProfiles.get(playerUuid);
     if (profile == null) return;
-    CompletableFuture.runAsync(() -> saveProfileSync(playerUuid));
+    enqueueSave(playerUuid, profile);
+  }
+
+  private void enqueueSave(UUID playerUuid, PlayerTasteProfile profile) {
+    if (playerUuid == null || profile == null || plugin == null || plugin.cache() == null) return;
+    CompletableFuture<Void> chained =
+        saveChains.compute(
+            playerUuid,
+            (k, prev) -> {
+              CompletableFuture<Void> base =
+                  (prev != null) ? prev : CompletableFuture.completedFuture(null);
+              return base.handle((v, ex) -> null)
+                  .thenRunAsync(() -> saveProfileToCache(playerUuid, profile));
+            });
+    chained.whenComplete((v, ex) -> saveChains.remove(playerUuid, chained));
   }
 
   public void saveProfileSync(UUID playerUuid) {
     if (playerUuid == null || plugin == null || plugin.cache() == null) return;
     PlayerTasteProfile profile = tasteProfiles.get(playerUuid);
-    if (profile == null) return;
+    saveProfileToCache(playerUuid, profile);
+  }
+
+  private void saveProfileToCache(UUID playerUuid, PlayerTasteProfile profile) {
+    if (playerUuid == null || profile == null || plugin == null || plugin.cache() == null) return;
     plugin
         .cache()
         .saveTasteProfile(
@@ -621,6 +745,18 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
             profile.getExploreRatio());
   }
 
+  void awaitPendingSaves(long timeout, TimeUnit unit) {
+    if (saveChains.isEmpty()) return;
+    CompletableFuture<?>[] pending = saveChains.values().toArray(new CompletableFuture<?>[0]);
+    if (pending.length == 0) return;
+    try {
+      CompletableFuture.allOf(pending).get(timeout, unit);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (Exception ignored) {
+    }
+  }
+
   public void saveAll() {
     for (UUID uuid : tasteProfiles.keySet()) {
       saveProfileSync(uuid);
@@ -628,24 +764,35 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   }
 
   public void shutdown() {
+    awaitPendingSaves(2, TimeUnit.SECONDS);
     saveAll();
     if (engine != null) {
       engine.shutdown();
+    }
+    if (genreResolver != null) {
+      genreResolver.shutdown();
+    }
+    if (enricher != null) {
+      enricher.shutdown();
     }
   }
 
   public void onPlayerQuit(UUID playerUuid) {
     if (playerUuid == null) return;
-    saveProfileSync(playerUuid);
-    tasteProfiles.remove(playerUuid);
+    PlayerTasteProfile profile = tasteProfiles.remove(playerUuid);
     autoplayStates.remove(playerUuid);
     sessionContexts.remove(playerUuid);
     sessionSpotifyHinted.remove(playerUuid);
     activeImpressionIds.remove(playerUuid);
     lastAutoplayPicks.remove(playerUuid);
     lastFamiliarSyncAt.remove(playerUuid);
+    hydratedProfiles.remove(playerUuid);
+    inflightHydrations.remove(playerUuid);
     if (contextSampler != null) {
       contextSampler.onPlayerQuit(playerUuid);
+    }
+    if (profile != null) {
+      enqueueSave(playerUuid, profile);
     }
   }
 

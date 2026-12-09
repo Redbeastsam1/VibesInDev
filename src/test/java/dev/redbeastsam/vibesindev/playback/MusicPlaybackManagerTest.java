@@ -510,4 +510,117 @@ class MusicPlaybackManagerTest {
 
     assertEquals(nextTrack, party.getCurrentTrack());
   }
+
+  @Test
+  @SuppressWarnings("null")
+  void testConstructor_PositionSyncTaskUsesSynchronousRunTaskTimer() {
+    VibesInDevPlugin syncPlugin = mock(VibesInDevPlugin.class);
+    Server syncServer = mock(Server.class);
+    org.bukkit.scheduler.BukkitScheduler syncScheduler =
+        mock(org.bukkit.scheduler.BukkitScheduler.class);
+    org.bukkit.configuration.file.FileConfiguration syncConfig =
+        mock(org.bukkit.configuration.file.FileConfiguration.class);
+
+    when(syncPlugin.getServer()).thenReturn(syncServer);
+    when(syncServer.getScheduler()).thenReturn(syncScheduler);
+    when(syncPlugin.getConfig()).thenReturn(syncConfig);
+    when(syncConfig.getInt("limits.requests-per-minute", 10)).thenReturn(10);
+    when(syncConfig.getBoolean("playback.synchronization.enabled", true)).thenReturn(true);
+    when(syncConfig.getLong("playback.synchronization.position-sync-interval-ms", 5000))
+        .thenReturn(2500L);
+
+    new MusicPlaybackManager(syncPlugin);
+
+    verify(syncScheduler).runTaskTimer(eq(syncPlugin), any(Runnable.class), eq(50L), eq(50L));
+    verify(syncScheduler, never())
+        .runTaskTimerAsynchronously(eq(syncPlugin), any(Runnable.class), eq(50L), eq(50L));
+    verify(syncScheduler).runTaskTimer(eq(syncPlugin), any(Runnable.class), eq(100L), eq(100L));
+  }
+
+  @Test
+  @SuppressWarnings("null")
+  void testCheckPreloadWatchdog_DeduplicatesAutoplayPredictionPerTrack() {
+    dev.redbeastsam.vibesindev.recommendation.RecommendationManager recManager =
+        mock(dev.redbeastsam.vibesindev.recommendation.RecommendationManager.class);
+    Track currentTrack = new Track("t1", "Song", "Artist", 120L, "u1");
+
+    when(plugin.recommendations()).thenReturn(recManager);
+    when(plugin.getConfig().getBoolean("playback.preload-next", true)).thenReturn(true);
+    doReturn(List.of(player)).when(server).getOnlinePlayers();
+    when(networkManager.isPlaying(player)).thenReturn(true);
+    when(networkManager.isPaused(player)).thenReturn(false);
+    when(queueManager.current(playerId)).thenReturn(currentTrack);
+    when(queueManager.peekNext(playerId, currentTrack, true)).thenReturn(null);
+    when(recManager.isAutoplayEnabled(playerId)).thenReturn(true);
+    when(recManager.getOrPredictNextRanked(playerId, currentTrack))
+        .thenReturn(CompletableFuture.completedFuture(List.of()));
+
+    playbackManager.checkPreloadWatchdog();
+    playbackManager.checkPreloadWatchdog();
+    playbackManager.checkPreloadWatchdog();
+
+    verify(recManager, times(1)).getOrPredictNextRanked(playerId, currentTrack);
+
+    // Stopping playback clears the predicted seed so a future track can predict again.
+    playbackManager.stop(player);
+    playbackManager.checkPreloadWatchdog();
+
+    verify(recManager, times(2)).getOrPredictNextRanked(playerId, currentTrack);
+  }
+
+  @Test
+  @SuppressWarnings("null")
+  void testCheckPreloadWatchdog_AppliesPartyThresholdAndSkipsPartyPlayersInSoloLoop() {
+    MusicPartyManager partyManager = mock(MusicPartyManager.class);
+    dev.redbeastsam.vibesindev.recommendation.RecommendationManager recManager =
+        mock(dev.redbeastsam.vibesindev.recommendation.RecommendationManager.class);
+    MusicParty party = new MusicParty(playerId, 100);
+    Track currentTrack = new Track("p1", "Party Song", "Artist", 200L, "u1");
+
+    when(plugin.parties()).thenReturn(partyManager);
+    when(plugin.recommendations()).thenReturn(recManager);
+    when(partyManager.getAllParties()).thenReturn(List.of(party));
+    when(partyManager.getPartyByPlayer(playerId)).thenReturn(party);
+    when(plugin.getConfig().getBoolean("playback.preload-next", true)).thenReturn(true);
+    when(plugin.getConfig().getInt("recommendations.preload-threshold-pct", 15)).thenReturn(15);
+    doReturn(List.of(player)).when(server).getOnlinePlayers();
+    when(server.getPlayer(playerId)).thenReturn(player);
+    when(player.isOnline()).thenReturn(true);
+    when(networkManager.isSupported(player)).thenReturn(true);
+
+    Path fakeAudio = Path.of("p1.ogg");
+    when(cache.hasAudio("p1")).thenReturn(true);
+    when(cache.audio("p1")).thenReturn(fakeAudio);
+    when(networkManager.stream(player, currentTrack, fakeAudio)).thenReturn(true);
+    org.bukkit.scheduler.BukkitScheduler scheduler = server.getScheduler();
+    doAnswer(
+            inv -> {
+              Runnable task = inv.getArgument(1);
+              task.run();
+              return null;
+            })
+        .when(scheduler)
+        .runTask(eq(plugin), any(Runnable.class));
+
+    playbackManager.playParty(player, currentTrack);
+    PlaybackSession session = playbackManager.getSession(party.getPartyId());
+    assertNotNull(session);
+
+    // Early in the track (10s / 200s): party should not preload yet, and solo loop skips player.
+    session.seek(10_000L);
+    playbackManager.checkPreloadWatchdog();
+    verify(recManager, never()).getOrPredictNextRanked(any(), any());
+    verify(recManager, never()).isAutoplayEnabled(playerId);
+
+    // Within remaining threshold (175s / 200s): party predicts once across repeated ticks.
+    when(recManager.isPartyAutoplayEnabled(party.getPartyId())).thenReturn(true);
+    when(recManager.getOrPredictNextRanked(playerId, currentTrack))
+        .thenReturn(CompletableFuture.completedFuture(List.of()));
+    session.seek(175_000L);
+    playbackManager.checkPreloadWatchdog();
+    playbackManager.checkPreloadWatchdog();
+
+    verify(recManager, times(1)).getOrPredictNextRanked(playerId, currentTrack);
+    verify(recManager, never()).isAutoplayEnabled(playerId);
+  }
 }

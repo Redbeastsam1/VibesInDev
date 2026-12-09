@@ -9,6 +9,11 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -161,5 +166,55 @@ public class SqliteConnectionPoolTest {
     assertTrue(inFlight.isClosed());
     assertTrue(inFlightPhysical.isClosed());
     assertEquals(0, pool.pooledCount());
+  }
+
+  @Test
+  void getConnectionThrowsAfterShutdown(@TempDir Path tempDir) throws Exception {
+    Class.forName("org.sqlite.JDBC");
+    SqliteConnectionPool pool = new SqliteConnectionPool(sqliteUrl(tempDir, "closed.db"));
+    try (Connection conn = pool.getConnection()) {
+      assertFalse(conn.isClosed());
+    }
+
+    pool.shutdown();
+    assertTrue(pool.isClosed());
+
+    SQLException ex = assertThrows(SQLException.class, pool::getConnection);
+    assertTrue(ex.getMessage().contains("closed"));
+  }
+
+  @Test
+  void respectsMaxPoolSizeUnderConcurrency(@TempDir Path tempDir) throws Exception {
+    Class.forName("org.sqlite.JDBC");
+    try (SqliteConnectionPool pool = new SqliteConnectionPool(sqliteUrl(tempDir, "concurrent.db"));
+        ExecutorService executor = Executors.newFixedThreadPool(12)) {
+      int threadCount = 12;
+      CountDownLatch startLatch = new CountDownLatch(1);
+      List<CompletableFuture<Void>> futures = new ArrayList<>(threadCount);
+      for (int i = 0; i < threadCount; i++) {
+        futures.add(
+            CompletableFuture.runAsync(
+                () -> {
+                  try {
+                    startLatch.await();
+                    for (int iter = 0; iter < 10; iter++) {
+                      try (Connection conn = pool.getConnection();
+                          Statement stmt = conn.createStatement()) {
+                        stmt.execute("SELECT 1");
+                      }
+                    }
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+                },
+                executor));
+      }
+
+      startLatch.countDown();
+      CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0])).get(10, TimeUnit.SECONDS);
+      assertTrue(
+          pool.pooledCount() <= SqliteConnectionPool.MAX_POOL_SIZE,
+          "Pooled count exceeded MAX_POOL_SIZE: " + pool.pooledCount());
+    }
   }
 }

@@ -8,15 +8,23 @@ import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.network.MusicNetworkManager;
 import dev.redbeastsam.vibesindev.spotify.SpotifyClient;
+import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -243,6 +251,14 @@ public class ProfileConfigWiringTest {
 
     manager.onPlayerQuit(playerUuid);
 
+    // autoplayStates evicted immediately -> falls back to network.getAutoplay(playerUuid) == true
+    assertTrue(manager.isAutoplayEnabled(playerUuid));
+    // tasteProfiles evicted immediately -> getOrCreateProfile returns a fresh instance
+    PlayerTasteProfile secondProfile = manager.getOrCreateProfile(playerUuid);
+    assertNotSame(firstProfile, secondProfile);
+
+    // Async quit save completes without blocking the caller thread
+    manager.awaitPendingSaves(2, TimeUnit.SECONDS);
     verify(cache, times(1))
         .saveTasteProfile(
             eq(playerUuid),
@@ -254,11 +270,193 @@ public class ProfileConfigWiringTest {
             anyString(),
             anyString(),
             anyDouble());
+  }
 
-    // autoplayStates evicted -> falls back to network.getAutoplay(playerUuid) == true
-    assertTrue(manager.isAutoplayEnabled(playerUuid));
-    // tasteProfiles evicted -> getOrCreateProfile returns a fresh instance
-    PlayerTasteProfile secondProfile = manager.getOrCreateProfile(playerUuid);
-    assertNotSame(firstProfile, secondProfile);
+  @Test
+  @DisplayName(
+      "GenreResolver getMemoryCachedGenres is non-blocking and expired positive SQLite entries do"
+          + " not ping-pong")
+  void testGenreResolverMemoryCacheAndExpiredPositiveSqlite() {
+    VibesInDevPlugin plugin = mock(VibesInDevPlugin.class);
+    TrackCache cache = mock(TrackCache.class);
+    when(plugin.cache()).thenReturn(cache);
+
+    long expiredTs = System.currentTimeMillis() - (31L * 24 * 3600_000L);
+    when(cache.getCachedArtistGenres("daft punk"))
+        .thenReturn(
+            new TrackCache.CachedArtistGenres(
+                List.of("french house", "electronic"), "SPOTIFY", expiredTs));
+
+    long freshTs = System.currentTimeMillis() - 1_000L;
+    when(cache.getCachedArtistGenres("kavinsky"))
+        .thenReturn(
+            new TrackCache.CachedArtistGenres(List.of("synthwave"), "SPOTIFY", freshTs));
+
+    GenreResolver resolver = new GenreResolver(plugin);
+
+    // Memory-only lookup must never touch SQLite
+    assertTrue(resolver.getMemoryCachedGenres("Daft Punk").isEmpty());
+    assertTrue(resolver.getMemoryCachedGenres("Kavinsky").isEmpty());
+    verifyNoInteractions(cache);
+
+    // Expired positive SQLite entry must return empty and NOT be inserted into memoryCache
+    assertTrue(resolver.getCachedGenres("Daft Punk").isEmpty());
+    assertTrue(resolver.getMemoryCachedGenres("Daft Punk").isEmpty());
+    verify(cache, times(1)).getCachedArtistGenres("daft punk");
+
+    // Fresh positive SQLite entry populates memoryCache for subsequent memory-only reads
+    assertEquals(List.of("synthwave"), resolver.getCachedGenres("Kavinsky"));
+    assertEquals(List.of("synthwave"), resolver.getMemoryCachedGenres("Kavinsky"));
+    verify(cache, times(1)).getCachedArtistGenres("kavinsky");
+  }
+
+  @Test
+  @DisplayName("GenreResolver and ArtistLineageEnricher shutdown close HttpClient safely")
+  void testShutdownClosesHttpClientsSafely() {
+    HttpClient genreClient = mock(HttpClient.class);
+    doThrow(new RuntimeException("close error")).when(genreClient).close();
+    GenreResolver resolver = new GenreResolver(null, genreClient, null);
+    assertDoesNotThrow(resolver::shutdown);
+    verify(genreClient, times(1)).close();
+
+    HttpClient enricherClient = mock(HttpClient.class);
+    doThrow(new RuntimeException("close error")).when(enricherClient).close();
+    ArtistLineageEnricher enricher = new ArtistLineageEnricher(null, enricherClient, null);
+    assertDoesNotThrow(enricher::shutdown);
+    verify(enricherClient, times(1)).close();
+  }
+
+  @Test
+  @DisplayName(
+      "RecommendationManager preserves canonical profile across concurrent pre-login and"
+          + " getOrCreateProfile")
+  void testCanonicalProfilePreservedAcrossConcurrentHydration() throws Exception {
+    UUID playerUuid = UUID.randomUUID();
+    VibesInDevPlugin plugin = mock(VibesInDevPlugin.class);
+    TrackCache cache = mock(TrackCache.class);
+    YamlConfiguration config = new YamlConfiguration();
+    when(plugin.getConfig()).thenReturn(config);
+    when(plugin.cache()).thenReturn(cache);
+
+    CountDownLatch hydrationEntered = new CountDownLatch(1);
+    CountDownLatch allowHydrationFinish = new CountDownLatch(1);
+
+    when(cache.loadTasteProfile(playerUuid))
+        .thenAnswer(
+            inv -> {
+              hydrationEntered.countDown();
+              allowHydrationFinish.await(2, TimeUnit.SECONDS);
+              return null;
+            });
+    when(cache.getRecentFatigueHistory(playerUuid, 50, 45 * 60_000L))
+        .thenReturn(Collections.emptyList());
+    when(cache.getTopArtistsForPlayer(playerUuid, 50)).thenReturn(Map.of("daft punk", 12));
+
+    RecommendationManager manager = new RecommendationManager(plugin);
+
+    AsyncPlayerPreLoginEvent preLoginEvent = mock(AsyncPlayerPreLoginEvent.class);
+    when(preLoginEvent.getLoginResult()).thenReturn(AsyncPlayerPreLoginEvent.Result.ALLOWED);
+    when(preLoginEvent.getUniqueId()).thenReturn(playerUuid);
+
+    manager.onPlayerPreLogin(preLoginEvent);
+    assertTrue(hydrationEntered.await(2, TimeUnit.SECONDS));
+
+    // Concurrent main-thread access + sync disk load must share the canonical instance & hydration
+    PlayerTasteProfile mainProfile = manager.getOrCreateProfile(playerUuid);
+    CompletableFuture<PlayerTasteProfile> syncLoadFuture =
+        CompletableFuture.supplyAsync(() -> manager.loadProfileFromDiskSync(playerUuid));
+
+    allowHydrationFinish.countDown();
+
+    PlayerTasteProfile diskProfile = syncLoadFuture.get(2, TimeUnit.SECONDS);
+    PlayerTasteProfile asyncProfile = manager.loadProfileAsync(playerUuid).get(2, TimeUnit.SECONDS);
+
+    assertSame(mainProfile, diskProfile);
+    assertSame(mainProfile, asyncProfile);
+    verify(cache, times(1)).loadTasteProfile(playerUuid);
+    assertTrue(mainProfile.getArtistAffinity("daft punk") > 0.20);
+    assertEquals(
+        0L,
+        mainProfile.getLastSyncTimestamp(),
+        "Play-history bootstrap must not overwrite lastSyncTimestamp");
+  }
+
+  @Test
+  @DisplayName("RecommendationManager serializes per-player SQLite saves in strict FIFO order")
+  void testSerializedPerPlayerSavesAndShutdownDrain() throws Exception {
+    UUID playerUuid = UUID.randomUUID();
+    VibesInDevPlugin plugin = mock(VibesInDevPlugin.class);
+    TrackCache cache = mock(TrackCache.class);
+    YamlConfiguration config = new YamlConfiguration();
+    when(plugin.getConfig()).thenReturn(config);
+    when(plugin.cache()).thenReturn(cache);
+
+    AtomicInteger activeSaves = new AtomicInteger(0);
+    AtomicInteger maxConcurrentSaves = new AtomicInteger(0);
+    AtomicInteger saveCallIndex = new AtomicInteger(0);
+    List<String> savedAffinitiesOrder = Collections.synchronizedList(new ArrayList<>());
+
+    CountDownLatch firstSaveEntered = new CountDownLatch(1);
+    CountDownLatch allowFirstSave = new CountDownLatch(1);
+    CountDownLatch secondSaveEntered = new CountDownLatch(1);
+    CountDownLatch allowSecondSave = new CountDownLatch(1);
+
+    doAnswer(
+            inv -> {
+              int current = activeSaves.incrementAndGet();
+              maxConcurrentSaves.accumulateAndGet(current, Math::max);
+              try {
+                int callNum = saveCallIndex.incrementAndGet();
+                String affinitiesJson = inv.getArgument(1, String.class);
+                savedAffinitiesOrder.add(affinitiesJson);
+                if (callNum == 1) {
+                  firstSaveEntered.countDown();
+                  allowFirstSave.await(2, TimeUnit.SECONDS);
+                } else if (callNum == 2) {
+                  secondSaveEntered.countDown();
+                  allowSecondSave.await(2, TimeUnit.SECONDS);
+                }
+              } finally {
+                activeSaves.decrementAndGet();
+              }
+              return null;
+            })
+        .when(cache)
+        .saveTasteProfile(
+            eq(playerUuid),
+            anyString(),
+            anyString(),
+            anyString(),
+            anyString(),
+            anyLong(),
+            anyString(),
+            anyString(),
+            anyDouble());
+
+    RecommendationManager manager = new RecommendationManager(plugin);
+    PlayerTasteProfile profile = manager.getOrCreateProfile(playerUuid);
+
+    profile.recordLike(makeTrack("t1", "Song 1", "ArtistAlpha"));
+    manager.saveProfile(playerUuid);
+    assertTrue(firstSaveEntered.await(2, TimeUnit.SECONDS));
+
+    profile.recordLike(makeTrack("t2", "Song 2", "ArtistBeta"));
+    manager.saveProfile(playerUuid);
+    allowFirstSave.countDown();
+
+    assertTrue(secondSaveEntered.await(2, TimeUnit.SECONDS));
+    profile.recordLike(makeTrack("t3", "Song 3", "ArtistGamma"));
+    manager.onPlayerQuit(playerUuid);
+    allowSecondSave.countDown();
+
+    manager.shutdown();
+
+    assertEquals(1, maxConcurrentSaves.get(), "Per-player saves must never execute concurrently");
+    assertEquals(3, savedAffinitiesOrder.size());
+    assertTrue(savedAffinitiesOrder.get(0).contains("artistalpha"));
+    assertFalse(savedAffinitiesOrder.get(0).contains("artistbeta"));
+    assertTrue(savedAffinitiesOrder.get(1).contains("artistbeta"));
+    assertFalse(savedAffinitiesOrder.get(1).contains("artistgamma"));
+    assertTrue(savedAffinitiesOrder.get(2).contains("artistgamma"));
   }
 }

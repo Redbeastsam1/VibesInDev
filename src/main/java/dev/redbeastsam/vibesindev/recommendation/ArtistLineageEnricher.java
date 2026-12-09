@@ -49,6 +49,15 @@ public class ArtistLineageEnricher {
     this.executor = executor != null ? executor : ForkJoinPool.commonPool();
   }
 
+  public void shutdown() {
+    if (httpClient != null) {
+      try {
+        httpClient.close();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
   public void setMusicBrainzOverride(
       Function<String, CompletableFuture<List<TrackCache.ArtistRelation>>> override) {
     this.musicBrainzOverride = override;

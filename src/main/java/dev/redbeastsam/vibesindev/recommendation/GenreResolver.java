@@ -16,13 +16,16 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.Semaphore;
 import java.util.function.Function;
 
 /**
@@ -41,12 +44,18 @@ import java.util.function.Function;
 public class GenreResolver {
   private static final long NEGATIVE_CACHE_TTL_MS = 7L * 24 * 3600_000L; // 7 days
   private static final long POSITIVE_CACHE_TTL_MS = 30L * 24 * 3600_000L; // 30 days
+  private static final int MAX_MEMORY_CACHE = 5000;
+  private static final int MAX_CONCURRENT_WARMS = 8;
 
   public record GenreEntry(List<String> genres, String source, long fetchedAt) {}
 
   private final VibesInDevPlugin plugin;
   private final Map<String, GenreEntry> memoryCache = new ConcurrentHashMap<>();
+  private final Object cacheEvictionLock = new Object();
   private final Map<String, CompletableFuture<List<String>>> inFlight = new ConcurrentHashMap<>();
+  private final Semaphore warmPermits = new Semaphore(MAX_CONCURRENT_WARMS);
+  private final ConcurrentLinkedQueue<String> warmQueue = new ConcurrentLinkedQueue<>();
+  private final Set<String> queuedWarms = ConcurrentHashMap.newKeySet();
   private final HttpClient httpClient;
   private final ExecutorService executor;
 
@@ -75,6 +84,56 @@ public class GenreResolver {
     this.lastFmLookupOverride = override;
   }
 
+  private static boolean isExpired(GenreEntry entry, long now) {
+    if (entry == null) return true;
+    if (entry.genres().isEmpty()) {
+      return (now - entry.fetchedAt()) > NEGATIVE_CACHE_TTL_MS;
+    }
+    return (now - entry.fetchedAt()) > POSITIVE_CACHE_TTL_MS;
+  }
+
+  private GenreEntry lookupMemoryEntry(String norm, long now) {
+    GenreEntry mem = memoryCache.get(norm);
+    if (mem != null && isExpired(mem, now)) {
+      memoryCache.remove(norm, mem);
+      return null;
+    }
+    return mem;
+  }
+
+  private void putInMemoryCache(String norm, GenreEntry entry) {
+    if (memoryCache.size() >= MAX_MEMORY_CACHE && !memoryCache.containsKey(norm)) {
+      synchronized (cacheEvictionLock) {
+        if (memoryCache.size() >= MAX_MEMORY_CACHE) {
+          long now = System.currentTimeMillis();
+          memoryCache.entrySet().removeIf(e -> isExpired(e.getValue(), now));
+          if (memoryCache.size() >= MAX_MEMORY_CACHE) {
+            int toRemove =
+                Math.max(1, memoryCache.size() - MAX_MEMORY_CACHE + (MAX_MEMORY_CACHE / 10));
+            List<Map.Entry<String, GenreEntry>> entries = new ArrayList<>(memoryCache.entrySet());
+            entries.sort(Comparator.comparingLong(e -> e.getValue().fetchedAt()));
+            for (int i = 0; i < Math.min(toRemove, entries.size()); i++) {
+              memoryCache.remove(entries.get(i).getKey(), entries.get(i).getValue());
+            }
+          }
+        }
+      }
+    }
+    memoryCache.put(norm, entry);
+  }
+
+  /**
+   * Synchronous non-blocking read of in-memory cached genres for an artist. Never queries SQLite.
+   */
+  public List<String> getMemoryCachedGenres(String artist) {
+    if (artist == null || artist.isBlank()) return Collections.emptyList();
+    String norm = ArtistNames.normalize(artist);
+    if (norm.isEmpty()) return Collections.emptyList();
+
+    GenreEntry mem = lookupMemoryEntry(norm, System.currentTimeMillis());
+    return (mem != null) ? mem.genres() : Collections.emptyList();
+  }
+
   /**
    * Synchronous non-blocking read of cached genres for an artist (in-memory or SQLite). Returns an
    * unmodifiable list of genres, or an empty list if not yet cached or negative-cached.
@@ -86,16 +145,10 @@ public class GenreResolver {
 
     long now = System.currentTimeMillis();
 
-    // 1. Check in-memory cache
-    GenreEntry mem = memoryCache.get(norm);
+    // 1. Check in-memory cache (including valid negative-cache entries)
+    GenreEntry mem = lookupMemoryEntry(norm, now);
     if (mem != null) {
-      if (mem.genres().isEmpty() && (now - mem.fetchedAt()) > NEGATIVE_CACHE_TTL_MS) {
-        memoryCache.remove(norm);
-      } else if (!mem.genres().isEmpty() && (now - mem.fetchedAt()) > POSITIVE_CACHE_TTL_MS) {
-        memoryCache.remove(norm);
-      } else {
-        return mem.genres();
-      }
+      return mem.genres();
     }
 
     // 2. Check local SQLite cache
@@ -106,9 +159,13 @@ public class GenreResolver {
           // Expired negative cache
           return Collections.emptyList();
         }
-        memoryCache.put(
-            norm, new GenreEntry(dbEntry.genres(), dbEntry.source(), dbEntry.fetchedAt()));
-        return dbEntry.genres();
+        if (!dbEntry.genres().isEmpty() && (now - dbEntry.fetchedAt()) > POSITIVE_CACHE_TTL_MS) {
+          // Expired positive cache — do not re-populate memoryCache
+          return Collections.emptyList();
+        }
+        List<String> unmodifiable = Collections.unmodifiableList(new ArrayList<>(dbEntry.genres()));
+        putInMemoryCache(norm, new GenreEntry(unmodifiable, dbEntry.source(), dbEntry.fetchedAt()));
+        return unmodifiable;
       }
     }
 
@@ -339,35 +396,81 @@ public class GenreResolver {
   public void saveAndCache(String artistNorm, List<String> genres, String source) {
     long now = System.currentTimeMillis();
     List<String> unmodifiable = Collections.unmodifiableList(new ArrayList<>(genres));
-    memoryCache.put(artistNorm, new GenreEntry(unmodifiable, source, now));
+    putInMemoryCache(artistNorm, new GenreEntry(unmodifiable, source, now));
     if (plugin != null && plugin.cache() != null) {
       plugin.cache().saveArtistGenres(artistNorm, unmodifiable, source);
     }
   }
 
   /**
-   * Warms micro-genres for candidates asynchronously in the background. Prevents synchronous cache
-   * misses during subsequent scoring passes.
+   * Warms micro-genres for candidates asynchronously in the background with bounded concurrency.
+   * Prevents synchronous cache misses during subsequent scoring passes.
    */
   public void warmCandidateGenres(List<String> artists) {
     if (artists == null || artists.isEmpty()) return;
-    Set<String> uniqueNorms = ConcurrentHashMap.newKeySet();
+    long now = System.currentTimeMillis();
+    boolean enqueued = false;
     for (String a : artists) {
       if (a == null || a.isBlank()) continue;
       String norm = ArtistNames.normalize(a);
-      if (!norm.isEmpty() && !memoryCache.containsKey(norm)) {
-        uniqueNorms.add(norm);
+      if (!norm.isEmpty()
+          && lookupMemoryEntry(norm, now) == null
+          && !inFlight.containsKey(norm)
+          && queuedWarms.add(norm)) {
+        warmQueue.offer(norm);
+        enqueued = true;
       }
     }
-    if (uniqueNorms.isEmpty()) return;
+    if (enqueued) {
+      drainWarmQueue();
+    }
+  }
 
-    for (String norm : uniqueNorms) {
-      genresFor(norm);
+  private void drainWarmQueue() {
+    while (warmPermits.tryAcquire()) {
+      String norm = warmQueue.poll();
+      if (norm == null) {
+        warmPermits.release();
+        if (warmQueue.isEmpty()) {
+          break;
+        }
+        continue;
+      }
+      queuedWarms.remove(norm);
+      CompletableFuture<List<String>> fut;
+      try {
+        fut = genresFor(norm);
+      } catch (Throwable t) {
+        warmPermits.release();
+        continue;
+      }
+      if (fut == null || fut.isDone()) {
+        warmPermits.release();
+        continue;
+      }
+      fut.whenComplete(
+          (res, ex) -> {
+            warmPermits.release();
+            drainWarmQueue();
+          });
     }
   }
 
   public void clearMemoryCache() {
     memoryCache.clear();
     inFlight.clear();
+    warmQueue.clear();
+    queuedWarms.clear();
+  }
+
+  public void shutdown() {
+    warmQueue.clear();
+    queuedWarms.clear();
+    if (httpClient != null) {
+      try {
+        httpClient.close();
+      } catch (Exception ignored) {
+      }
+    }
   }
 }

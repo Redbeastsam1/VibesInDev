@@ -159,6 +159,10 @@ public final class VibesInDevPlugin extends JavaPlugin {
       recommendations.shutdown();
     }
 
+    if (playlists != null) {
+      playlists.shutdown();
+    }
+
     if (cache != null) {
       cache.shutdown();
     }

@@ -7,8 +7,12 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public final class MusicQueueManager {
   private final VibesInDevPlugin plugin;
@@ -21,6 +25,17 @@ public final class MusicQueueManager {
   /** Tracks which players already had their history loaded from the DB this session. */
   private final java.util.Set<UUID> historyLoaded =
       java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+  private final ConcurrentHashMap<UUID, CompletableFuture<Void>> historyDbChains =
+      new ConcurrentHashMap<>();
+  private final ExecutorService historyDbExecutor =
+      Executors.newSingleThreadExecutor(
+          r -> {
+            Thread t = new Thread(r, "VibesInDev-HistoryDB");
+            t.setDaemon(true);
+            return t;
+          });
+  private volatile boolean shuttingDown = false;
 
   public MusicQueueManager(VibesInDevPlugin plugin) {
     this.plugin = plugin;
@@ -253,22 +268,17 @@ public final class MusicQueueManager {
       }
     }
 
-    // Persist to the SQLite database asynchronously.
-    var server = plugin.getServer();
-    if (server != null) {
-      final UUID playerCopy = player;
-      final Track trackCopy = track;
-      server
-          .getScheduler()
-          .runTaskAsynchronously(
-              plugin,
-              () -> {
-                var cache = plugin.cache();
-                if (cache != null) {
-                  cache.persistHistory(playerCopy, trackCopy);
-                }
-              });
-    }
+    // Persist to the SQLite database asynchronously, serialized per player.
+    final UUID playerCopy = player;
+    final Track trackCopy = track;
+    enqueueHistoryDbTask(
+        playerCopy,
+        () -> {
+          var cache = plugin.cache();
+          if (cache != null) {
+            cache.persistHistory(playerCopy, trackCopy);
+          }
+        });
   }
 
   public Track previous(UUID player) {
@@ -345,6 +355,16 @@ public final class MusicQueueManager {
     }
     if (!historyLoaded.add(player)) {
       return;
+    }
+
+    CompletableFuture<Void> pending = historyDbChains.get(player);
+    if (pending != null && !pending.isDone()) {
+      try {
+        pending.get(2, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (Exception ignored) {
+      }
     }
 
     List<Track> persisted = cache.loadHistory(player);
@@ -456,19 +476,15 @@ public final class MusicQueueManager {
       }
     }
     historyLoaded.remove(player);
-    var server = plugin.getServer();
-    if (server != null) {
-      server
-          .getScheduler()
-          .runTaskAsynchronously(
-              plugin,
-              () -> {
-                var cache = plugin.cache();
-                if (cache != null) {
-                  cache.clearPlayerHistory(player);
-                }
-              });
-    }
+    final UUID playerCopy = player;
+    enqueueHistoryDbTask(
+        playerCopy,
+        () -> {
+          var cache = plugin.cache();
+          if (cache != null) {
+            cache.clearPlayerHistory(playerCopy);
+          }
+        });
   }
 
   public void clear(UUID player) {
@@ -494,11 +510,77 @@ public final class MusicQueueManager {
   }
 
   public void shutdown() {
+    shuttingDown = true;
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    while (!historyDbChains.isEmpty()) {
+      List<CompletableFuture<Void>> active = new ArrayList<>();
+      for (CompletableFuture<Void> f : historyDbChains.values()) {
+        if (f != null && !f.isDone()) {
+          active.add(f);
+        }
+      }
+      if (active.isEmpty()) {
+        break;
+      }
+      long remainingNanos = deadlineNanos - System.nanoTime();
+      if (remainingNanos <= 0L) {
+        break;
+      }
+      try {
+        CompletableFuture.allOf(active.toArray(new CompletableFuture<?>[0]))
+            .get(remainingNanos, TimeUnit.NANOSECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      } catch (Exception ignored) {
+        break;
+      }
+    }
+    historyDbExecutor.shutdown();
+    try {
+      long remainingNanos =
+          Math.max(TimeUnit.MILLISECONDS.toNanos(100), deadlineNanos - System.nanoTime());
+      if (!historyDbExecutor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS)) {
+        historyDbExecutor.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      historyDbExecutor.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
+    historyDbChains.clear();
     queues.clear();
     history.clear();
     current.clear();
     shuffles.clear();
     repeatModes.clear();
     historyLoaded.clear();
+  }
+
+  private void enqueueHistoryDbTask(UUID player, Runnable task) {
+    if (player == null || shuttingDown) {
+      return;
+    }
+    CompletableFuture<Void> created =
+        historyDbChains.compute(
+            player,
+            (uuid, prev) -> {
+              CompletableFuture<Void> base =
+                  (prev != null) ? prev : CompletableFuture.completedFuture(null);
+              return base.handle((ignored, ex) -> null)
+                  .thenRunAsync(
+                      () -> {
+                        try {
+                          task.run();
+                        } catch (Throwable t) {
+                          if (plugin.getLogger() != null) {
+                            plugin
+                                .getLogger()
+                                .warning("History DB task failed: " + t.getMessage());
+                          }
+                        }
+                      },
+                      historyDbExecutor);
+            });
+    created.whenComplete((ignored, ex) -> historyDbChains.remove(player, created));
   }
 }

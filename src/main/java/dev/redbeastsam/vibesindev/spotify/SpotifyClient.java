@@ -35,12 +35,18 @@ public final class SpotifyClient {
   private final HttpClient http;
   private final SpotifyHttp spotifyHttp;
   private final String apiUrl;
+  private static final int MAX_KNOWN_ARTIST_IDS = 5000;
   private static final Map<String, String> KNOWN_ARTIST_IDS = new ConcurrentHashMap<>();
 
   public static void registerKnownArtist(String artistName, String artistId) {
     if (artistName != null && artistId != null && !artistName.isBlank() && !artistId.isBlank()) {
-      KNOWN_ARTIST_IDS.put(
-          dev.redbeastsam.vibesindev.recommendation.ArtistNames.normalize(artistName), artistId);
+      String normalized =
+          dev.redbeastsam.vibesindev.recommendation.ArtistNames.normalize(artistName);
+      if (!KNOWN_ARTIST_IDS.containsKey(normalized)
+          && KNOWN_ARTIST_IDS.size() >= MAX_KNOWN_ARTIST_IDS) {
+        KNOWN_ARTIST_IDS.clear();
+      }
+      KNOWN_ARTIST_IDS.put(normalized, artistId);
     }
   }
 
@@ -1018,13 +1024,27 @@ public final class SpotifyClient {
                               + " Spotify top artists and expanded related artist lineage for "
                               + player.getName()
                               + ".");
-                  player.sendMessage(
+                  String syncMessage =
                       ChatColor.GREEN
                           + "✔ "
                           + ChatColor.WHITE
                           + "Spotify taste profile synchronized ("
                           + st.size()
-                          + " recent favorite artists + band/solo lineage).");
+                          + " recent favorite artists + band/solo lineage).";
+                  Runnable sendSyncMessage =
+                      () -> {
+                        if (player.isOnline()) {
+                          player.sendMessage(syncMessage);
+                        }
+                      };
+                  org.bukkit.Server server = plugin.getServer();
+                  if (server != null
+                      && server.getScheduler() != null
+                      && !server.isPrimaryThread()) {
+                    server.getScheduler().runTask(plugin, sendSyncMessage);
+                  } else {
+                    sendSyncMessage.run();
+                  }
                 }
 
                 // Also sync familiar tracks (top tracks, saved tracks, recently played)

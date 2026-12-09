@@ -117,28 +117,41 @@ final class SpotifyCommandHandler {
           plugin
               .spotify()
               .exchangeCodeForPlayer(player, rawInput)
-              .thenAccept(msg -> player.sendMessage(ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg))
+              .thenAccept(
+                  msg ->
+                      runSync(
+                          player,
+                          () ->
+                              player.sendMessage(
+                                  ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg)))
               .exceptionally(
                   err -> {
-                    player.sendMessage(
-                        ChatColor.RED + "✖ Spotify authentication failed: " + err.getMessage());
-                    player.sendMessage(
-                        ChatColor.YELLOW
-                            + "💡 Hint: Minecraft chat truncates messages at 256 characters!");
-                    player.sendMessage(
-                        ChatColor.AQUA
-                            + "👉 Run "
-                            + ChatColor.WHITE
-                            + "/music spotify book"
-                            + ChatColor.AQUA
-                            + " to paste with a Book & Quill (no character limit)!");
-                    player.sendMessage(
-                        ChatColor.AQUA
-                            + "👉 Or run "
-                            + ChatColor.WHITE
-                            + "/music spotify code append <second_half>"
-                            + ChatColor.AQUA
-                            + " to append the rest!");
+                    runSync(
+                        player,
+                        () -> {
+                          player.sendMessage(
+                              ChatColor.RED
+                                  + "✖ Spotify authentication failed: "
+                                  + err.getMessage());
+                          player.sendMessage(
+                              ChatColor.YELLOW
+                                  + "💡 Hint: Minecraft chat truncates messages at 256"
+                                  + " characters!");
+                          player.sendMessage(
+                              ChatColor.AQUA
+                                  + "👉 Run "
+                                  + ChatColor.WHITE
+                                  + "/music spotify book"
+                                  + ChatColor.AQUA
+                                  + " to paste with a Book & Quill (no character limit)!");
+                          player.sendMessage(
+                              ChatColor.AQUA
+                                  + "👉 Or run "
+                                  + ChatColor.WHITE
+                                  + "/music spotify code append <second_half>"
+                                  + ChatColor.AQUA
+                                  + " to append the rest!");
+                        });
                     return null;
                   });
           return true;
@@ -194,5 +207,28 @@ final class SpotifyCommandHandler {
           return true;
         }
       }
+  }
+
+  private void runSync(Player player, Runnable task) {
+    if (plugin.getServer() == null || plugin.getServer().isPrimaryThread()) {
+      if (player.isOnline()) {
+        task.run();
+      }
+      return;
+    }
+    org.bukkit.scheduler.BukkitScheduler scheduler = plugin.getServer().getScheduler();
+    if (scheduler == null) {
+      if (player.isOnline()) {
+        task.run();
+      }
+      return;
+    }
+    scheduler.runTask(
+        plugin,
+        () -> {
+          if (player.isOnline()) {
+            task.run();
+          }
+        });
   }
 }

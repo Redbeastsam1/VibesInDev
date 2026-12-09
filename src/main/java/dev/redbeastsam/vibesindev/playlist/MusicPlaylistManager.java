@@ -14,7 +14,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
@@ -24,6 +28,16 @@ public final class MusicPlaylistManager {
 
   // UUID -> (playlistName lowercase -> CustomPlaylist)
   private final Map<UUID, Map<String, CustomPlaylist>> playlists = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<UUID, CompletableFuture<Void>> dbChains =
+      new ConcurrentHashMap<>();
+  private final ExecutorService dbExecutor =
+      Executors.newSingleThreadExecutor(
+          r -> {
+            Thread t = new Thread(r, "VibesInDev-PlaylistDB");
+            t.setDaemon(true);
+            return t;
+          });
+  private volatile boolean shuttingDown = false;
 
   public record CustomPlaylist(String name, long createdAt, List<Track> tracks) {}
 
@@ -146,19 +160,33 @@ public final class MusicPlaylistManager {
           ConfigurationSection plSec = userSec.getConfigurationSection(plKey);
           if (plSec == null) continue;
 
-          String name = plSec.getString("name", plKey);
+          String name = plSec.getString("name");
+          if (name == null || name.isBlank()) {
+            name = plKey;
+          }
           long createdAt = plSec.getLong("created-at", System.currentTimeMillis());
           List<Track> tracks = new ArrayList<>();
 
           List<Map<?, ?>> trackList = plSec.getMapList("tracks");
           for (Map<?, ?> map : trackList) {
-            String id = String.valueOf(map.get("id"));
-            String title = String.valueOf(map.get("title"));
-            String artist = String.valueOf(map.get("artist"));
+            if (map == null) {
+              continue;
+            }
+            String id = extractOptionalString(map, "id");
+            if (id == null) {
+              continue;
+            }
+            String title = extractOptionalString(map, "title");
+            if (title == null) {
+              title = "Unknown Title";
+            }
+            String artist = extractOptionalString(map, "artist");
+            if (artist == null) {
+              artist = "Unknown Artist";
+            }
             Object durObj = map.get("duration");
-            long duration = (durObj instanceof Number num) ? num.longValue() : 0L;
-            Object urlObj = map.get("url");
-            String url = urlObj != null ? String.valueOf(urlObj) : null;
+            long duration = (durObj instanceof Number num) ? Math.max(0L, num.longValue()) : 0L;
+            String url = extractOptionalString(map, "url");
             tracks.add(new Track(id, title, artist, duration, url));
           }
 
@@ -215,25 +243,27 @@ public final class MusicPlaylistManager {
           del.executeUpdate();
         }
 
-        try (PreparedStatement ins =
-            conn.prepareStatement(
-                "INSERT INTO playlist_tracks "
-                    + "(player_uuid, playlist_key, position, track_id, title, artist, duration, source_url) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
-          List<Track> tracks = playlist.tracks();
-          for (int i = 0; i < tracks.size(); i++) {
-            Track t = tracks.get(i);
-            ins.setString(1, player.toString());
-            ins.setString(2, key);
-            ins.setInt(3, i);
-            ins.setString(4, t.id());
-            ins.setString(5, t.title());
-            ins.setString(6, t.artist());
-            ins.setLong(7, t.durationSeconds());
-            ins.setString(8, t.sourceUrl());
-            ins.addBatch();
+        List<Track> tracks = playlist.tracks();
+        if (!tracks.isEmpty()) {
+          try (PreparedStatement ins =
+              conn.prepareStatement(
+                  "INSERT INTO playlist_tracks "
+                      + "(player_uuid, playlist_key, position, track_id, title, artist, duration, source_url) "
+                      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+            for (int i = 0; i < tracks.size(); i++) {
+              Track t = tracks.get(i);
+              ins.setString(1, player.toString());
+              ins.setString(2, key);
+              ins.setInt(3, i);
+              ins.setString(4, t.id());
+              ins.setString(5, t.title());
+              ins.setString(6, t.artist());
+              ins.setLong(7, t.durationSeconds());
+              ins.setString(8, t.sourceUrl());
+              ins.addBatch();
+            }
+            ins.executeBatch();
           }
-          ins.executeBatch();
         }
 
         conn.commit();
@@ -288,10 +318,7 @@ public final class MusicPlaylistManager {
         plugin.recommendations().recordPlaylistAdd(player, t);
       }
     }
-    plugin
-        .getServer()
-        .getScheduler()
-        .runTaskAsynchronously(plugin, () -> upsertPlaylistInDb(player, key, pl));
+    enqueueDbTask(player, () -> upsertPlaylistInDb(player, key, pl));
     return true;
   }
 
@@ -329,10 +356,7 @@ public final class MusicPlaylistManager {
     String key = name.toLowerCase(Locale.ROOT).trim();
     CustomPlaylist removed = userMap.remove(key);
     if (removed != null) {
-      plugin
-          .getServer()
-          .getScheduler()
-          .runTaskAsynchronously(plugin, () -> deletePlaylistInDb(player, key));
+      enqueueDbTask(player, () -> deletePlaylistInDb(player, key));
       return true;
     }
     return false;
@@ -351,5 +375,86 @@ public final class MusicPlaylistManager {
     } else {
       return String.format("%02d:%02d", m, s);
     }
+  }
+
+  public void shutdown() {
+    shuttingDown = true;
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    while (!dbChains.isEmpty()) {
+      List<CompletableFuture<Void>> active = new ArrayList<>();
+      for (CompletableFuture<Void> f : dbChains.values()) {
+        if (f != null && !f.isDone()) {
+          active.add(f);
+        }
+      }
+      if (active.isEmpty()) {
+        break;
+      }
+      long remainingNanos = deadlineNanos - System.nanoTime();
+      if (remainingNanos <= 0L) {
+        break;
+      }
+      try {
+        CompletableFuture.allOf(active.toArray(new CompletableFuture<?>[0]))
+            .get(remainingNanos, TimeUnit.NANOSECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      } catch (Exception ignored) {
+        break;
+      }
+    }
+    dbExecutor.shutdown();
+    try {
+      long remainingNanos =
+          Math.max(TimeUnit.MILLISECONDS.toNanos(100), deadlineNanos - System.nanoTime());
+      if (!dbExecutor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS)) {
+        dbExecutor.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      dbExecutor.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
+    dbChains.clear();
+  }
+
+  private void enqueueDbTask(UUID player, Runnable task) {
+    if (player == null || shuttingDown) {
+      return;
+    }
+    CompletableFuture<Void> created =
+        dbChains.compute(
+            player,
+            (uuid, prev) -> {
+              CompletableFuture<Void> base =
+                  (prev != null) ? prev : CompletableFuture.completedFuture(null);
+              return base.handle((ignored, ex) -> null)
+                  .thenRunAsync(
+                      () -> {
+                        try {
+                          task.run();
+                        } catch (Throwable t) {
+                          if (plugin.getLogger() != null) {
+                            plugin
+                                .getLogger()
+                                .warning("Playlist DB task failed: " + t.getMessage());
+                          }
+                        }
+                      },
+                      dbExecutor);
+            });
+    created.whenComplete((ignored, ex) -> dbChains.remove(player, created));
+  }
+
+  private static String extractOptionalString(Map<?, ?> map, String key) {
+    if (map == null || key == null) {
+      return null;
+    }
+    Object val = map.get(key);
+    if (val == null) {
+      return null;
+    }
+    String str = val.toString().trim();
+    return str.isEmpty() ? null : str;
   }
 }

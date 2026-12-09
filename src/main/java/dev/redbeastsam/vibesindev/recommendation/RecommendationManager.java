@@ -47,6 +47,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   private final MinecraftContextSampler contextSampler;
   private java.time.Clock clock;
   private final Map<UUID, Long> lastFamiliarSyncAt = new ConcurrentHashMap<>();
+  private static final int MAX_ENRICHED_ARTISTS = 5000;
+  private final Set<String> enrichedArtists = ConcurrentHashMap.newKeySet();
 
   public RecommendationManager(VibesInDevPlugin plugin) {
     this(plugin, null, java.time.Clock.systemUTC());
@@ -418,6 +420,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
         getOrCreateSessionContext(party.getPartyId())
             .recordCompletedTrack(track, cachedGenres, 0, null);
       }
+
+      triggerArtistEnrichmentAsync(track.artist());
     }
 
     // Task 5.3: Adaptive exploration tuning
@@ -460,7 +464,25 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   public void recordLike(UUID playerUuid, Track track) {
     if (playerUuid == null || track == null) return;
     getOrCreateProfile(playerUuid).recordLike(track);
+    triggerArtistEnrichmentAsync(track.artist());
     saveProfile(playerUuid);
+  }
+
+  private void triggerArtistEnrichmentAsync(String artist) {
+    if (enricher == null || artist == null || artist.isBlank()) {
+      return;
+    }
+    String norm = ArtistNames.normalize(artist);
+    if (norm.isEmpty()) {
+      return;
+    }
+    if (enrichedArtists.size() >= MAX_ENRICHED_ARTISTS) {
+      enrichedArtists.clear();
+    }
+    if (!enrichedArtists.add(norm)) {
+      return;
+    }
+    CompletableFuture.runAsync(() -> enricher.enrichArtist(artist));
   }
 
   public void recordDislike(UUID playerUuid, Track track) {

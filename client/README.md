@@ -20,7 +20,7 @@ The official Fabric client companion mod for **VibesInDev** servers.
 ## Installation
 
 1. Install [Fabric Loader](https://fabricmc.net/) for Minecraft `26.3`.
-2. Place `fabric-api.jar` and `vibesindev-1.0.2.jar` (or `VibesInDev-Client-Fabric-1.0.2.jar` from GitHub Releases) into your `.minecraft/mods` directory.
+2. Place `fabric-api.jar` and `vibesindev-1.0.3.jar` (or `VibesInDev-Client-Fabric-1.0.3.jar` from GitHub Releases) into your `.minecraft/mods` directory.
 3. Join any Minecraft server running the companion VibesInDev plugin.
 
 ## In-Game Controls & Commands

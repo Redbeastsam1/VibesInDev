@@ -459,4 +459,42 @@ public class ProfileConfigWiringTest {
     assertFalse(savedAffinitiesOrder.get(1).contains("artistgamma"));
     assertTrue(savedAffinitiesOrder.get(2).contains("artistgamma"));
   }
+
+  @Test
+  @DisplayName("Track completion and like trigger asynchronous artist lineage enrichment once per artist")
+  void testCompletionTriggersAsyncArtistLineageEnrichmentDeduplicated() throws Exception {
+    UUID playerUuid = UUID.randomUUID();
+    VibesInDevPlugin plugin = mock(VibesInDevPlugin.class);
+    TrackCache cache = mock(TrackCache.class);
+    YamlConfiguration config = new YamlConfiguration();
+    config.set("recommendations.external.lastfm-api-key", "test-key");
+
+    when(plugin.getConfig()).thenReturn(config);
+    when(plugin.cache()).thenReturn(cache);
+
+    RecommendationManager manager = new RecommendationManager(plugin);
+    CountDownLatch called = new CountDownLatch(1);
+    java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger(0);
+    manager
+        .enricher()
+        .setLastFmOverride(
+            norm -> {
+              calls.incrementAndGet();
+              called.countDown();
+              return CompletableFuture.completedFuture(List.of());
+            });
+
+    Track t1 = makeTrack("e1", "Track 1", "Daft Punk");
+    Track t2 = makeTrack("e2", "Track 2", "daft punk");
+
+    manager.recordOutcome(
+        playerUuid, t1, 180_000L, 180_000L, RecommendationManager.Outcome.COMPLETED);
+    assertTrue(called.await(2, TimeUnit.SECONDS));
+
+    // Repeating for same normalized artist does not trigger duplicate external lookup
+    manager.recordLike(playerUuid, t2);
+    Thread.sleep(50L);
+    assertEquals(1, calls.get());
+    manager.shutdown();
+  }
 }

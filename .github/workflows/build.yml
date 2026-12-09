@@ -48,7 +48,16 @@ jobs:
         working-directory: ./client
         run: |
           chmod +x ./gradlew
-          ./gradlew build
+          for attempt in 1 2 3; do
+            if ./gradlew build --max-workers=2 --no-parallel -Dorg.gradle.internal.http.maxConnections=2; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Gradle build failed (attempt $attempt), retrying in 15s..."
+            sleep 15
+          done
           for f in build/libs/vibesindev-*.jar; do
             if [[ "$f" != *-sources.jar ]]; then
               cp "$f" "${f/vibesindev-/VibesInDev-Client-Fabric-}"

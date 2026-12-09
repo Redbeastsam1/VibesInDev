@@ -706,47 +706,41 @@ public final class RecommendationEngine {
   /** Stream A: Local catalog + Spotify (if available) & Stream B: Spotify micro-genre search. */
   CompletableFuture<List<RecommendationCandidate>> fetchSpotifyCandidates(
       Track seed, PlayerTasteProfile profile) {
-    List<RecommendationCandidate> list = new CopyOnWriteArrayList<>();
-    List<CompletableFuture<Void>> asyncFutures = new ArrayList<>();
+    CompletableFuture<List<RecommendationCandidate>> localFuture =
+        CompletableFuture.completedFuture(Collections.emptyList());
+    CompletableFuture<List<RecommendationCandidate>> spotifyTopFuture =
+        CompletableFuture.completedFuture(Collections.emptyList());
+    List<CompletableFuture<List<RecommendationCandidate>>> genreFutures = new ArrayList<>();
 
-    // Stream A: Local catalog same-artist tracks (off caller thread)
+    // Stream A (1): Local catalog same-artist tracks (off caller thread)
     if (plugin != null && plugin.cache() != null && seed != null && seed.artist() != null) {
-      asyncFutures.add(
-          CompletableFuture.runAsync(
+      localFuture =
+          CompletableFuture.supplyAsync(
                   () -> {
+                    List<RecommendationCandidate> local = new ArrayList<>();
                     List<Track> sameArtistTracks =
                         plugin.cache().getTracksByArtist(seed.artist(), 3);
                     if (sameArtistTracks != null) {
                       for (Track t : sameArtistTracks) {
                         if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
-                          synchronized (list) {
-                            boolean exists = false;
-                            for (RecommendationCandidate c : list) {
-                              if (c.track() != null
-                                  && RecordingIdentity.sameRecording(c.track(), t)) {
-                                exists = true;
-                                break;
-                              }
-                            }
-                            if (!exists) {
-                              list.add(
-                                  new RecommendationCandidate(
-                                      t,
-                                      0.0,
-                                      RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
-                                      "local catalog + Spotify (if available): " + seed.artist(),
-                                      plugin.cache().hasAudio(t.id())));
-                            }
-                          }
+                          addUniqueStreamACandidate(
+                              local,
+                              new RecommendationCandidate(
+                                  t,
+                                  0.0,
+                                  RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
+                                  "local catalog + Spotify (if available): " + seed.artist(),
+                                  plugin.cache().hasAudio(t.id())));
                         }
                       }
                     }
+                    return local;
                   },
                   providerExecutor)
-              .exceptionally(err -> null));
+              .exceptionally(err -> Collections.emptyList());
     }
 
-    // Stream A: Spotify artist top tracks if seed artist Spotify ID is known and feature is
+    // Stream A (2): Spotify artist top tracks if seed artist Spotify ID is known and feature is
     // available
     if (seed != null
         && seed.artist() != null
@@ -756,39 +750,30 @@ public final class RecommendationEngine {
       String artistId = plugin.spotify().getKnownArtistId(seed.artist());
       if (artistId != null
           && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.ARTIST_TOP_TRACKS)) {
-        asyncFutures.add(
+        spotifyTopFuture =
             plugin
                 .spotify()
                 .getArtistTopTracks(artistId)
-                .thenAccept(
+                .thenApply(
                     topTracks -> {
+                      List<RecommendationCandidate> remote = new ArrayList<>();
                       if (topTracks != null) {
                         for (Track t : topTracks) {
                           if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
-                            synchronized (list) {
-                              boolean exists = false;
-                              for (RecommendationCandidate c : list) {
-                                if (c.track() != null
-                                    && RecordingIdentity.sameRecording(c.track(), t)) {
-                                  exists = true;
-                                  break;
-                                }
-                              }
-                              if (!exists) {
-                                list.add(
-                                    new RecommendationCandidate(
-                                        t,
-                                        0.0,
-                                        RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
-                                        "local catalog + Spotify (if available): " + seed.artist(),
-                                        plugin.cache() != null && plugin.cache().hasAudio(t.id())));
-                              }
-                            }
+                            addUniqueStreamACandidate(
+                                remote,
+                                new RecommendationCandidate(
+                                    t,
+                                    0.0,
+                                    RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP,
+                                    "local catalog + Spotify (if available): " + seed.artist(),
+                                    plugin.cache() != null && plugin.cache().hasAudio(t.id())));
                           }
                         }
                       }
+                      return remote;
                     })
-                .exceptionally(err -> null));
+                .exceptionally(err -> Collections.emptyList());
       }
     }
 
@@ -814,16 +799,17 @@ public final class RecommendationEngine {
 
         if (!sampledGenres.isEmpty()) {
           for (String genre : sampledGenres) {
-            asyncFutures.add(
+            genreFutures.add(
                 plugin
                     .spotify()
                     .searchGenreTracks(genre, perGenreLimit)
-                    .thenAccept(
+                    .thenApply(
                         genreTracks -> {
+                          List<RecommendationCandidate> found = new ArrayList<>();
                           if (genreTracks != null) {
                             for (Track gt : genreTracks) {
                               if (gt != null && !PlayerTasteProfile.isSameSongOrRemix(gt, seed)) {
-                                list.add(
+                                found.add(
                                     new RecommendationCandidate(
                                         gt,
                                         0.0,
@@ -834,20 +820,52 @@ public final class RecommendationEngine {
                               }
                             }
                           }
+                          return found;
                         })
-                    .exceptionally(err -> null));
+                    .exceptionally(err -> Collections.emptyList()));
           }
         }
       }
     }
 
-    if (!asyncFutures.isEmpty()) {
-      return CompletableFuture.allOf(asyncFutures.toArray(new CompletableFuture<?>[0]))
-          .thenApply(v -> list)
-          .exceptionally(err -> list);
-    }
+    List<CompletableFuture<?>> all = new ArrayList<>(2 + genreFutures.size());
+    all.add(localFuture);
+    all.add(spotifyTopFuture);
+    all.addAll(genreFutures);
 
-    return CompletableFuture.completedFuture(list);
+    final CompletableFuture<List<RecommendationCandidate>> finalLocal = localFuture;
+    final CompletableFuture<List<RecommendationCandidate>> finalSpotifyTop = spotifyTopFuture;
+
+    return CompletableFuture.allOf(all.toArray(new CompletableFuture<?>[0]))
+        .thenApply(
+            v -> {
+              List<RecommendationCandidate> merged = new ArrayList<>();
+              // Local catalog always takes priority over Spotify lazy duplicates in Stream A
+              for (RecommendationCandidate c : finalLocal.join()) {
+                addUniqueStreamACandidate(merged, c);
+              }
+              for (RecommendationCandidate c : finalSpotifyTop.join()) {
+                addUniqueStreamACandidate(merged, c);
+              }
+              for (CompletableFuture<List<RecommendationCandidate>> gf : genreFutures) {
+                merged.addAll(gf.join());
+              }
+              return merged;
+            });
+  }
+
+  private static void addUniqueStreamACandidate(
+      List<RecommendationCandidate> target, RecommendationCandidate candidate) {
+    if (candidate == null || candidate.track() == null) {
+      return;
+    }
+    for (RecommendationCandidate existing : target) {
+      if (existing.track() != null
+          && RecordingIdentity.sameRecording(existing.track(), candidate.track())) {
+        return;
+      }
+    }
+    target.add(candidate);
   }
 
   /**

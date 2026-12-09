@@ -49,7 +49,7 @@ public final class MusicStreamBuffer {
               + ", received "
               + sequence);
 
-      session.close();
+      session.abort();
       return false;
     }
 
@@ -64,7 +64,7 @@ public final class MusicStreamBuffer {
                 + MAX_STREAM_BYTES
                 + " bytes); closing stream.");
 
-        session.close();
+        session.abort();
         return false;
       }
 
@@ -88,6 +88,10 @@ public final class MusicStreamBuffer {
     }
 
     synchronized (session.lock) {
+      if (session.closed) {
+        return;
+      }
+
       session.ended = true;
       session.lock.notifyAll();
     }
@@ -154,6 +158,22 @@ public final class MusicStreamBuffer {
     }
   }
 
+  public static boolean hasReadyAudio(long minBytes) {
+    StreamSession session = current;
+
+    if (session == null || session.closed) {
+      return false;
+    }
+
+    synchronized (session.lock) {
+      if (session.closed) {
+        return false;
+      }
+
+      return session.receivedBytes >= minBytes || (session.ended && session.receivedBytes > 0);
+    }
+  }
+
   public static boolean isFinished() {
     StreamSession session = current;
 
@@ -189,6 +209,7 @@ public final class MusicStreamBuffer {
     private final Object lock = new Object();
     private volatile boolean ended;
     private volatile boolean closed;
+    private volatile boolean aborted;
     private int nextSequence;
     private long receivedBytes;
 
@@ -222,10 +243,19 @@ public final class MusicStreamBuffer {
     }
 
     private void close() {
-      closed = true;
-      ended = true;
-
       synchronized (lock) {
+        if (!ended) {
+          aborted = true;
+        }
+        closed = true;
+        lock.notifyAll();
+      }
+    }
+
+    private void abort() {
+      synchronized (lock) {
+        aborted = true;
+        closed = true;
         lock.notifyAll();
       }
     }
@@ -337,7 +367,10 @@ public final class MusicStreamBuffer {
 
     public boolean isEof() {
       synchronized (session.lock) {
-        return session.ended && position >= session.receivedBytes;
+        return session.ended
+            && !session.closed
+            && !session.aborted
+            && position >= session.receivedBytes;
       }
     }
 

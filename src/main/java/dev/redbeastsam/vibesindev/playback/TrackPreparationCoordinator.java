@@ -4,10 +4,16 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.util.ProcessRunner;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -15,9 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * FFmpeg conversion, metadata persistence, and deduplication/cancellation of in-flight jobs).
  */
 public final class TrackPreparationCoordinator {
+  private static final UUID ANONYMOUS_PRELOAD_OWNER = new UUID(0L, 0L);
+
   private final VibesInDevPlugin plugin;
   private final ConcurrentHashMap<String, CompletableFuture<Path>> activePreparations =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Set<UUID>> preloadOwners = new ConcurrentHashMap<>();
 
   public TrackPreparationCoordinator(VibesInDevPlugin plugin) {
     this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -76,8 +85,63 @@ public final class TrackPreparationCoordinator {
 
   /** Triggers preparation only if the track is neither cached nor already being prepared. */
   public void preloadIfNeeded(Track track) {
-    if (track != null && !plugin.cache().hasAudio(track.id()) && !isPreparing(track.id())) {
-      prepareTrack(track);
+    preloadIfNeeded(track, ANONYMOUS_PRELOAD_OWNER);
+  }
+
+  /**
+   * Triggers or joins background preload preparation on behalf of {@code ownerId}, protecting the
+   * in-flight job from cancellation if another player/party stops.
+   */
+  public void preloadIfNeeded(Track track, UUID ownerId) {
+    if (track == null || plugin.cache().hasAudio(track.id())) {
+      return;
+    }
+    UUID effectiveOwner = (ownerId != null) ? ownerId : ANONYMOUS_PRELOAD_OWNER;
+    preloadOwners
+        .computeIfAbsent(track.id(), ignored -> ConcurrentHashMap.newKeySet())
+        .add(effectiveOwner);
+
+    CompletableFuture<Path> prep = activePreparations.get(track.id());
+    if (prep == null) {
+      prep = prepareTrack(track);
+    }
+    prep.whenComplete((path, error) -> removePreloadOwner(track.id(), effectiveOwner));
+  }
+
+  /** Unregisters {@code ownerId} as a preload owner for {@code trackId}. */
+  public void clearPreloadOwner(UUID ownerId, String trackId) {
+    if (ownerId == null || trackId == null) {
+      return;
+    }
+    removePreloadOwner(trackId, ownerId);
+  }
+
+  /**
+   * Unregisters {@code ownerId} from all tracked preloads and returns the track IDs that were
+   * previously owned by {@code ownerId}.
+   */
+  public List<String> clearPreloadOwner(UUID ownerId) {
+    if (ownerId == null) {
+      return List.of();
+    }
+    List<String> affected = new ArrayList<>();
+    for (var entry : preloadOwners.entrySet()) {
+      String trackId = entry.getKey();
+      Set<UUID> owners = entry.getValue();
+      if (owners.remove(ownerId)) {
+        affected.add(trackId);
+        if (owners.isEmpty()) {
+          preloadOwners.remove(trackId, owners);
+        }
+      }
+    }
+    return affected;
+  }
+
+  private void removePreloadOwner(String trackId, UUID ownerId) {
+    Set<UUID> owners = preloadOwners.get(trackId);
+    if (owners != null && owners.remove(ownerId) && owners.isEmpty()) {
+      preloadOwners.remove(trackId, owners);
     }
   }
 
@@ -96,11 +160,23 @@ public final class TrackPreparationCoordinator {
    * @param sessions current playback sessions across solo players and parties
    */
   public void cancelPreparationIfNotNeeded(String trackId, Collection<PlaybackSession> sessions) {
+    cancelPreparationIfNotNeeded(trackId, sessions, Set.of());
+  }
+
+  /**
+   * Cancels an in-flight preparation for {@code trackId} if no active session, preload owner, or
+   * protected track ID still needs it.
+   */
+  public void cancelPreparationIfNotNeeded(
+      String trackId, Collection<PlaybackSession> sessions, Collection<String> protectedTrackIds) {
     if (trackId == null) {
       return;
     }
 
-    boolean needed =
+    Set<UUID> owners = preloadOwners.get(trackId);
+    boolean hasPreloadOwner = owners != null && !owners.isEmpty();
+    boolean isProtected = protectedTrackIds != null && protectedTrackIds.contains(trackId);
+    boolean neededBySession =
         sessions != null
             && sessions.stream()
                 .anyMatch(
@@ -111,7 +187,7 @@ public final class TrackPreparationCoordinator {
                             && (s.getState() == PlaybackState.PREPARING
                                 || s.getState() == PlaybackState.PLAYING));
 
-    if (!needed) {
+    if (!hasPreloadOwner && !isProtected && !neededBySession) {
       CompletableFuture<Path> prep = activePreparations.get(trackId);
       if (prep != null && activePreparations.remove(trackId, prep)) {
         plugin.getLogger().info("[VibesInDev] Cancelling preparation for track: " + trackId);
@@ -142,47 +218,93 @@ public final class TrackPreparationCoordinator {
   }
 
   private CompletableFuture<Path> buildPreparationPipeline(Track track) {
-    CompletableFuture<Track> resolvedTrackFuture;
+    AtomicBoolean cancelled = new AtomicBoolean(false);
+    List<CompletableFuture<?>> stages = new CopyOnWriteArrayList<>();
 
+    CompletableFuture<Track> resolvedTrackFuture;
     if (track.sourceUrl() != null && track.sourceUrl().startsWith("spotify-lazy:")) {
-      resolvedTrackFuture =
+      CompletableFuture<Track> searchFuture =
           plugin
               .ytDlp()
-              .searchAndResolve(track.title(), track.artist(), track.durationSeconds())
-              .thenApply(
-                  realTrack ->
-                      new Track(
-                          track.id(), // Keep the Spotify ID so caching works correctly
-                          track.title(),
-                          track.artist(),
-                          track.durationSeconds(),
-                          realTrack.sourceUrl() // use YouTube URL for downloading
-                          ));
+              .searchAndResolve(track.title(), track.artist(), track.durationSeconds());
+      stages.add(searchFuture);
+      resolvedTrackFuture =
+          searchFuture.thenApply(
+              realTrack ->
+                  new Track(
+                      track.id(), // Keep the Spotify ID so caching works correctly
+                      track.title(),
+                      track.artist(),
+                      track.durationSeconds(),
+                      realTrack.sourceUrl() // use YouTube URL for downloading
+                      ));
+      stages.add(resolvedTrackFuture);
     } else {
       resolvedTrackFuture = CompletableFuture.completedFuture(track);
     }
 
-    return resolvedTrackFuture
-        .thenCompose(
-            resolvedTrack ->
-                plugin
-                    .ytDlp()
-                    .downloadAudio(resolvedTrack, plugin.cache().rawDirectory())
-                    .thenCompose(
-                        raw ->
-                            plugin
-                                .ffmpeg()
-                                .convert(raw, plugin.cache().audioDirectory())
-                                .whenComplete((path, error) -> plugin.cache().deleteRawFile(raw)))
-                    .thenApply(
-                        path -> {
-                          try {
-                            plugin.cache().writeMetadata(track);
-                          } catch (Exception e) {
-                            throw new RuntimeException("Could not write track metadata", e);
-                          }
+    CompletableFuture<Path> pipeline =
+        resolvedTrackFuture.thenCompose(
+            resolvedTrack -> {
+              if (cancelled.get()) {
+                return CompletableFuture.failedFuture(
+                    new CancellationException("Preparation cancelled"));
+              }
+              CompletableFuture<Path> downloadFuture =
+                  plugin.ytDlp().downloadAudio(resolvedTrack, plugin.cache().rawDirectory());
+              stages.add(downloadFuture);
+              if (cancelled.get()) {
+                downloadFuture.cancel(true);
+                return CompletableFuture.failedFuture(
+                    new CancellationException("Preparation cancelled"));
+              }
+              return downloadFuture
+                  .thenCompose(
+                      raw -> {
+                        if (cancelled.get()) {
+                          plugin.cache().deleteRawFile(raw);
+                          return CompletableFuture.failedFuture(
+                              new CancellationException("Preparation cancelled"));
+                        }
+                        CompletableFuture<Path> convertFuture =
+                            plugin.ffmpeg().convert(raw, plugin.cache().audioDirectory());
+                        stages.add(convertFuture);
+                        if (cancelled.get()) {
+                          convertFuture.cancel(true);
+                          plugin.cache().deleteRawFile(raw);
+                          return CompletableFuture.failedFuture(
+                              new CancellationException("Preparation cancelled"));
+                        }
+                        return convertFuture.whenComplete(
+                            (path, error) -> plugin.cache().deleteRawFile(raw));
+                      })
+                  .thenApply(
+                      path -> {
+                        if (cancelled.get()) {
+                          throw new CancellationException("Preparation cancelled");
+                        }
+                        try {
+                          plugin.cache().writeMetadata(track);
+                        } catch (Exception e) {
+                          throw new RuntimeException("Could not write track metadata", e);
+                        }
 
-                          return path;
-                        }));
+                        return path;
+                      });
+            });
+
+    pipeline.whenComplete(
+        (path, error) -> {
+          if (pipeline.isCancelled() || error instanceof CancellationException) {
+            cancelled.set(true);
+            for (CompletableFuture<?> stage : stages) {
+              if (stage != null && !stage.isDone()) {
+                stage.cancel(true);
+              }
+            }
+          }
+        });
+
+    return pipeline;
   }
 }

@@ -139,7 +139,54 @@ class MusicStreamBufferTest {
       assertNull(MusicStreamBuffer.current());
       assertNull(MusicStreamBuffer.openInputStream());
       assertTrue(MusicStreamBuffer.isFinished());
+      assertFalse(MusicStreamBuffer.hasReadyAudio(1L));
+      assertFalse(in.isEof());
       assertEquals(-1, in.read());
+    }
+  }
+
+  @Test
+  void hasReadyAudioReturnsTrueForShortStreamOnceEnded() {
+    UUID streamId = UUID.randomUUID();
+    byte[] shortChunk = new byte[128];
+
+    MusicStreamBuffer.begin(streamId, shortChunk.length, "Short Track", "Tester");
+    assertFalse(MusicStreamBuffer.hasReadyAudio(256L * 1024L));
+
+    assertTrue(MusicStreamBuffer.append(streamId, 0, shortChunk, 0, shortChunk.length));
+    assertFalse(MusicStreamBuffer.hasReadyAudio(256L * 1024L));
+
+    MusicStreamBuffer.end(streamId);
+    assertTrue(MusicStreamBuffer.hasReadyAudio(256L * 1024L));
+  }
+
+  @Test
+  void sequenceErrorCloseLeavesIsEofFalseUnlikeNaturalEnd() throws IOException {
+    UUID errorStreamId = UUID.randomUUID();
+    byte[] chunk = new byte[] {1, 2, 3};
+
+    MusicStreamBuffer.begin(errorStreamId, 9L, "Sequence Error", "Tester");
+    assertTrue(MusicStreamBuffer.append(errorStreamId, 0, chunk, 0, chunk.length));
+
+    try (MusicStreamBuffer.StreamInputStream in = MusicStreamBuffer.openInputStream()) {
+      assertNotNull(in);
+      assertEquals(3, in.read(new byte[3], 0, 3));
+
+      // Out-of-order sequence triggers abort/close, NOT natural end.
+      assertFalse(MusicStreamBuffer.append(errorStreamId, 2, chunk, 0, chunk.length));
+      assertEquals(-1, in.read());
+      assertFalse(in.isEof());
+    }
+
+    UUID naturalStreamId = UUID.randomUUID();
+    MusicStreamBuffer.begin(naturalStreamId, chunk.length, "Natural End", "Tester");
+    assertTrue(MusicStreamBuffer.append(naturalStreamId, 0, chunk, 0, chunk.length));
+    MusicStreamBuffer.end(naturalStreamId);
+
+    try (MusicStreamBuffer.StreamInputStream in = MusicStreamBuffer.openInputStream()) {
+      assertNotNull(in);
+      assertArrayEquals(chunk, in.readAllBytes());
+      assertTrue(in.isEof());
     }
   }
 }

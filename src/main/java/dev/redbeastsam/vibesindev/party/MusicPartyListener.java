@@ -1,8 +1,9 @@
 package dev.redbeastsam.vibesindev.party;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.playback.PlaybackSession;
+import dev.redbeastsam.vibesindev.playback.PlaybackState;
 import java.util.UUID;
-import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -10,7 +11,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 
-/** Handles party membership changes caused by a player disconnecting. */
+/** Handles party membership changes caused by a player connecting or disconnecting. */
 public final class MusicPartyListener implements Listener {
   private final VibesInDevPlugin plugin;
 
@@ -20,12 +21,40 @@ public final class MusicPartyListener implements Listener {
 
   @EventHandler
   public void onPlayerJoin(PlayerJoinEvent event) {
-    plugin.parties().handlePlayerJoin(event.getPlayer().getUniqueId());
+    Player player = event.getPlayer();
+    UUID playerId = player.getUniqueId();
+
+    plugin.parties().handlePlayerJoin(playerId);
+
+    MusicParty party = plugin.parties().getPartyByPlayer(playerId);
+    if (party == null) {
+      return;
+    }
+
+    // Active playback reconnect messages are sent by MusicNetworkManager after client handshake;
+    // notify here only when there is no active playback session so players do not get duplicates.
+    boolean hasActivePlayback = false;
+    if (party.getCurrentTrack() != null && plugin.playback() != null) {
+      PlaybackSession session = plugin.playback().getSession(party.getPartyId());
+      hasActivePlayback =
+          session != null
+              && (session.getState() == PlaybackState.PLAYING
+                  || session.getState() == PlaybackState.PAUSED);
+    }
+
+    if (!hasActivePlayback) {
+      player.sendMessage(ChatColor.GREEN + "♫ Welcome back to the music party.");
+      notifyRemaining(
+          party,
+          playerId,
+          ChatColor.YELLOW + player.getName() + " reconnected to the music party.");
+    }
   }
 
   @EventHandler
   public void onPlayerQuit(PlayerQuitEvent event) {
-    UUID playerId = event.getPlayer().getUniqueId();
+    Player quittingPlayer = event.getPlayer();
+    UUID playerId = quittingPlayer.getUniqueId();
 
     MusicPartyManager.PartyLeaveResult result = plugin.parties().handlePlayerQuit(playerId);
 
@@ -35,58 +64,35 @@ public final class MusicPartyListener implements Listener {
 
     MusicParty party = result.party();
 
-    if (result.wasOwner() && result.newOwner() != null) {
-      Player newOwner = Bukkit.getPlayer(result.newOwner());
-
-      if (newOwner != null && newOwner.isOnline()) {
-        newOwner.sendMessage(
-            ChatColor.GREEN
-                + "♫ You are now the party owner because "
-                + event.getPlayer().getName()
-                + " disconnected.");
-      }
-
-      notifyRemaining(
-          party,
-          result.newOwner(),
-          ChatColor.YELLOW
-              + event.getPlayer().getName()
-              + " disconnected. Party ownership transferred to "
-              + ChatColor.AQUA
-              + playerName(result.newOwner())
-              + ChatColor.YELLOW
-              + ".");
-    } else if (result.gracePeriodStarted()) {
+    if (result.gracePeriodStarted()) {
       String notice =
           result.wasOwner()
               ? (ChatColor.YELLOW
-                  + event.getPlayer().getName()
+                  + quittingPlayer.getName()
                   + " disconnected. Party ownership will transfer if they do not return soon.")
               : (ChatColor.YELLOW
-                  + event.getPlayer().getName()
+                  + quittingPlayer.getName()
                   + " disconnected. Keeping their party spot for a few minutes.");
       notifyRemaining(party, result.player(), notice);
     } else {
       notifyRemaining(
-          party, null, ChatColor.GRAY + event.getPlayer().getName() + " left the music party.");
+          party, null, ChatColor.GRAY + quittingPlayer.getName() + " left the music party.");
     }
   }
 
   private void notifyRemaining(MusicParty party, UUID excluded, String message) {
+    if (plugin.getServer() == null) {
+      return;
+    }
     for (UUID member : party.getMembers()) {
       if (excluded != null && excluded.equals(member)) {
         continue;
       }
 
-      Player player = Bukkit.getPlayer(member);
+      Player player = plugin.getServer().getPlayer(member);
       if (player != null && player.isOnline()) {
         player.sendMessage(message);
       }
     }
-  }
-
-  private String playerName(UUID uuid) {
-    Player player = Bukkit.getPlayer(uuid);
-    return player != null ? player.getName() : uuid.toString();
   }
 }

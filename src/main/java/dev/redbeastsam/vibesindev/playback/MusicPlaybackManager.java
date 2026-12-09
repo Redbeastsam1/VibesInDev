@@ -7,6 +7,7 @@ import dev.redbeastsam.vibesindev.recommendation.RankedPick;
 import dev.redbeastsam.vibesindev.recommendation.RecommendationManager;
 import dev.redbeastsam.vibesindev.util.RateLimiter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -14,6 +15,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
+import org.bukkit.ChatColor;
 import org.bukkit.entity.Player;
 
 public final class MusicPlaybackManager {
@@ -123,7 +125,11 @@ public final class MusicPlaybackManager {
                                 .recommendations()
                                 .isPartyAutoplayEnabled(party.getPartyId());
                     preloadNextOrAutoplay(
-                        party.peekNext(), autoplay, party.getOwner(), party.getCurrentTrack());
+                        party.peekNext(),
+                        autoplay,
+                        party.getOwner(),
+                        party.getCurrentTrack(),
+                        party.getPartyId());
                   }
                 }
               }
@@ -140,7 +146,11 @@ public final class MusicPlaybackManager {
                         plugin.recommendations() != null
                             && plugin.recommendations().isAutoplayEnabled(uuid);
                     preloadNextOrAutoplay(
-                        plugin.queues().peekNext(uuid, current, true), autoplay, uuid, current);
+                        plugin.queues().peekNext(uuid, current, true),
+                        autoplay,
+                        uuid,
+                        current,
+                        uuid);
                   }
                 }
               }
@@ -173,9 +183,9 @@ public final class MusicPlaybackManager {
   }
 
   private void preloadNextOrAutoplay(
-      Track next, boolean autoplayEnabled, UUID seedPlayerId, Track current) {
+      Track next, boolean autoplayEnabled, UUID seedPlayerId, Track current, UUID ownerId) {
     if (next != null) {
-      preparationCoordinator.preloadIfNeeded(next);
+      preparationCoordinator.preloadIfNeeded(next, ownerId);
     } else if (autoplayEnabled && plugin.recommendations() != null) {
       plugin
           .recommendations()
@@ -183,38 +193,42 @@ public final class MusicPlaybackManager {
           .thenAccept(
               picks -> {
                 if (picks != null && !picks.isEmpty()) {
-                  preparationCoordinator.preloadIfNeeded(picks.get(0).track());
+                  preparationCoordinator.preloadIfNeeded(picks.get(0).track(), ownerId);
                 }
               });
     }
   }
 
-  private void preloadNextIfConfigured(Track next) {
+  private void preloadNextIfConfigured(Track next, UUID ownerId) {
     if (next != null && plugin.getConfig().getBoolean("playback.preload-next", true)) {
-      preparationCoordinator.prepareTrack(next);
+      preparationCoordinator.preloadIfNeeded(next, ownerId);
     }
   }
 
   public void playInput(Player player, String input) {
-    if (!requestRateLimiter.tryAcquire(player.getUniqueId())) {
-      messaging.sendRateLimited(player);
-      return;
-    }
-
-    plugin.metrics().incrementTracksRequested();
-
-    if (input == null || input.isBlank()) {
-      messaging.sendBlankInput(player);
-      return;
-    }
-
     /*
      * If the player is in a music party, normal /music play
      * automatically controls the party.
      */
     boolean inParty =
         plugin.parties() != null && plugin.parties().getPartyByPlayer(player.getUniqueId()) != null;
-    resolveAndPlayInput(player, input.trim(), inParty);
+    if (inParty) {
+      playPartyInput(player, input);
+      return;
+    }
+
+    if (!requestRateLimiter.tryAcquire(player.getUniqueId())) {
+      messaging.sendRateLimited(player);
+      return;
+    }
+
+    if (input == null || input.isBlank()) {
+      messaging.sendBlankInput(player);
+      return;
+    }
+
+    plugin.metrics().incrementTracksRequested();
+    resolveAndPlayInput(player, input.trim(), false);
   }
 
   private boolean validateSpotifyPermission(Player player, String trimmedInput) {
@@ -308,15 +322,15 @@ public final class MusicPlaybackManager {
       return;
     }
 
-    play(player, tracks.get(0));
-
-    for (int i = 1; i < tracks.size(); i++) {
-      plugin.queues().enqueue(player.getUniqueId(), tracks.get(i));
+    try {
+      play(player, tracks.get(0));
+    } catch (IllegalStateException e) {
+      sendQueueFullMessage(player, 0, tracks.size() - 1, false);
+      return;
     }
 
-    if (tracks.size() > 1) {
-      messaging.sendQueuedCount(player, tracks.size() - 1, false);
-    }
+    enqueueRemainingTracks(
+        player, tracks, false, track -> plugin.queues().enqueue(player.getUniqueId(), track));
   }
 
   /** Play immediately if nothing is playing. Otherwise add the track to the queue. */
@@ -328,7 +342,8 @@ public final class MusicPlaybackManager {
 
     if (plugin.network().isPlaying(player)) {
       plugin.queues().enqueue(uuid, track);
-      preloadNextIfConfigured(plugin.queues().peekNext(uuid, plugin.queues().current(uuid), true));
+      preloadNextIfConfigured(
+          plugin.queues().peekNext(uuid, plugin.queues().current(uuid), true), uuid);
       messaging.sendAddedToQueue(player, track, false);
       return;
     }
@@ -470,36 +485,39 @@ public final class MusicPlaybackManager {
       return;
     }
 
+    long clampedPos = Math.max(0L, positionMs);
     PlaybackSession session = sessions.get(player.getUniqueId());
     if (session != null) {
-      session.seek(positionMs);
-      plugin.network().seek(player, positionMs);
-      messaging.sendSeeked(player, positionMs);
+      session.seek(clampedPos);
+      plugin.network().seek(player, clampedPos);
+      messaging.sendSeeked(player, clampedPos);
     }
   }
 
-  /** Stop playback and clear the queue. */
+  /** Stop playback and clear the queue while preserving playback history. */
   public void stop(Player player) {
-    Track current = plugin.queues().current(player.getUniqueId());
+    UUID uuid = player.getUniqueId();
+    Track current = plugin.queues().current(uuid);
     if (current != null) {
-      plugin.queues().addHistory(player.getUniqueId(), current);
+      plugin.queues().addHistory(uuid, current);
     }
 
     invalidate(player);
     plugin.network().stop(player);
-    plugin.queues().clear(player.getUniqueId());
+    plugin.queues().clearQueue(uuid);
+    plugin.queues().setCurrent(uuid, null);
+    clearPreloadOwnerAndCancelUnused(uuid);
     messaging.sendStopped(player, false);
   }
 
   /** Called when the network streamer reports a natural end of a track. */
   public void onTrackFinished(Player player, UUID streamId, Track track) {
-    plugin.metrics().incrementTracksCompleted();
-
     /*
      * Party streams are coordinated separately. Do not let a
      * party member's completion advance that player's personal queue.
      */
-    MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+    MusicParty party =
+        plugin.parties() != null ? plugin.parties().getPartyByPlayer(player.getUniqueId()) : null;
 
     if (party != null
         && party.getCurrentTrack() != null
@@ -519,6 +537,7 @@ public final class MusicPlaybackManager {
       return;
     }
 
+    plugin.metrics().incrementTracksCompleted();
     plugin.queues().addHistory(uuid, track);
 
     PlaybackSession session = sessions.get(uuid);
@@ -560,7 +579,6 @@ public final class MusicPlaybackManager {
       return;
     }
 
-    plugin.metrics().incrementTracksRequested();
     if (input == null || input.isBlank()) {
       messaging.sendBlankInput(player);
       return;
@@ -572,6 +590,7 @@ public final class MusicPlaybackManager {
       return;
     }
 
+    plugin.metrics().incrementTracksRequested();
     resolveAndPlayInput(player, input.trim(), true);
   }
 
@@ -589,20 +608,19 @@ public final class MusicPlaybackManager {
       return;
     }
 
-    playParty(player, tracks.get(0));
+    try {
+      playParty(player, tracks.get(0));
+    } catch (IllegalStateException e) {
+      sendQueueFullMessage(player, 0, tracks.size() - 1, true);
+      return;
+    }
 
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
     if (party == null) {
       return;
     }
 
-    for (int i = 1; i < tracks.size(); i++) {
-      party.enqueue(tracks.get(i));
-    }
-
-    if (tracks.size() > 1) {
-      messaging.sendQueuedCount(player, tracks.size() - 1, true);
-    }
+    enqueueRemainingTracks(player, tracks, true, party::enqueue);
   }
 
   public void playParty(Player player, Track track) {
@@ -618,7 +636,7 @@ public final class MusicPlaybackManager {
 
     if (party.getCurrentTrack() != null) {
       party.enqueue(track);
-      preloadNextIfConfigured(party.peekNext());
+      preloadNextIfConfigured(party.peekNext(), party.getPartyId());
       messaging.sendAddedToQueue(player, track, true);
       return;
     }
@@ -694,11 +712,21 @@ public final class MusicPlaybackManager {
     }
 
     PlaybackSession session = sessions.get(party.getPartyId());
-    if (session != null) {
-      session.seek(positionMs);
-      forEachSupportedOnlineMember(party, target -> plugin.network().seek(target, positionMs));
-      messaging.broadcastPartySeeked(party, player, positionMs);
+    if (session == null) {
+      return;
     }
+    if (session.getState() == PlaybackState.PREPARING) {
+      player.sendMessage(ChatColor.YELLOW + "Party track is still loading. Please wait a moment.");
+      return;
+    }
+    if (session.getState() != PlaybackState.PLAYING && session.getState() != PlaybackState.PAUSED) {
+      return;
+    }
+
+    long clampedPos = Math.max(0L, positionMs);
+    session.seek(clampedPos);
+    forEachSupportedOnlineMember(party, target -> plugin.network().seek(target, clampedPos));
+    messaging.broadcastPartySeeked(party, player, clampedPos);
   }
 
   public void partyStop(Player player) {
@@ -737,7 +765,9 @@ public final class MusicPlaybackManager {
       if (plugin.recommendations() != null
           && plugin.recommendations().isPartyAutoplayEnabled(party.getPartyId())
           && current != null) {
+        partyGenerations.merge(party.getPartyId(), 1L, Long::sum);
         stopPartyStreams(party);
+        markStoppingAndCancelUnusedPrep(sessions.get(party.getPartyId()));
         messaging.broadcastPartyAutoplayFinding(party);
         playNextPartyAutoplayRanked(party, current);
         return;
@@ -794,17 +824,32 @@ public final class MusicPlaybackManager {
       return;
     }
 
-    if (party.getCurrentTrack() == null || !plugin.network().isSupported(player)) {
+    Track targetTrack = party.getCurrentTrack();
+    if (targetTrack == null || !plugin.network().isSupported(player)) {
       return;
     }
 
+    long targetGeneration = session.getGeneration();
+
     preparationCoordinator
-        .prepareTrack(party.getCurrentTrack())
+        .prepareTrack(targetTrack)
         .thenAccept(
             path ->
                 runSync(
                     () -> {
-                      if (plugin.network().stream(player, party.getCurrentTrack(), path)) {
+                      if (!player.isOnline()
+                          || !party.hasMember(player.getUniqueId())
+                          || !targetTrack.equals(party.getCurrentTrack())
+                          || !isPartyGenerationCurrent(party.getPartyId(), targetGeneration)
+                          || !plugin.network().isSupported(player)) {
+                        return;
+                      }
+                      if (session.getState() != PlaybackState.PLAYING
+                          && session.getState() != PlaybackState.PAUSED) {
+                        return;
+                      }
+
+                      if (plugin.network().stream(player, targetTrack, path)) {
                         long positionMs = session.getPositionMs();
 
                         if (positionMs > 0) {
@@ -828,7 +873,7 @@ public final class MusicPlaybackManager {
                         if (expected != null) {
                           expected.add(player.getUniqueId());
                         }
-                        messaging.sendActionBarNotification(player, party.getCurrentTrack());
+                        messaging.sendActionBarNotification(player, targetTrack);
 
                         plugin.metrics().incrementTracksPlayed();
                       }
@@ -839,6 +884,7 @@ public final class MusicPlaybackManager {
     UUID partyId = party.getPartyId();
 
     long generation = partyGenerations.merge(partyId, 1L, Long::sum);
+    preparationCoordinator.clearPreloadOwner(partyId, track.id());
 
     party.setCurrentTrack(track);
     party.setPaused(false);
@@ -894,7 +940,7 @@ public final class MusicPlaybackManager {
 
                       updateSessionStateIfGenerationMatches(
                           partyId, generation, PlaybackState.PLAYING);
-                      preloadNextIfConfigured(party.peekNext());
+                      preloadNextIfConfigured(party.peekNext(), partyId);
 
                       partyCompletions.put(partyId, ConcurrentHashMap.newKeySet());
                       partyExpectedCompletions.put(partyId, started);
@@ -914,12 +960,29 @@ public final class MusicPlaybackManager {
                       return;
                     }
 
-                    party.setCurrentTrack(null);
                     partyCompletions.remove(partyId);
                     partyExpectedCompletions.remove(partyId);
                     updateSessionStateIfGenerationMatches(
                         partyId, generation, PlaybackState.FAILED);
                     messaging.sendPrepareFailed(owner, track, true);
+
+                    // Clear current before advancing so RepeatMode.ALL does not re-queue the failed track.
+                    party.setCurrentTrack(null);
+                    Track next = party.advance(false);
+                    if (next != null) {
+                      Player messenger =
+                          (owner != null && owner.isOnline())
+                              ? owner
+                              : resolveOnlinePartyMessenger(party);
+                      if (messenger != null) {
+                        startPartyTrack(messenger, party, next);
+                      } else {
+                        party.pushFront(next);
+                        autoPauseOfflineParty(party, sessions.get(partyId));
+                      }
+                    } else {
+                      party.setPaused(false);
+                    }
                   });
 
               return null;
@@ -932,6 +995,14 @@ public final class MusicPlaybackManager {
     if (party == null
         || party.getCurrentTrack() == null
         || !party.getCurrentTrack().id().equals(track.id())) {
+      return;
+    }
+
+    PlaybackSession session = sessions.get(party.getPartyId());
+    if (session != null
+        && session.getTrack() != null
+        && session.getTrack().id().equals(track.id())
+        && session.getState() == PlaybackState.COMPLETED) {
       return;
     }
 
@@ -1000,12 +1071,17 @@ public final class MusicPlaybackManager {
         }
       }
 
-      long durMs = current.durationMs();
-      if (durMs > 0 && session.getPositionMs() >= durMs + 30_000L) {
+      long maxDurationMs =
+          (current.durationSeconds() > 0) ? current.durationMs() + 30_000L : 900_000L;
+      if (session.getPositionMs() >= maxDurationMs) {
         plugin
             .getLogger()
             .warning(
-                "[VibesInDev] Party track stalled past duration + 30s; force-advancing party "
+                "[VibesInDev] Party track stalled past "
+                    + (current.durationSeconds() > 0
+                        ? "duration + 30s"
+                        : "15m unknown-duration fallback")
+                    + "; force-advancing party "
                     + partyId);
         stopPartyStreams(party);
         advanceCompletedPartyTrack(party, current);
@@ -1014,6 +1090,8 @@ public final class MusicPlaybackManager {
   }
 
   private void advanceCompletedPartyTrack(MusicParty party, Track track) {
+    plugin.metrics().incrementTracksCompleted();
+
     UUID partyId = party.getPartyId();
     partyCompletions.remove(partyId);
     partyExpectedCompletions.remove(partyId);
@@ -1113,6 +1191,7 @@ public final class MusicPlaybackManager {
     party.clearCurrentTrack();
     party.setPaused(false);
     party.clearQueue();
+    clearPreloadOwnerAndCancelUnused(party.getPartyId());
   }
 
   private void stopPartyStreams(MusicParty party) {
@@ -1136,6 +1215,7 @@ public final class MusicPlaybackManager {
     invalidate(player);
     sessions.remove(player.getUniqueId());
     plugin.queues().clear(player.getUniqueId());
+    clearPreloadOwnerAndCancelUnused(player.getUniqueId());
   }
 
   public void onPlayerQuit(UUID playerId) {
@@ -1147,6 +1227,7 @@ public final class MusicPlaybackManager {
     if (plugin.queues() != null) {
       plugin.queues().clear(playerId);
     }
+    clearPreloadOwnerAndCancelUnused(playerId);
   }
 
   public void onPartyDisband(UUID partyId) {
@@ -1157,12 +1238,14 @@ public final class MusicPlaybackManager {
     partyCompletions.remove(partyId);
     partyExpectedCompletions.remove(partyId);
     markStoppingAndCancelUnusedPrep(sessions.remove(partyId));
+    clearPreloadOwnerAndCancelUnused(partyId);
   }
 
   private void startTrack(Player player, Track track, boolean fromQueue) {
     UUID uuid = player.getUniqueId();
 
     long generation = generations.merge(uuid, 1L, Long::sum);
+    preparationCoordinator.clearPreloadOwner(uuid, track.id());
 
     plugin.queues().setCurrent(uuid, track);
 
@@ -1197,7 +1280,7 @@ public final class MusicPlaybackManager {
 
                       updateSessionStateIfGenerationMatches(
                           uuid, generation, PlaybackState.PLAYING);
-                      preloadNextIfConfigured(plugin.queues().peekNext(uuid, track, true));
+                      preloadNextIfConfigured(plugin.queues().peekNext(uuid, track, true), uuid);
                       messaging.sendNowPlaying(player, track);
                     }))
         .exceptionally(
@@ -1244,8 +1327,98 @@ public final class MusicPlaybackManager {
       session.setState(PlaybackState.STOPPING);
       if (session.getTrack() != null) {
         preparationCoordinator.cancelPreparationIfNotNeeded(
-            session.getTrack().id(), sessions.values());
+            session.getTrack().id(), sessions.values(), collectProtectedPreloadTrackIds());
       }
+    }
+  }
+
+  private void clearPreloadOwnerAndCancelUnused(UUID ownerId) {
+    List<String> affected = preparationCoordinator.clearPreloadOwner(ownerId);
+    if (affected.isEmpty()) {
+      return;
+    }
+    Set<String> protectedIds = collectProtectedPreloadTrackIds();
+    for (String trackId : affected) {
+      preparationCoordinator.cancelPreparationIfNotNeeded(trackId, sessions.values(), protectedIds);
+    }
+  }
+
+  private Set<String> collectProtectedPreloadTrackIds() {
+    Set<String> protectedIds = new HashSet<>();
+    if (plugin.parties() != null) {
+      for (MusicParty party : plugin.parties().getAllParties()) {
+        if (party != null && party.getCurrentTrack() != null) {
+          PlaybackSession partySession = sessions.get(party.getPartyId());
+          if (partySession == null
+              || partySession.getState() == PlaybackState.PREPARING
+              || partySession.getState() == PlaybackState.PLAYING
+              || partySession.getState() == PlaybackState.PAUSED) {
+            Track next = party.peekNext();
+            if (next != null && next.id() != null) {
+              protectedIds.add(next.id());
+            }
+          }
+        }
+      }
+    }
+    if (plugin.queues() != null) {
+      for (PlaybackSession session : sessions.values()) {
+        if (session == null
+            || (session.getState() != PlaybackState.PREPARING
+                && session.getState() != PlaybackState.PLAYING
+                && session.getState() != PlaybackState.PAUSED)) {
+          continue;
+        }
+        UUID targetId = session.getTargetId();
+        Track current = plugin.queues().current(targetId);
+        if (current != null) {
+          Track next = plugin.queues().peekNext(targetId, current, true);
+          if (next != null && next.id() != null) {
+            protectedIds.add(next.id());
+          }
+        }
+      }
+    }
+    return protectedIds;
+  }
+
+  private void enqueueRemainingTracks(
+      Player player, List<Track> tracks, boolean party, Consumer<Track> enqueuer) {
+    int queued = 0;
+    boolean queueFull = false;
+    for (int i = 1; i < tracks.size(); i++) {
+      try {
+        enqueuer.accept(tracks.get(i));
+        queued++;
+      } catch (IllegalStateException e) {
+        queueFull = true;
+        break;
+      }
+    }
+
+    if (queueFull) {
+      sendQueueFullMessage(player, queued, tracks.size() - 1, party);
+    } else if (queued > 0) {
+      messaging.sendQueuedCount(player, queued, party);
+    }
+  }
+
+  private void sendQueueFullMessage(Player player, int queued, int totalAdditional, boolean party) {
+    if (player == null) {
+      return;
+    }
+    if (totalAdditional <= 0) {
+      player.sendMessage(
+          ChatColor.YELLOW + (party ? "Party queue is full." : "Queue is full."));
+    } else {
+      player.sendMessage(
+          ChatColor.YELLOW
+              + (party ? "Party queue" : "Queue")
+              + " limit reached: queued "
+              + queued
+              + " of "
+              + totalAdditional
+              + (party ? " additional party tracks." : " additional tracks."));
     }
   }
 
@@ -1303,7 +1476,8 @@ public final class MusicPlaybackManager {
       return;
     }
 
-    MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+    MusicParty party =
+        plugin.parties() != null ? plugin.parties().getPartyByPlayer(player.getUniqueId()) : null;
     if (party != null) {
       if (!party.isOwner(player.getUniqueId())) {
         messaging.sendPartyPlaylistOwnerOnly(player);
@@ -1334,16 +1508,20 @@ public final class MusicPlaybackManager {
       return;
     }
     UUID uuid = player.getUniqueId();
+    long expectedGeneration = generations.getOrDefault(uuid, 0L);
     plugin
         .recommendations()
         .getOrPredictNextRanked(uuid, seed)
         .thenAccept(
             picks -> {
-              if (picks == null || picks.isEmpty()) {
-                clearCurrentAndNotifyAutoplayEmpty(player);
+              if (!isGenerationCurrent(uuid, expectedGeneration)) {
                 return;
               }
-              attemptAutoplayPick(player, picks, 0);
+              if (picks == null || picks.isEmpty()) {
+                clearCurrentAndNotifyAutoplayEmpty(player, expectedGeneration);
+                return;
+              }
+              attemptAutoplayPick(player, picks, 0, expectedGeneration);
             })
         .exceptionally(
             err -> {
@@ -1354,30 +1532,39 @@ public final class MusicPlaybackManager {
                           + player.getName()
                           + ": "
                           + err.getMessage());
-              clearCurrentAndNotifyAutoplayEmpty(player);
+              if (isGenerationCurrent(uuid, expectedGeneration)) {
+                clearCurrentAndNotifyAutoplayEmpty(player, expectedGeneration);
+              }
               return null;
             });
   }
 
-  private void clearCurrentAndNotifyAutoplayEmpty(Player player) {
+  private void clearCurrentAndNotifyAutoplayEmpty(Player player, long expectedGeneration) {
     runSync(
         () -> {
+          if (!isGenerationCurrent(player.getUniqueId(), expectedGeneration)) {
+            return;
+          }
           plugin.queues().setCurrent(player.getUniqueId(), null);
           messaging.sendAutoplayNothingNew(player);
         });
   }
 
-  private void attemptAutoplayPick(Player player, List<RankedPick> picks, int index) {
+  private void attemptAutoplayPick(
+      Player player, List<RankedPick> picks, int index, long expectedGeneration) {
     UUID uuid = player.getUniqueId();
+    if (!isGenerationCurrent(uuid, expectedGeneration) || !player.isOnline()) {
+      return;
+    }
     if (picks == null || index >= picks.size()) {
-      clearCurrentAndNotifyAutoplayEmpty(player);
+      clearCurrentAndNotifyAutoplayEmpty(player, expectedGeneration);
       return;
     }
 
     RankedPick pick = picks.get(index);
     Track track = pick != null ? pick.track() : null;
     if (track == null) {
-      attemptAutoplayPick(player, picks, index + 1);
+      attemptAutoplayPick(player, picks, index + 1, expectedGeneration);
       return;
     }
 
@@ -1397,7 +1584,9 @@ public final class MusicPlaybackManager {
             path ->
                 runSync(
                     () -> {
-                      if (player.isOnline() && !plugin.network().isPlaying(player)) {
+                      if (isGenerationCurrent(uuid, expectedGeneration)
+                          && player.isOnline()
+                          && !plugin.network().isPlaying(player)) {
                         if (plugin.recommendations() != null) {
                           plugin.recommendations().setLastAutoplayPick(uuid, pick);
                           plugin.recommendations().sendAutoplayNotification(player, track);
@@ -1417,7 +1606,9 @@ public final class MusicPlaybackManager {
                           + ") failed to prepare: "
                           + err.getMessage()
                           + ". Trying next pick...");
-              attemptAutoplayPick(player, picks, index + 1);
+              if (isGenerationCurrent(uuid, expectedGeneration) && player.isOnline()) {
+                attemptAutoplayPick(player, picks, index + 1, expectedGeneration);
+              }
               return null;
             });
   }
@@ -1426,6 +1617,8 @@ public final class MusicPlaybackManager {
     if (party == null || seed == null) {
       return;
     }
+    UUID partyId = party.getPartyId();
+    long expectedGeneration = partyGenerations.getOrDefault(partyId, 0L);
     Player messenger = resolveOnlinePartyMessenger(party);
     UUID seedPlayer = (messenger != null) ? messenger.getUniqueId() : party.getOwner();
     plugin
@@ -1433,11 +1626,14 @@ public final class MusicPlaybackManager {
         .getOrPredictNextRanked(seedPlayer, seed)
         .thenAccept(
             picks -> {
-              if (picks == null || picks.isEmpty()) {
-                clearPartyAndNotifyAutoplayEmpty(party);
+              if (!isPartyGenerationCurrent(partyId, expectedGeneration) || party.isEmpty()) {
                 return;
               }
-              attemptPartyAutoplayPick(party, picks, 0);
+              if (picks == null || picks.isEmpty()) {
+                clearPartyAndNotifyAutoplayEmpty(party, expectedGeneration);
+                return;
+              }
+              attemptPartyAutoplayPick(party, picks, 0, expectedGeneration);
             })
         .exceptionally(
             err -> {
@@ -1445,30 +1641,41 @@ public final class MusicPlaybackManager {
                   .getLogger()
                   .warning(
                       "[VibesInDev] Party autoplay recommendation failed: " + err.getMessage());
-              clearPartyAndNotifyAutoplayEmpty(party);
+              if (isPartyGenerationCurrent(partyId, expectedGeneration) && !party.isEmpty()) {
+                clearPartyAndNotifyAutoplayEmpty(party, expectedGeneration);
+              }
               return null;
             });
   }
 
-  private void clearPartyAndNotifyAutoplayEmpty(MusicParty party) {
+  private void clearPartyAndNotifyAutoplayEmpty(MusicParty party, long expectedGeneration) {
     runSync(
         () -> {
+          if (!isPartyGenerationCurrent(party.getPartyId(), expectedGeneration)
+              || party.isEmpty()) {
+            return;
+          }
           party.setCurrentTrack(null);
           party.setPaused(false);
           messaging.broadcastPartyAutoplayNothingNew(party);
         });
   }
 
-  private void attemptPartyAutoplayPick(MusicParty party, List<RankedPick> picks, int index) {
+  private void attemptPartyAutoplayPick(
+      MusicParty party, List<RankedPick> picks, int index, long expectedGeneration) {
+    UUID partyId = party.getPartyId();
+    if (!isPartyGenerationCurrent(partyId, expectedGeneration) || party.isEmpty()) {
+      return;
+    }
     if (picks == null || index >= picks.size()) {
-      clearPartyAndNotifyAutoplayEmpty(party);
+      clearPartyAndNotifyAutoplayEmpty(party, expectedGeneration);
       return;
     }
 
     RankedPick pick = picks.get(index);
     Track track = pick != null ? pick.track() : null;
     if (track == null) {
-      attemptPartyAutoplayPick(party, picks, index + 1);
+      attemptPartyAutoplayPick(party, picks, index + 1, expectedGeneration);
       return;
     }
 
@@ -1488,10 +1695,14 @@ public final class MusicPlaybackManager {
             path ->
                 runSync(
                     () -> {
+                      if (!isPartyGenerationCurrent(partyId, expectedGeneration)
+                          || party.isEmpty()) {
+                        return;
+                      }
                       Player messenger = resolveOnlinePartyMessenger(party);
                       if (messenger != null && messenger.isOnline()) {
                         if (plugin.recommendations() != null) {
-                          plugin.recommendations().setLastAutoplayPick(party.getPartyId(), pick);
+                          plugin.recommendations().setLastAutoplayPick(partyId, pick);
                           plugin.recommendations().setLastAutoplayPick(messenger.getUniqueId(), pick);
                         }
                         messaging.broadcastPartyAutoplayPick(party, track);
@@ -1513,7 +1724,9 @@ public final class MusicPlaybackManager {
                           + ") failed to prepare: "
                           + err.getMessage()
                           + ". Trying next pick...");
-              attemptPartyAutoplayPick(party, picks, index + 1);
+              if (isPartyGenerationCurrent(partyId, expectedGeneration) && !party.isEmpty()) {
+                attemptPartyAutoplayPick(party, picks, index + 1, expectedGeneration);
+              }
               return null;
             });
   }
@@ -1523,7 +1736,8 @@ public final class MusicPlaybackManager {
   // =========================================================
 
   private MusicParty requireOwnedParty(Player player) {
-    MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+    MusicParty party =
+        plugin.parties() != null ? plugin.parties().getPartyByPlayer(player.getUniqueId()) : null;
     if (party == null) {
       messaging.sendPartyNotInParty(player);
       return null;

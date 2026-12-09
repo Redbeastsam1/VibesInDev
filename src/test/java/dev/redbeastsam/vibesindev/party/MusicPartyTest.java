@@ -122,4 +122,90 @@ class MusicPartyTest {
     assertEquals(t1, party.peekQueue());
     assertEquals(10, party.getQueueSize());
   }
+
+  @Test
+  void testPeekNextMatchesAdvanceWhenShuffleEnabled() {
+    for (int i = 1; i <= 15; i++) {
+      party.enqueue(new Track("" + i, "Song " + i, "Artist", 100L, "url" + i));
+    }
+    party.setShuffle(true);
+    for (int i = 16; i <= 20; i++) {
+      party.enqueue(new Track("" + i, "Song " + i, "Artist", 100L, "url" + i));
+    }
+
+    party.setCurrentTrack(party.advance(false));
+    assertNotNull(party.getCurrentTrack());
+
+    int steps = 0;
+    while (party.getQueueSize() > 0) {
+      Track expected = party.peekNext();
+      Track actual = party.advance(true);
+      assertEquals(expected, actual);
+      party.setCurrentTrack(actual);
+      steps++;
+    }
+    assertEquals(19, steps);
+
+    // Also verify with RepeatMode.ALL + shuffle enabled
+    for (int i = 1; i <= 5; i++) {
+      party.enqueue(new Track("r" + i, "Repeat " + i, "Artist", 100L, "rurl" + i));
+    }
+    party.setRepeatMode(MusicParty.RepeatMode.ALL);
+    party.setCurrentTrack(party.advance(false));
+    for (int i = 0; i < 15; i++) {
+      Track expected = party.peekNext();
+      Track actual = party.advance(true);
+      assertEquals(expected, actual);
+      party.setCurrentTrack(actual);
+    }
+  }
+
+  @Test
+  void testIsOwnerIsNullSafe() {
+    MusicParty nullOwnerParty = new MusicParty(null, 10);
+    assertNull(nullOwnerParty.getOwner());
+    assertFalse(nullOwnerParty.isOwner(owner));
+    assertFalse(nullOwnerParty.isOwner(null));
+
+    assertTrue(party.isOwner(owner));
+    assertFalse(party.isOwner(null));
+
+    UUID newOwner = UUID.randomUUID();
+    party.setOwner(newOwner);
+    assertEquals(newOwner, party.getOwner());
+    assertTrue(party.isOwner(newOwner));
+  }
+
+  @Test
+  void testPushFrontIsBoundedWithoutBreakingPrevious() {
+    MusicParty smallParty = new MusicParty(owner, 5);
+    for (int i = 1; i <= 5; i++) {
+      smallParty.enqueue(new Track("q" + i, "Queue " + i, "Artist", 100L, "url" + i));
+    }
+
+    for (int i = 1; i <= 20; i++) {
+      smallParty.pushFront(new Track("p" + i, "Prev " + i, "Artist", 100L, "purl" + i));
+    }
+
+    assertTrue(smallParty.getQueueSize() <= 15);
+    assertEquals("p20", smallParty.peekQueue().id());
+  }
+
+  @Test
+  void testSynchronizedStateAndToString() {
+    Track track = new Track("1", "Song 1", "Artist", 100L, "url1");
+    party.setCurrentTrack(track);
+    assertEquals(track, party.getCurrentTrack());
+    party.setPaused(true);
+    assertTrue(party.isPaused());
+    party.setAutoPaused(true);
+    assertTrue(party.isAutoPaused());
+
+    String summary = party.toString();
+    assertTrue(summary.contains("MusicParty{"));
+    assertTrue(summary.contains("paused=true"));
+
+    party.clearCurrentTrack();
+    assertNull(party.getCurrentTrack());
+  }
 }

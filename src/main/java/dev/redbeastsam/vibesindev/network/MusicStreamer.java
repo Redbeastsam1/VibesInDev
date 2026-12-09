@@ -169,15 +169,17 @@ final class MusicStreamer {
     }
 
     session.paused = false;
-    session.seeking = false;
     session.pumpToken++;
 
     network.sendResume(player, session.streamId);
 
     /*
-     * Continue sending data after resume.
+     * Continue sending data after resume unless an async seek catch-up
+     * is in flight (which will schedule normal streaming upon completion).
      */
-    scheduleNext(session, 1L);
+    if (!session.seeking && !session.finished) {
+      scheduleNext(session, 1L);
+    }
   }
 
   private void sendInitialBuffer(StreamSession session) {
@@ -383,6 +385,8 @@ final class MusicStreamer {
       return;
     }
 
+    long clampedPositionMs = Math.max(0L, positionMs);
+
     /*
      * If the client needs audio chunks up to positionMs to seek forward,
      * read the catch-up chunk range asynchronously off the main thread and dispatch
@@ -391,22 +395,22 @@ final class MusicStreamer {
     int neededSequence = session.sequence;
     if (session.track.durationSeconds() > 0 && session.totalBytes > 0) {
       long targetByte =
-          (positionMs * session.totalBytes) / (session.track.durationSeconds() * 1000L);
+          (clampedPositionMs * session.totalBytes) / (session.track.durationSeconds() * 1000L);
       int targetChunk = (int) (targetByte / session.chunkSize);
       neededSequence = Math.min(session.totalChunks, targetChunk + 48);
     }
 
-    if (session.sequence < neededSequence && !session.paused) {
+    if (session.sequence < neededSequence) {
       final int startSeq = session.sequence;
       final int endSeq = neededSequence;
-      final long seekToken = ++session.pumpToken;
+      final long seekToken = ++session.seekToken;
       session.seeking = true;
 
       CompletableFuture.supplyAsync(
               () -> {
-                java.util.List<byte[]> chunks = new java.util.ArrayList<>(endSeq - startSeq);
+                List<byte[]> chunks = new ArrayList<>(endSeq - startSeq);
                 for (int seq = startSeq; seq < endSeq; seq++) {
-                  if (session.cancelled || session.paused || session.pumpToken != seekToken) {
+                  if (session.cancelled || session.seekToken != seekToken) {
                     break;
                   }
                   long offset = (long) seq * session.chunkSize;
@@ -432,7 +436,7 @@ final class MusicStreamer {
                           () -> {
                             if (session.cancelled
                                 || sessions.get(player.getUniqueId()) != session
-                                || session.pumpToken != seekToken) {
+                                || session.seekToken != seekToken) {
                               return;
                             }
                             session.seeking = false;
@@ -455,8 +459,8 @@ final class MusicStreamer {
                               }
                               session.sequence = Math.max(session.sequence, seq);
                             }
-                            if (!session.paused && network.isSupported(player) && player.isOnline()) {
-                              network.sendSeek(player, session.streamId, positionMs);
+                            if (network.isSupported(player) && player.isOnline()) {
+                              network.sendSeek(player, session.streamId, clampedPositionMs);
                             }
                             if (session.sequence >= session.totalChunks) {
                               finish(session);
@@ -467,8 +471,16 @@ final class MusicStreamer {
       return;
     }
 
+    session.seekToken++;
+    boolean wasSeeking = session.seeking;
+    session.seeking = false;
+
     if (network.isSupported(player) && player.isOnline()) {
-      network.sendSeek(player, session.streamId, positionMs);
+      network.sendSeek(player, session.streamId, clampedPositionMs);
+    }
+
+    if (wasSeeking && !session.paused && !session.finished) {
+      scheduleNext(session, MIN_CHUNK_DELAY_TICKS);
     }
   }
 
@@ -492,6 +504,7 @@ final class MusicStreamer {
     sessions.remove(player.getUniqueId(), session);
     session.cancelled = true;
     session.pumpToken++;
+    session.seekToken++;
     session.close();
 
     network.onStreamFinished(player, session.streamId, session.track);
@@ -502,6 +515,7 @@ final class MusicStreamer {
     if (session != null) {
       session.cancelled = true;
       session.pumpToken++;
+      session.seekToken++;
       session.close();
       network.onStreamFinished(player, session.streamId, session.track);
     }
@@ -582,6 +596,7 @@ final class MusicStreamer {
     private volatile boolean finished;
     private volatile boolean seeking;
     private volatile long pumpToken;
+    private volatile long seekToken;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private StreamSession(

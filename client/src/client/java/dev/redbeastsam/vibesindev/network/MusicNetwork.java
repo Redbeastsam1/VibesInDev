@@ -244,8 +244,11 @@ public final class MusicNetwork {
      * SoundManager directly. Schedule playback on the
      * client thread.
      */
-    if (MusicStreamBuffer.hasBufferedAtLeast(256 * 1024)) {
-      Minecraft.getInstance().execute(MusicAudioPlayer::play);
+    if (MusicStreamBuffer.hasReadyAudio(256 * 1024)) {
+      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
+      if (!MusicAudioPlayer.isPlaying() || !streamId.equals(activeStreamId)) {
+        Minecraft.getInstance().execute(MusicAudioPlayer::play);
+      }
     }
   }
 
@@ -258,6 +261,13 @@ public final class MusicNetwork {
 
     MusicStreamBuffer.end(streamId);
 
+    if (MusicStreamBuffer.hasReadyAudio(256 * 1024)) {
+      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
+      if (!MusicAudioPlayer.isPlaying() || !streamId.equals(activeStreamId)) {
+        Minecraft.getInstance().execute(MusicAudioPlayer::play);
+      }
+    }
+
     VibesInDev.LOGGER.info("MUSIC END packet received.");
   }
 
@@ -268,12 +278,16 @@ public final class MusicNetwork {
 
     UUID streamId = readUuid(data, 1);
 
-    Minecraft.getInstance()
-        .execute(
-            () -> {
-              MusicAudioPlayer.stop();
-              MusicStreamBuffer.stop(streamId);
-            });
+    MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
+    UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
+    if ((activeStreamId != null && activeStreamId.equals(streamId))
+        || (activeStreamId == null
+            && (session == null || session.streamId().equals(streamId)))) {
+      MusicAudioPlayer.abortAsync();
+    }
+    MusicStreamBuffer.stop(streamId);
+
+    Minecraft.getInstance().execute(() -> MusicAudioPlayer.stopIfStream(streamId));
 
     VibesInDev.LOGGER.info("MUSIC STOP packet received.");
   }
@@ -383,6 +397,36 @@ public final class MusicNetwork {
             + " pos="
             + positionMs
             + "ms");
+
+    if (state == 1 && positionMs >= 0) {
+      MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
+      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
+      if (session != null
+          && session.streamId().equals(activeStreamId)
+          && MusicAudioPlayer.isPlaying()
+          && !MusicAudioPlayer.isPaused()
+          && !MusicAudioPlayer.isRecovering()
+          && MusicAudioPlayer.getLastBytesPerSecond() > 0
+          && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L) {
+        Minecraft.getInstance()
+            .execute(
+                () -> {
+                  if (MusicAudioPlayer.isPlaying()
+                      && !MusicAudioPlayer.isPaused()
+                      && !MusicAudioPlayer.isRecovering()
+                      && activeStreamId.equals(MusicAudioPlayer.getCurrentStreamId())
+                      && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L) {
+                    VibesInDev.LOGGER.info(
+                        "Resyncing playback drift: local="
+                            + MusicAudioPlayer.getPositionMs()
+                            + "ms, server="
+                            + positionMs
+                            + "ms");
+                    MusicAudioPlayer.seekTo(positionMs);
+                  }
+                });
+      }
+    }
   }
 
   /**

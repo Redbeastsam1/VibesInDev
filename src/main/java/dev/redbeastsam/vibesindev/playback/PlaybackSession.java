@@ -37,19 +37,19 @@ public class PlaybackSession {
     return generation;
   }
 
-  public PlaybackState getState() {
+  public synchronized PlaybackState getState() {
     return state;
   }
 
-  public UUID getStreamId() {
+  public synchronized UUID getStreamId() {
     return streamId;
   }
 
-  public void setStreamId(UUID streamId) {
+  public synchronized void setStreamId(UUID streamId) {
     this.streamId = streamId;
   }
 
-  public void setState(PlaybackState state) {
+  public synchronized void setState(PlaybackState state) {
     this.state = state;
 
     long now = System.currentTimeMillis();
@@ -64,22 +64,31 @@ public class PlaybackSession {
       if (pausedAt == -1) {
         pausedAt = now;
       }
+    } else if (state == PlaybackState.STOPPING
+        || state == PlaybackState.COMPLETED
+        || state == PlaybackState.FAILED) {
+      if (startedAt != -1 && pausedAt == -1) {
+        pausedAt = now;
+      }
     }
   }
 
-  public long getPositionMs() {
-    if (startedAt == -1) return 0;
+  public synchronized long getPositionMs() {
+    if (startedAt == -1) {
+      return 0;
+    }
     long end = (pausedAt != -1) ? pausedAt : System.currentTimeMillis();
-    return end - startedAt - pauseDuration;
+    return Math.max(0L, end - startedAt - pauseDuration);
   }
 
-  public void seek(long positionMs) {
+  public synchronized void seek(long positionMs) {
+    long clamped = Math.max(0L, positionMs);
     long now = System.currentTimeMillis();
     if (pausedAt != -1) {
-      startedAt = pausedAt - positionMs;
+      startedAt = pausedAt - clamped;
       pauseDuration = 0;
     } else {
-      startedAt = now - positionMs;
+      startedAt = now - clamped;
       pauseDuration = 0;
     }
   }

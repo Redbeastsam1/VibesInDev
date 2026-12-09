@@ -2,14 +2,21 @@ package dev.redbeastsam.vibesindev.party;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.playback.PlaybackSession;
+import dev.redbeastsam.vibesindev.playback.PlaybackState;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import org.bukkit.ChatColor;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
 
 public final class MusicPartyManager {
   private final VibesInDevPlugin plugin;
+  private final Object stateLock = new Object();
   private final Map<UUID, BukkitTask> ownerGraceTasks = new ConcurrentHashMap<>();
   private final Map<UUID, BukkitTask> memberGraceTasks = new ConcurrentHashMap<>();
   private final Map<UUID, UUID> lastKnownParties = new ConcurrentHashMap<>();
@@ -19,8 +26,14 @@ public final class MusicPartyManager {
   }
 
   public void setPlayerParty(UUID player, MusicParty party) {
-    if (player != null && party != null) {
-      playerParties.put(player, party);
+    if (player == null || party == null) {
+      return;
+    }
+    synchronized (stateLock) {
+      if (parties.containsKey(party.getPartyId())) {
+        party.addMember(player);
+        playerParties.put(player, party);
+      }
     }
   }
 
@@ -44,6 +57,8 @@ public final class MusicPartyManager {
 
   private record PartyInvitation(UUID partyId, long expiresAt) {}
 
+  private record LeaveOutcome(PartyLeaveResult result, UUID disbandedPartyId) {}
+
   public record PartyLeaveResult(
       MusicParty party, UUID player, boolean wasOwner, UUID newOwner, boolean gracePeriodStarted) {}
 
@@ -60,17 +75,29 @@ public final class MusicPartyManager {
       throw new IllegalArgumentException("Owner cannot be null");
     }
 
-    /*
-     * A player can only belong to one party.
-     */
-    leaveParty(owner);
+    LeaveOutcome leaveOutcome;
+    MusicParty party;
+    synchronized (stateLock) {
+      /*
+       * A player can only belong to one party.
+       */
+      leaveOutcome = leavePartyDetailedLocked(owner);
 
-    int maxQueueSize = plugin.getConfig().getInt("limits.max-queue-size", 100);
-    MusicParty party = new MusicParty(owner, maxQueueSize);
+      int maxQueueSize =
+          (plugin.getConfig() != null)
+              ? plugin.getConfig().getInt("limits.max-queue-size", 100)
+              : 100;
+      party = new MusicParty(owner, maxQueueSize);
 
-    parties.put(party.getPartyId(), party);
+      parties.put(party.getPartyId(), party);
+      playerParties.put(owner, party);
+      lastKnownParties.remove(owner);
+    }
 
-    playerParties.put(owner, party);
+    if (leaveOutcome != null && leaveOutcome.disbandedPartyId() != null) {
+      notifyDisband(leaveOutcome.disbandedPartyId());
+    }
+    stopPlayerStream(owner);
 
     return party;
   }
@@ -112,38 +139,41 @@ public final class MusicPartyManager {
       return false;
     }
 
-    MusicParty party = parties.get(partyId);
-
-    if (party == null) {
-      return false;
-    }
-
-    /*
-     * Remove the player from their existing party.
-     */
-    MusicParty existing = playerParties.get(player);
-
-    if (existing != null) {
-      if (existing == party) {
-        return true;
+    MusicParty party;
+    LeaveOutcome leaveOutcome = null;
+    synchronized (stateLock) {
+      party = parties.get(partyId);
+      if (party == null) {
+        return false;
       }
 
-      leaveParty(player);
+      /*
+       * Remove the player from their existing party.
+       */
+      MusicParty existing = playerParties.get(player);
+      if (existing != null) {
+        if (existing == party) {
+          return true;
+        }
+        leaveOutcome = leavePartyDetailedLocked(player);
+      }
+
+      /*
+       * Remove the invitation once it is used.
+       */
+      invitations.remove(player);
+      lastKnownParties.remove(player);
+      cancelTask(memberGraceTasks.remove(player));
+
+      party.addMember(player);
+      playerParties.put(player, party);
     }
 
-    /*
-     * Remove the invitation once it is used.
-     */
-    invitations.remove(player);
-
-    party.addMember(player);
-
-    playerParties.put(player, party);
-
-    org.bukkit.entity.Player onlinePlayer = plugin.getServer().getPlayer(player);
-    if (onlinePlayer != null && onlinePlayer.isOnline() && plugin.playback() != null) {
-      plugin.playback().syncNewPartyMember(onlinePlayer, party);
+    if (leaveOutcome != null && leaveOutcome.disbandedPartyId() != null) {
+      notifyDisband(leaveOutcome.disbandedPartyId());
     }
+    stopPlayerStream(player);
+    syncOnlineMember(player, party);
 
     return true;
   }
@@ -157,26 +187,20 @@ public final class MusicPartyManager {
       return false;
     }
 
-    MusicParty party = playerParties.get(owner);
+    synchronized (stateLock) {
+      MusicParty party = playerParties.get(owner);
 
-    if (party == null) {
-      return false;
+      if (party == null || !party.isOwner(owner) || party.hasMember(player)) {
+        return false;
+      }
+
+      invitations.put(
+          player,
+          new PartyInvitation(
+              party.getPartyId(), System.currentTimeMillis() + INVITE_TIMEOUT_MILLIS));
+
+      return true;
     }
-
-    if (!party.isOwner(owner)) {
-      return false;
-    }
-
-    if (party.hasMember(player)) {
-      return false;
-    }
-
-    invitations.put(
-        player,
-        new PartyInvitation(
-            party.getPartyId(), System.currentTimeMillis() + INVITE_TIMEOUT_MILLIS));
-
-    return true;
   }
 
   // ============================================================
@@ -199,21 +223,25 @@ public final class MusicPartyManager {
       return AcceptInvitationResult.NO_INVITATION;
     }
 
-    PartyInvitation invitation = invitations.remove(player);
+    UUID targetPartyId;
+    synchronized (stateLock) {
+      PartyInvitation invitation = invitations.remove(player);
 
-    if (invitation == null) {
-      return AcceptInvitationResult.NO_INVITATION;
+      if (invitation == null) {
+        return AcceptInvitationResult.NO_INVITATION;
+      }
+
+      if (invitation.expiresAt() < System.currentTimeMillis()) {
+        return AcceptInvitationResult.EXPIRED;
+      }
+
+      targetPartyId = invitation.partyId();
+      if (parties.get(targetPartyId) == null) {
+        return AcceptInvitationResult.PARTY_DISBANDED;
+      }
     }
 
-    if (invitation.expiresAt() < System.currentTimeMillis()) {
-      return AcceptInvitationResult.EXPIRED;
-    }
-
-    if (parties.get(invitation.partyId()) == null) {
-      return AcceptInvitationResult.PARTY_DISBANDED;
-    }
-
-    return joinParty(player, invitation.partyId())
+    return joinParty(player, targetPartyId)
         ? AcceptInvitationResult.SUCCESS
         : AcceptInvitationResult.PARTY_DISBANDED;
   }
@@ -227,18 +255,20 @@ public final class MusicPartyManager {
       return null;
     }
 
-    PartyInvitation invitation = invitations.get(player);
+    synchronized (stateLock) {
+      PartyInvitation invitation = invitations.get(player);
 
-    if (invitation == null) {
-      return null;
+      if (invitation == null) {
+        return null;
+      }
+
+      if (invitation.expiresAt() < System.currentTimeMillis()) {
+        invitations.remove(player, invitation);
+        return null;
+      }
+
+      return parties.get(invitation.partyId());
     }
-
-    if (invitation.expiresAt() < System.currentTimeMillis()) {
-      invitations.remove(player, invitation);
-      return null;
-    }
-
-    return parties.get(invitation.partyId());
   }
 
   // ============================================================
@@ -255,6 +285,24 @@ public final class MusicPartyManager {
       return null;
     }
 
+    LeaveOutcome outcome;
+    synchronized (stateLock) {
+      outcome = leavePartyDetailedLocked(player);
+    }
+
+    if (outcome == null) {
+      return null;
+    }
+
+    stopPlayerStream(player);
+    if (outcome.disbandedPartyId() != null) {
+      notifyDisband(outcome.disbandedPartyId());
+    }
+
+    return outcome.result();
+  }
+
+  private LeaveOutcome leavePartyDetailedLocked(UUID player) {
     MusicParty party = playerParties.remove(player);
     if (party == null) {
       return null;
@@ -263,11 +311,9 @@ public final class MusicPartyManager {
     boolean wasOwner = party.isOwner(player);
 
     if (wasOwner) {
-      BukkitTask task = ownerGraceTasks.remove(party.getPartyId());
-      if (task != null) task.cancel();
+      cancelTask(ownerGraceTasks.remove(party.getPartyId()));
     }
-    BukkitTask memTask = memberGraceTasks.remove(player);
-    if (memTask != null) memTask.cancel();
+    cancelTask(memberGraceTasks.remove(player));
 
     party.removeMember(player);
     lastKnownParties.remove(player);
@@ -275,15 +321,18 @@ public final class MusicPartyManager {
     UUID newOwner = null;
 
     if (wasOwner && !party.isEmpty()) {
-      newOwner = party.getMembers().get(0);
+      newOwner = selectNextOwnerLocked(party);
       party.setOwner(newOwner);
     }
 
+    UUID disbandedPartyId = null;
     if (party.isEmpty()) {
-      cleanupDisbandedParty(party);
+      disbandedPartyId = party.getPartyId();
+      cleanupDisbandedPartyLocked(party);
     }
 
-    return new PartyLeaveResult(party, player, wasOwner, newOwner, false);
+    return new LeaveOutcome(
+        new PartyLeaveResult(party, player, wasOwner, newOwner, false), disbandedPartyId);
   }
 
   // ============================================================
@@ -291,32 +340,41 @@ public final class MusicPartyManager {
   // ============================================================
 
   public boolean disbandParty(UUID player) {
-    MusicParty party = playerParties.get(player);
-
-    if (party == null) {
+    if (player == null) {
       return false;
     }
 
-    if (!party.isOwner(player)) {
-      return false;
+    UUID partyId;
+    List<UUID> membersToStop;
+    synchronized (stateLock) {
+      MusicParty party = playerParties.get(player);
+
+      if (party == null || !party.isOwner(player)) {
+        return false;
+      }
+
+      partyId = party.getPartyId();
+      membersToStop = party.getMembers();
+      cleanupDisbandedPartyLocked(party);
     }
 
-    cleanupDisbandedParty(party);
+    for (UUID member : membersToStop) {
+      stopPlayerStream(member);
+    }
+    notifyDisband(partyId);
 
     return true;
   }
 
-  private void cleanupDisbandedParty(MusicParty party) {
+  private void cleanupDisbandedPartyLocked(MusicParty party) {
     UUID partyId = party.getPartyId();
-    BukkitTask ownerTask = ownerGraceTasks.remove(partyId);
-    if (ownerTask != null) ownerTask.cancel();
+    cancelTask(ownerGraceTasks.remove(partyId));
 
     parties.remove(partyId);
 
     for (UUID member : party.getMembers()) {
-      playerParties.remove(member);
-      BukkitTask memberTask = memberGraceTasks.remove(member);
-      if (memberTask != null) memberTask.cancel();
+      playerParties.remove(member, party);
+      cancelTask(memberGraceTasks.remove(member));
     }
 
     lastKnownParties.entrySet().removeIf(entry -> partyId.equals(entry.getValue()));
@@ -326,13 +384,6 @@ public final class MusicPartyManager {
     party.clearCurrentTrack();
     party.setPaused(false);
     party.setAutoPaused(false);
-
-    if (plugin.playback() != null) {
-      plugin.playback().onPartyDisband(partyId);
-    }
-    if (plugin.recommendations() != null) {
-      plugin.recommendations().onPartyDisband(partyId);
-    }
   }
 
   // ============================================================
@@ -345,24 +396,32 @@ public final class MusicPartyManager {
       return false;
     }
 
-    MusicParty party = playerParties.get(owner);
+    UUID disbandedPartyId = null;
+    synchronized (stateLock) {
+      MusicParty party = playerParties.get(owner);
 
-    if (party == null || !party.isOwner(owner) || !party.hasMember(player)) {
-      return false;
+      if (party == null || !party.isOwner(owner) || !party.hasMember(player)) {
+        return false;
+      }
+
+      if (!party.removeMember(player)) {
+        return false;
+      }
+
+      playerParties.remove(player, party);
+      invitations.remove(player);
+      lastKnownParties.remove(player);
+      cancelTask(memberGraceTasks.remove(player));
+
+      if (party.isEmpty()) {
+        disbandedPartyId = party.getPartyId();
+        cleanupDisbandedPartyLocked(party);
+      }
     }
 
-    if (!party.removeMember(player)) {
-      return false;
-    }
-
-    playerParties.remove(player);
-    invitations.remove(player);
-    lastKnownParties.remove(player);
-    BukkitTask memberTask = memberGraceTasks.remove(player);
-    if (memberTask != null) memberTask.cancel();
-
-    if (party.isEmpty()) {
-      cleanupDisbandedParty(party);
+    stopPlayerStream(player);
+    if (disbandedPartyId != null) {
+      notifyDisband(disbandedPartyId);
     }
 
     return true;
@@ -374,18 +433,18 @@ public final class MusicPartyManager {
       return false;
     }
 
-    MusicParty party = playerParties.get(owner);
+    synchronized (stateLock) {
+      MusicParty party = playerParties.get(owner);
 
-    if (party == null || !party.isOwner(owner) || !party.hasMember(newOwner)) {
-      return false;
+      if (party == null || !party.isOwner(owner) || !party.hasMember(newOwner)) {
+        return false;
+      }
+
+      cancelTask(ownerGraceTasks.remove(party.getPartyId()));
+      party.setOwner(newOwner);
+
+      return true;
     }
-
-    BukkitTask task = ownerGraceTasks.remove(party.getPartyId());
-    if (task != null) task.cancel();
-
-    party.setOwner(newOwner);
-
-    return true;
   }
 
   /** Returns the owner of the player's current party. */
@@ -538,32 +597,55 @@ public final class MusicPartyManager {
   // ============================================================
 
   public void handlePlayerJoin(UUID player) {
-    MusicParty party = playerParties.get(player);
-    if (party != null) {
-      if (party.isOwner(player)) {
-        BukkitTask task = ownerGraceTasks.remove(party.getPartyId());
-        if (task != null) {
-          task.cancel();
+    if (player == null) {
+      return;
+    }
+
+    MusicParty joinedParty = null;
+    synchronized (stateLock) {
+      MusicParty party = playerParties.get(player);
+      if (party != null) {
+        if (party.isOwner(player)) {
+          cancelTask(ownerGraceTasks.remove(party.getPartyId()));
         }
-      }
-      BukkitTask memberTask = memberGraceTasks.remove(player);
-      if (memberTask != null) {
-        memberTask.cancel();
-      }
-    } else {
-      // Reconnecting player: check if their previous party still exists
-      UUID lastPartyId = lastKnownParties.get(player);
-      if (lastPartyId != null) {
-        MusicParty lastParty = parties.get(lastPartyId);
-        if (lastParty != null && !lastParty.isEmpty()) {
-          lastParty.addMember(player);
-          playerParties.put(player, lastParty);
-          BukkitTask memberTask = memberGraceTasks.remove(player);
-          if (memberTask != null) {
-            memberTask.cancel();
+        cancelTask(memberGraceTasks.remove(player));
+        joinedParty = party;
+      } else {
+        // Reconnecting player: check if their previous party still exists
+        UUID lastPartyId = lastKnownParties.get(player);
+        if (lastPartyId != null) {
+          MusicParty lastParty = parties.get(lastPartyId);
+          if (lastParty != null && !lastParty.isEmpty()) {
+            lastParty.addMember(player);
+            playerParties.put(player, lastParty);
+            cancelTask(memberGraceTasks.remove(player));
+            joinedParty = lastParty;
           }
         }
       }
+    }
+
+    if (joinedParty != null && plugin.playback() != null) {
+      final MusicParty targetParty = joinedParty;
+      scheduleTaskLater(
+          () -> {
+            Player onlinePlayer =
+                (plugin.getServer() != null) ? plugin.getServer().getPlayer(player) : null;
+            if (onlinePlayer == null || !onlinePlayer.isOnline() || plugin.playback() == null) {
+              return;
+            }
+            boolean stillMember;
+            synchronized (stateLock) {
+              stillMember =
+                  parties.get(targetParty.getPartyId()) == targetParty
+                      && targetParty.hasMember(player)
+                      && playerParties.get(player) == targetParty;
+            }
+            if (stillMember) {
+              plugin.playback().syncNewPartyMember(onlinePlayer, targetParty);
+            }
+          },
+          1L);
     }
   }
 
@@ -572,136 +654,144 @@ public final class MusicPartyManager {
       return null;
     }
 
-    invitations.remove(player);
+    synchronized (stateLock) {
+      invitations.remove(player);
 
-    MusicParty party = playerParties.get(player);
-    if (party == null) {
-      return null;
-    }
-
-    lastKnownParties.put(player, party.getPartyId());
-
-    boolean hasAnyOnline = false;
-    for (UUID member : party.getMembers()) {
-      if (member.equals(player)) continue;
-      org.bukkit.entity.Player online = plugin.getServer().getPlayer(member);
-      if (online != null && online.isOnline()) {
-        hasAnyOnline = true;
-        break;
+      MusicParty party = playerParties.get(player);
+      if (party == null) {
+        return null;
       }
-    }
 
-    if (!hasAnyOnline) {
-      // All members of the party are offline! Auto-pause party playback
-      if (party.getCurrentTrack() != null && !party.isPaused()) {
+      UUID partyId = party.getPartyId();
+      lastKnownParties.put(player, partyId);
+
+      boolean hasAnyOnline = false;
+      for (UUID member : party.getMembers()) {
+        if (!member.equals(player) && isPlayerOnline(member)) {
+          hasAnyOnline = true;
+          break;
+        }
+      }
+
+      if (!hasAnyOnline && party.getCurrentTrack() != null && !party.isPaused()) {
+        // All members of the party are offline! Auto-pause party playback
         party.setAutoPaused(true);
         party.setPaused(true);
-        dev.redbeastsam.vibesindev.playback.PlaybackSession session =
-            plugin.playback().getSession(party.getPartyId());
-        if (session != null
-            && session.getState() == dev.redbeastsam.vibesindev.playback.PlaybackState.PLAYING) {
-          session.setState(dev.redbeastsam.vibesindev.playback.PlaybackState.PAUSED);
+        if (plugin.playback() != null) {
+          PlaybackSession session = plugin.playback().getSession(partyId);
+          if (session != null && session.getState() == PlaybackState.PLAYING) {
+            session.setState(PlaybackState.PAUSED);
+          }
         }
-        plugin
-            .getLogger()
-            .info(
-                "[VibesInDev] Auto-paused party "
-                    + party.getPartyId()
-                    + " because all members are offline.");
+        if (plugin.getLogger() != null) {
+          plugin
+              .getLogger()
+              .info(
+                  "[VibesInDev] Auto-paused party "
+                      + partyId
+                      + " because all members are offline.");
+        }
+      }
+
+      int graceSeconds =
+          (plugin.getConfig() != null)
+              ? plugin.getConfig().getInt("party.disconnect-grace-seconds", 180)
+              : 180;
+      long ticks = Math.max(0L, graceSeconds * 20L);
+
+      if (party.isOwner(player)) {
+        cancelTask(ownerGraceTasks.remove(partyId));
+
+        final BukkitTask[] scheduledTask = new BukkitTask[1];
+        BukkitTask task =
+            scheduleTaskLater(
+                () -> handleOwnerGraceExpiry(player, party, scheduledTask[0]), ticks);
+        if (task != null) {
+          scheduledTask[0] = task;
+          ownerGraceTasks.put(partyId, task);
+        }
+        return new PartyLeaveResult(party, player, true, null, true);
+      } else {
+        // Disconnect grace period for members: keep member in party so they can rejoin smoothly
+        cancelTask(memberGraceTasks.remove(player));
+
+        final BukkitTask[] scheduledTask = new BukkitTask[1];
+        BukkitTask task =
+            scheduleTaskLater(
+                () -> handleMemberGraceExpiry(player, party, scheduledTask[0]), ticks);
+        if (task != null) {
+          scheduledTask[0] = task;
+          memberGraceTasks.put(player, task);
+        }
+        return new PartyLeaveResult(party, player, false, null, true);
+      }
+    }
+  }
+
+  private void handleOwnerGraceExpiry(UUID oldOwner, MusicParty party, BukkitTask expectedTask) {
+    UUID partyId = party.getPartyId();
+    UUID newOwner = null;
+    List<UUID> remainingMembers = List.of();
+    boolean disbanded = false;
+
+    synchronized (stateLock) {
+      BukkitTask currentTask = ownerGraceTasks.get(partyId);
+      if (expectedTask != null && currentTask != expectedTask) {
+        return;
+      }
+      ownerGraceTasks.remove(partyId);
+
+      if (parties.get(partyId) != party || !party.isOwner(oldOwner)) {
+        return;
+      }
+
+      party.removeMember(oldOwner);
+      playerParties.remove(oldOwner, party);
+      lastKnownParties.remove(oldOwner, partyId);
+      cancelTask(memberGraceTasks.remove(oldOwner));
+
+      newOwner = selectNextOwnerLocked(party);
+      if (newOwner != null) {
+        party.setOwner(newOwner);
+        remainingMembers = party.getMembers();
+      } else {
+        cleanupDisbandedPartyLocked(party);
+        disbanded = true;
       }
     }
 
-    int graceSeconds = plugin.getConfig().getInt("party.disconnect-grace-seconds", 180);
-    long ticks = graceSeconds * 20L;
+    if (disbanded) {
+      notifyDisband(partyId);
+    } else if (newOwner != null) {
+      notifyOwnershipTransferred(newOwner, remainingMembers);
+    }
+  }
 
-    if (party.isOwner(player)) {
-      BukkitTask oldTask = ownerGraceTasks.remove(party.getPartyId());
-      if (oldTask != null) oldTask.cancel();
+  private void handleMemberGraceExpiry(UUID member, MusicParty party, BukkitTask expectedTask) {
+    UUID disbandedPartyId = null;
+    boolean left = false;
 
-      BukkitTask task =
-          plugin
-              .getServer()
-              .getScheduler()
-              .runTaskLater(
-                  plugin,
-                  () -> {
-                    ownerGraceTasks.remove(party.getPartyId());
+    synchronized (stateLock) {
+      BukkitTask currentTask = memberGraceTasks.get(member);
+      if (expectedTask != null && currentTask != expectedTask) {
+        return;
+      }
+      memberGraceTasks.remove(member);
 
-                    if (party.isOwner(player)) {
-                      UUID newOwner = null;
-                      for (UUID member : party.getMembers()) {
-                        if (!member.equals(player)) {
-                          org.bukkit.entity.Player online = plugin.getServer().getPlayer(member);
-                          if (online != null && online.isOnline()) {
-                            newOwner = member;
-                            break;
-                          }
-                        }
-                      }
-                      if (newOwner == null) {
-                        for (UUID member : party.getMembers()) {
-                          if (!member.equals(player)) {
-                            newOwner = member;
-                            break;
-                          }
-                        }
-                      }
+      if (!isPlayerOnline(member) && playerParties.get(member) == party) {
+        LeaveOutcome outcome = leavePartyDetailedLocked(member);
+        if (outcome != null) {
+          left = true;
+          disbandedPartyId = outcome.disbandedPartyId();
+        }
+      }
+    }
 
-                      if (newOwner != null) {
-                        party.setOwner(newOwner);
-
-                        org.bukkit.entity.Player pNew = plugin.getServer().getPlayer(newOwner);
-                        if (pNew != null && pNew.isOnline()) {
-                          pNew.sendMessage(
-                              org.bukkit.ChatColor.GREEN
-                                  + "You are now the party owner because the previous owner's grace"
-                                  + " period expired.");
-                        }
-
-                        for (UUID member : party.getMembers()) {
-                          if (member.equals(newOwner)) continue;
-                          org.bukkit.entity.Player p = plugin.getServer().getPlayer(member);
-                          if (p != null && p.isOnline()) {
-                            p.sendMessage(
-                                org.bukkit.ChatColor.YELLOW
-                                    + "Party ownership transferred to "
-                                    + org.bukkit.ChatColor.AQUA
-                                    + plugin.getServer().getOfflinePlayer(newOwner).getName()
-                                    + org.bukkit.ChatColor.YELLOW
-                                    + ".");
-                          }
-                        }
-                      } else {
-                        disbandParty(player);
-                      }
-                    }
-                  },
-                  ticks);
-
-      ownerGraceTasks.put(party.getPartyId(), task);
-      return new PartyLeaveResult(party, player, true, null, true);
-    } else {
-      // Disconnect grace period for members: keep member in party so they can rejoin smoothly
-      BukkitTask oldTask = memberGraceTasks.remove(player);
-      if (oldTask != null) oldTask.cancel();
-
-      BukkitTask task =
-          plugin
-              .getServer()
-              .getScheduler()
-              .runTaskLater(
-                  plugin,
-                  () -> {
-                    memberGraceTasks.remove(player);
-                    org.bukkit.entity.Player online = plugin.getServer().getPlayer(player);
-                    if (online == null || !online.isOnline()) {
-                      leavePartyDetailed(player);
-                    }
-                  },
-                  ticks);
-
-      memberGraceTasks.put(player, task);
-      return new PartyLeaveResult(party, player, false, null, true);
+    if (left) {
+      stopPlayerStream(member);
+      if (disbandedPartyId != null) {
+        notifyDisband(disbandedPartyId);
+      }
     }
   }
 
@@ -710,21 +800,134 @@ public final class MusicPartyManager {
   // ============================================================
 
   public void shutdown() {
-    for (BukkitTask task : ownerGraceTasks.values()) {
+    synchronized (stateLock) {
+      for (BukkitTask task : ownerGraceTasks.values()) {
+        cancelTask(task);
+      }
+      ownerGraceTasks.clear();
+
+      for (BukkitTask task : memberGraceTasks.values()) {
+        cancelTask(task);
+      }
+      memberGraceTasks.clear();
+
+      lastKnownParties.clear();
+      parties.clear();
+      playerParties.clear();
+      invitations.clear();
+    }
+  }
+
+  // ============================================================
+  // HELPERS
+  // ============================================================
+
+  private UUID selectNextOwnerLocked(MusicParty party) {
+    List<UUID> members = party.getMembers();
+    if (members.isEmpty()) {
+      return null;
+    }
+    return members.stream()
+        .filter(this::isPlayerOnline)
+        .findFirst()
+        .orElseGet(() -> members.get(0));
+  }
+
+  private boolean isPlayerOnline(UUID playerUuid) {
+    if (playerUuid == null || plugin.getServer() == null) {
+      return false;
+    }
+    Player player = plugin.getServer().getPlayer(playerUuid);
+    return player != null && player.isOnline();
+  }
+
+  private void stopPlayerStream(UUID playerUuid) {
+    if (playerUuid == null || plugin.getServer() == null || plugin.network() == null) {
+      return;
+    }
+    Player player = plugin.getServer().getPlayer(playerUuid);
+    if (player != null && player.isOnline()) {
+      plugin.network().stop(player);
+    }
+  }
+
+  private void syncOnlineMember(UUID playerUuid, MusicParty party) {
+    if (playerUuid == null || party == null || plugin.getServer() == null || plugin.playback() == null) {
+      return;
+    }
+    Player onlinePlayer = plugin.getServer().getPlayer(playerUuid);
+    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+      plugin.playback().syncNewPartyMember(onlinePlayer, party);
+    }
+  }
+
+  private void notifyDisband(UUID partyId) {
+    if (plugin.playback() != null) {
+      plugin.playback().onPartyDisband(partyId);
+    }
+    if (plugin.recommendations() != null) {
+      plugin.recommendations().onPartyDisband(partyId);
+    }
+  }
+
+  private void notifyOwnershipTransferred(UUID newOwner, List<UUID> remainingMembers) {
+    if (plugin.getServer() == null) {
+      return;
+    }
+    Player pNew = plugin.getServer().getPlayer(newOwner);
+    if (pNew != null && pNew.isOnline()) {
+      pNew.sendMessage(
+          ChatColor.GREEN
+              + "You are now the party owner because the previous owner's grace period expired.");
+    }
+
+    String newOwnerName = resolvePlayerName(newOwner);
+    for (UUID member : remainingMembers) {
+      if (member.equals(newOwner)) {
+        continue;
+      }
+      Player p = plugin.getServer().getPlayer(member);
+      if (p != null && p.isOnline()) {
+        p.sendMessage(
+            ChatColor.YELLOW
+                + "Party ownership transferred to "
+                + ChatColor.AQUA
+                + newOwnerName
+                + ChatColor.YELLOW
+                + ".");
+      }
+    }
+  }
+
+  private String resolvePlayerName(UUID playerUuid) {
+    if (plugin.getServer() == null) {
+      return playerUuid.toString();
+    }
+    Player online = plugin.getServer().getPlayer(playerUuid);
+    if (online != null && online.getName() != null) {
+      return online.getName();
+    }
+    OfflinePlayer offline = plugin.getServer().getOfflinePlayer(playerUuid);
+    if (offline != null && offline.getName() != null) {
+      return offline.getName();
+    }
+    return playerUuid.toString();
+  }
+
+  private BukkitTask scheduleTaskLater(Runnable task, long delayTicks) {
+    if (plugin.getServer() == null) {
+      return null;
+    }
+    BukkitScheduler scheduler = plugin.getServer().getScheduler();
+    if (scheduler == null) {
+      return null;
+    }
+    return scheduler.runTaskLater(plugin, task, delayTicks);
+  }
+
+  private void cancelTask(BukkitTask task) {
+    if (task != null) {
       task.cancel();
     }
-    ownerGraceTasks.clear();
-
-    for (BukkitTask task : memberGraceTasks.values()) {
-      task.cancel();
-    }
-    memberGraceTasks.clear();
-    lastKnownParties.clear();
-
-    parties.clear();
-
-    playerParties.clear();
-
-    invitations.clear();
   }
 }

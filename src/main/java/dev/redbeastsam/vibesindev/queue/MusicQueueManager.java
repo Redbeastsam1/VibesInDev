@@ -28,88 +28,118 @@ public final class MusicQueueManager {
 
   public void enqueue(UUID player, Track track) {
     if (player == null || track == null) return;
-    Deque<Track> queue = queues.computeIfAbsent(player, ignored -> new ArrayDeque<>());
 
-    int queueLimit = plugin.getConfig().getInt("limits.max-queue-size", 100);
+    int queueLimit = getMaxQueueSize();
 
-    synchronized (queue) {
-      if (queue.size() >= queueLimit) {
-        throw new IllegalStateException("Queue is full (maximum " + queueLimit + " tracks).");
+    while (true) {
+      Deque<Track> queue = queues.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        if (queue.size() >= queueLimit) {
+          throw new IllegalStateException("Queue is full (maximum " + queueLimit + " tracks).");
+        }
+
+        insertTrack(queue, track, isShuffle(player));
+        return;
       }
-
-      insertTrack(queue, track, isShuffle(player));
     }
   }
 
   public void pushFront(UUID player, Track track) {
     if (player == null || track == null) return;
-    Deque<Track> queue = queues.computeIfAbsent(player, ignored -> new ArrayDeque<>());
-    synchronized (queue) {
-      queue.addFirst(track);
+
+    int maxPushSize = Math.max(getMaxQueueSize(), 0) + 10;
+
+    while (true) {
+      Deque<Track> queue = queues.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        queue.addFirst(track);
+        while (queue.size() > maxPushSize) {
+          queue.pollLast();
+        }
+        return;
+      }
     }
   }
 
   public Track advance(UUID player, Track completedTrack, boolean naturalCompletion) {
+    if (player == null) {
+      return null;
+    }
     RepeatMode repeat = getRepeatMode(player);
 
     if (naturalCompletion && repeat == RepeatMode.TRACK && completedTrack != null) {
       return completedTrack;
     }
 
-    Deque<Track> queue = queues.get(player);
-    if (queue == null) {
-      if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
-        return completedTrack;
-      }
-      return null;
-    }
-
-    boolean shuffled = isShuffle(player);
-    synchronized (queue) {
-      Track track = queue.pollFirst();
-
-      if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
-        if (track == null) {
-          track = completedTrack;
-        } else {
-          insertTrack(queue, completedTrack, shuffled);
-        }
-      }
-
-      if (track != null && shuffled && queue.size() > 1) {
-        promoteRandomHead(queue);
-      }
-
-      if (queue.isEmpty()) {
-        queues.remove(player, queue);
-      }
-      return track;
-    }
-  }
-
-  public Track peekNext(UUID player, Track completedTrack, boolean naturalCompletion) {
-    RepeatMode repeat = getRepeatMode(player);
-
-    if (naturalCompletion && repeat == RepeatMode.TRACK && completedTrack != null) {
-      return completedTrack;
-    }
-
-    Deque<Track> queue = queues.get(player);
-    if (queue == null) {
-      if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
-        return completedTrack;
-      }
-      return null;
-    }
-
-    synchronized (queue) {
-      if (queue.isEmpty()) {
+    while (true) {
+      Deque<Track> queue = queues.get(player);
+      if (queue == null) {
         if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
           return completedTrack;
         }
         return null;
       }
-      return queue.peekFirst();
+
+      boolean shuffled = isShuffle(player);
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        Track track = queue.pollFirst();
+
+        if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
+          if (track == null) {
+            track = completedTrack;
+          } else {
+            insertTrack(queue, completedTrack, shuffled);
+          }
+        }
+
+        if (queue.isEmpty()) {
+          queues.remove(player, queue);
+        }
+        return track;
+      }
+    }
+  }
+
+  public Track peekNext(UUID player, Track completedTrack, boolean naturalCompletion) {
+    if (player == null) {
+      return null;
+    }
+    RepeatMode repeat = getRepeatMode(player);
+
+    if (naturalCompletion && repeat == RepeatMode.TRACK && completedTrack != null) {
+      return completedTrack;
+    }
+
+    while (true) {
+      Deque<Track> queue = queues.get(player);
+      if (queue == null) {
+        if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
+          return completedTrack;
+        }
+        return null;
+      }
+
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        if (queue.isEmpty()) {
+          if (naturalCompletion && repeat == RepeatMode.QUEUE && completedTrack != null) {
+            return completedTrack;
+          }
+          return null;
+        }
+        return queue.peekFirst();
+      }
     }
   }
 
@@ -126,18 +156,14 @@ public final class MusicQueueManager {
     }
   }
 
-  private void promoteRandomHead(Deque<Track> queue) {
-    if (queue.size() <= 1) {
-      return;
-    }
-    List<Track> list = new ArrayList<>(queue);
-    int pickedIndex = java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size());
-    if (pickedIndex != 0) {
-      Track chosen = list.remove(pickedIndex);
-      list.add(0, chosen);
-      queue.clear();
-      queue.addAll(list);
-    }
+  private int getMaxQueueSize() {
+    var config = plugin.getConfig();
+    return config != null ? config.getInt("limits.max-queue-size", 100) : 100;
+  }
+
+  private int getHistoryLimit() {
+    var config = plugin.getConfig();
+    return config != null ? config.getInt("playback.history-limit", 50) : 50;
   }
 
   public Track dequeue(UUID player) {
@@ -145,18 +171,30 @@ public final class MusicQueueManager {
   }
 
   public RepeatMode getRepeatMode(UUID player) {
+    if (player == null) {
+      return RepeatMode.OFF;
+    }
     return repeatModes.getOrDefault(player, RepeatMode.OFF);
   }
 
   public void setRepeatMode(UUID player, RepeatMode mode) {
-    repeatModes.put(player, mode);
+    if (player == null) {
+      return;
+    }
+    repeatModes.put(player, mode == null ? RepeatMode.OFF : mode);
   }
 
   public boolean isShuffle(UUID player) {
+    if (player == null) {
+      return false;
+    }
     return shuffles.getOrDefault(player, false);
   }
 
   public void setShuffle(UUID player, boolean enabled) {
+    if (player == null) {
+      return;
+    }
     boolean wasEnabled = isShuffle(player);
     shuffles.put(player, enabled);
 
@@ -164,7 +202,7 @@ public final class MusicQueueManager {
       Deque<Track> queue = queues.get(player);
       if (queue != null) {
         synchronized (queue) {
-          if (queue.size() > 1) {
+          if (queues.get(player) == queue && queue.size() > 1) {
             List<Track> list = new ArrayList<>(queue);
             java.util.Collections.shuffle(list);
             queue.clear();
@@ -176,6 +214,9 @@ public final class MusicQueueManager {
   }
 
   public void setCurrent(UUID player, Track track) {
+    if (player == null) {
+      return;
+    }
     if (track == null) {
       current.remove(player);
     } else {
@@ -184,54 +225,83 @@ public final class MusicQueueManager {
   }
 
   public Track current(UUID player) {
+    if (player == null) {
+      return null;
+    }
     return current.get(player);
   }
 
   public void addHistory(UUID player, Track track) {
-    if (track == null) {
+    if (player == null || track == null) {
       return;
     }
 
-    Deque<Track> playerHistory = history.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+    int historyLimit = getHistoryLimit();
+    while (true) {
+      Deque<Track> playerHistory = history.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+      synchronized (playerHistory) {
+        if (history.get(player) != playerHistory) {
+          continue;
+        }
+        playerHistory.addLast(track);
 
-    int historyLimit = plugin.getConfig().getInt("playback.history-limit", 50);
-    synchronized (playerHistory) {
-      playerHistory.addLast(track);
-
-      // Keep in-memory history bounded.
-      while (playerHistory.size() > historyLimit) {
-        playerHistory.pollFirst();
+        // Keep in-memory history bounded.
+        while (playerHistory.size() > historyLimit) {
+          playerHistory.pollFirst();
+        }
+        break;
       }
     }
 
     // Persist to the SQLite database asynchronously.
-    final UUID playerCopy = player;
-    final Track trackCopy = track;
-    plugin
-        .getServer()
-        .getScheduler()
-        .runTaskAsynchronously(plugin, () -> plugin.cache().persistHistory(playerCopy, trackCopy));
+    var server = plugin.getServer();
+    if (server != null) {
+      final UUID playerCopy = player;
+      final Track trackCopy = track;
+      server
+          .getScheduler()
+          .runTaskAsynchronously(
+              plugin,
+              () -> {
+                var cache = plugin.cache();
+                if (cache != null) {
+                  cache.persistHistory(playerCopy, trackCopy);
+                }
+              });
+    }
   }
 
   public Track previous(UUID player) {
-    Deque<Track> playerHistory = history.get(player);
-
-    if (playerHistory == null) {
+    if (player == null) {
       return null;
     }
+    ensureHistoryLoaded(player);
 
-    synchronized (playerHistory) {
-      Track track = playerHistory.pollLast();
-
-      if (playerHistory.isEmpty()) {
-        history.remove(player, playerHistory);
+    while (true) {
+      Deque<Track> playerHistory = history.get(player);
+      if (playerHistory == null) {
+        return null;
       }
 
-      return track;
+      synchronized (playerHistory) {
+        if (history.get(player) != playerHistory) {
+          continue;
+        }
+        Track track = playerHistory.pollLast();
+
+        if (playerHistory.isEmpty()) {
+          history.remove(player, playerHistory);
+        }
+
+        return track;
+      }
     }
   }
 
   public List<Track> list(UUID player) {
+    if (player == null) {
+      return List.of();
+    }
     Deque<Track> queue = queues.get(player);
 
     if (queue == null) {
@@ -248,6 +318,9 @@ public final class MusicQueueManager {
    * SQLite so it survives server restarts.
    */
   public List<Track> history(UUID player) {
+    if (player == null) {
+      return List.of();
+    }
     ensureHistoryLoaded(player);
     Deque<Track> playerHistory = history.get(player);
     if (playerHistory == null) {
@@ -263,90 +336,158 @@ public final class MusicQueueManager {
    * session.
    */
   private void ensureHistoryLoaded(UUID player) {
-    if (historyLoaded.contains(player)) {
+    if (player == null || historyLoaded.contains(player)) {
       return;
     }
-    historyLoaded.add(player);
-
-    List<Track> persisted = plugin.cache().loadHistory(player);
-    if (persisted.isEmpty()) {
+    var cache = plugin.cache();
+    if (cache == null) {
+      return;
+    }
+    if (!historyLoaded.add(player)) {
       return;
     }
 
-    Deque<Track> deque = history.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+    List<Track> persisted = cache.loadHistory(player);
+    if (persisted == null || persisted.isEmpty()) {
+      return;
+    }
+
     // persisted is newest-first; we want oldest-first in the deque (tail = most recent)
     // so reverse it before adding
     List<Track> reversed = new ArrayList<>(persisted);
     java.util.Collections.reverse(reversed);
-    synchronized (deque) {
-      if (deque.isEmpty()) { // Only seed if we have no in-session data yet
-        deque.addAll(reversed);
-        int historyLimit = plugin.getConfig().getInt("playback.history-limit", 50);
-        while (deque.size() > historyLimit) {
-          deque.pollFirst();
+    int historyLimit = getHistoryLimit();
+
+    while (true) {
+      Deque<Track> deque = history.computeIfAbsent(player, ignored -> new ArrayDeque<>());
+      synchronized (deque) {
+        if (history.get(player) != deque) {
+          continue;
         }
+        if (deque.isEmpty()) { // Only seed if we have no in-session data yet
+          deque.addAll(reversed);
+          while (deque.size() > historyLimit) {
+            deque.pollFirst();
+          }
+        }
+        return;
       }
     }
   }
 
   public boolean remove(UUID player, int index) {
-    Deque<Track> queue = queues.get(player);
-    if (queue == null) {
+    if (player == null) {
       return false;
     }
-
-    synchronized (queue) {
-      if (index < 0 || index >= queue.size()) {
+    while (true) {
+      Deque<Track> queue = queues.get(player);
+      if (queue == null) {
         return false;
       }
 
-      List<Track> list = new ArrayList<>(queue);
-      list.remove(index);
-      queue.clear();
-      queue.addAll(list);
-      if (queue.isEmpty()) {
-        queues.remove(player, queue);
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        if (index < 0 || index >= queue.size()) {
+          return false;
+        }
+
+        List<Track> list = new ArrayList<>(queue);
+        list.remove(index);
+        queue.clear();
+        queue.addAll(list);
+        if (queue.isEmpty()) {
+          queues.remove(player, queue);
+        }
+        return true;
       }
-      return true;
     }
   }
 
   public boolean move(UUID player, int from, int to) {
-    Deque<Track> queue = queues.get(player);
-    if (queue == null) {
+    if (player == null) {
       return false;
     }
-
-    synchronized (queue) {
-      if (from < 0 || from >= queue.size() || to < 0 || to >= queue.size()) {
+    while (true) {
+      Deque<Track> queue = queues.get(player);
+      if (queue == null) {
         return false;
       }
 
-      List<Track> list = new ArrayList<>(queue);
-      Track track = list.remove(from);
-      list.add(to, track);
-      queue.clear();
-      queue.addAll(list);
-      return true;
+      synchronized (queue) {
+        if (queues.get(player) != queue) {
+          continue;
+        }
+        if (from < 0 || from >= queue.size() || to < 0 || to >= queue.size()) {
+          return false;
+        }
+
+        List<Track> list = new ArrayList<>(queue);
+        Track track = list.remove(from);
+        list.add(to, track);
+        queue.clear();
+        queue.addAll(list);
+        return true;
+      }
     }
   }
 
   public void clearQueue(UUID player) {
-    queues.remove(player);
+    if (player == null) {
+      return;
+    }
+    Deque<Track> removed = queues.remove(player);
+    if (removed != null) {
+      synchronized (removed) {
+        removed.clear();
+      }
+    }
   }
 
   public void clearHistory(UUID player) {
-    history.remove(player);
+    if (player == null) {
+      return;
+    }
+    Deque<Track> removed = history.remove(player);
+    if (removed != null) {
+      synchronized (removed) {
+        removed.clear();
+      }
+    }
     historyLoaded.remove(player);
-    plugin
-        .getServer()
-        .getScheduler()
-        .runTaskAsynchronously(plugin, () -> plugin.cache().clearPlayerHistory(player));
+    var server = plugin.getServer();
+    if (server != null) {
+      server
+          .getScheduler()
+          .runTaskAsynchronously(
+              plugin,
+              () -> {
+                var cache = plugin.cache();
+                if (cache != null) {
+                  cache.clearPlayerHistory(player);
+                }
+              });
+    }
   }
 
   public void clear(UUID player) {
-    queues.remove(player);
-    history.remove(player);
+    if (player == null) {
+      return;
+    }
+    Deque<Track> removedQueue = queues.remove(player);
+    if (removedQueue != null) {
+      synchronized (removedQueue) {
+        removedQueue.clear();
+      }
+    }
+    Deque<Track> removedHistory = history.remove(player);
+    if (removedHistory != null) {
+      synchronized (removedHistory) {
+        removedHistory.clear();
+      }
+    }
+    historyLoaded.remove(player);
     current.remove(player);
     shuffles.remove(player);
     repeatModes.remove(player);

@@ -32,7 +32,9 @@ public final class MusicParty {
     this.partyId = UUID.randomUUID();
     this.owner = owner;
     this.maxQueueSize = maxQueueSize;
-    members.add(owner);
+    if (owner != null) {
+      members.add(owner);
+    }
   }
 
   // ============================================================
@@ -47,16 +49,16 @@ public final class MusicParty {
   // OWNER
   // ============================================================
 
-  public UUID getOwner() {
+  public synchronized UUID getOwner() {
     return owner;
   }
 
-  public void setOwner(UUID owner) {
+  public synchronized void setOwner(UUID owner) {
     this.owner = owner;
   }
 
-  public boolean isOwner(UUID player) {
-    return owner.equals(player);
+  public synchronized boolean isOwner(UUID player) {
+    return owner != null && owner.equals(player);
   }
 
   // ============================================================
@@ -132,10 +134,6 @@ public final class MusicParty {
       }
     }
 
-    if (next != null && shuffle && queue.size() > 1) {
-      promoteRandomHead();
-    }
-
     return next;
   }
 
@@ -149,20 +147,6 @@ public final class MusicParty {
       queue.addAll(list);
     } else {
       queue.addLast(track);
-    }
-  }
-
-  private void promoteRandomHead() {
-    if (queue.size() <= 1) {
-      return;
-    }
-    List<Track> list = new ArrayList<>(queue);
-    int pickedIndex = java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size());
-    if (pickedIndex != 0) {
-      Track chosen = list.remove(pickedIndex);
-      list.add(0, chosen);
-      queue.clear();
-      queue.addAll(list);
     }
   }
 
@@ -194,8 +178,13 @@ public final class MusicParty {
   }
 
   public synchronized void pushFront(Track track) {
-    if (track != null) {
-      queue.addFirst(track);
+    if (track == null) {
+      return;
+    }
+    int maxPushSize = Math.max(maxQueueSize, 0) + 10;
+    queue.addFirst(track);
+    while (queue.size() > maxPushSize) {
+      queue.pollLast();
     }
   }
 
@@ -225,15 +214,15 @@ public final class MusicParty {
   // CURRENT TRACK
   // ============================================================
 
-  public Track getCurrentTrack() {
+  public synchronized Track getCurrentTrack() {
     return currentTrack;
   }
 
-  public void setCurrentTrack(Track track) {
+  public synchronized void setCurrentTrack(Track track) {
     currentTrack = track;
   }
 
-  public void clearCurrentTrack() {
+  public synchronized void clearCurrentTrack() {
     currentTrack = null;
   }
 
@@ -241,19 +230,19 @@ public final class MusicParty {
   // PAUSED
   // ============================================================
 
-  public boolean isPaused() {
+  public synchronized boolean isPaused() {
     return paused;
   }
 
-  public void setPaused(boolean paused) {
+  public synchronized void setPaused(boolean paused) {
     this.paused = paused;
   }
 
-  public boolean isAutoPaused() {
+  public synchronized boolean isAutoPaused() {
     return autoPaused;
   }
 
-  public void setAutoPaused(boolean autoPaused) {
+  public synchronized void setAutoPaused(boolean autoPaused) {
     this.autoPaused = autoPaused;
   }
 
@@ -345,7 +334,7 @@ public final class MusicParty {
   }
 
   @Override
-  public String toString() {
+  public synchronized String toString() {
     return "MusicParty{"
         + "partyId="
         + partyId

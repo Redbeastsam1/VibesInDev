@@ -184,6 +184,25 @@ public class ArtistLineageEnricher {
     }
   }
 
+  static JsonObject fetchJsonObject(
+      HttpClient client, String url, String userAgent, boolean acceptJson) throws Exception {
+    HttpRequest.Builder builder =
+        HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(Duration.ofSeconds(5))
+            .header("User-Agent", userAgent)
+            .GET();
+    if (acceptJson) {
+      builder.header("Accept", "application/json");
+    }
+    HttpResponse<String> response =
+        client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 200 || response.body() == null) {
+      return null;
+    }
+    return JsonParser.parseString(response.body()).getAsJsonObject();
+  }
+
   /** MusicBrainz enricher with 1 req/sec polite rate limit (non-blocking). */
   public CompletableFuture<List<TrackCache.ArtistRelation>> fetchMusicBrainzRelations(
       String normArtist, String rawArtist) {
@@ -199,30 +218,12 @@ public class ArtistLineageEnricher {
                     URLEncoder.encode("artist:\"" + rawArtist + "\"", StandardCharsets.UTF_8);
                 String url =
                     "https://musicbrainz.org/ws/2/artist?query=" + query + "&limit=1&fmt=json";
-
-                HttpRequest request =
-                    HttpRequest.newBuilder()
-                        .uri(URI.create(url))
-                        .header("User-Agent", USER_AGENT)
-                        .header("Accept", "application/json")
-                        .timeout(Duration.ofSeconds(5))
-                        .GET()
-                        .build();
-
-                HttpResponse<String> response =
-                    httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() != 200) {
+                JsonObject root = fetchJsonObject(httpClient, url, USER_AGENT, true);
+                if (root == null || !root.has("artists") || !root.get("artists").isJsonArray()) {
                   return null;
                 }
-
-                JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-                if (!root.has("artists") || !root.get("artists").isJsonArray()) {
-                  return null;
-                }
-
                 JsonArray artists = root.getAsJsonArray("artists");
                 if (artists.isEmpty()) return null;
-
                 JsonObject firstArtist = artists.get(0).getAsJsonObject();
                 return firstArtist.has("id") ? firstArtist.get("id").getAsString() : null;
               } catch (Exception e) {
@@ -244,23 +245,11 @@ public class ArtistLineageEnricher {
                               "https://musicbrainz.org/ws/2/artist/"
                                   + mbid
                                   + "?inc=artist-rels&fmt=json";
-                          HttpRequest relReq =
-                              HttpRequest.newBuilder()
-                                  .uri(URI.create(relUrl))
-                                  .header("User-Agent", USER_AGENT)
-                                  .header("Accept", "application/json")
-                                  .timeout(Duration.ofSeconds(5))
-                                  .GET()
-                                  .build();
-
-                          HttpResponse<String> relResp =
-                              httpClient.send(relReq, HttpResponse.BodyHandlers.ofString());
-                          if (relResp.statusCode() != 200) {
+                          JsonObject relRoot =
+                              fetchJsonObject(httpClient, relUrl, USER_AGENT, true);
+                          if (relRoot == null) {
                             return Collections.<TrackCache.ArtistRelation>emptyList();
                           }
-
-                          JsonObject relRoot =
-                              JsonParser.parseString(relResp.body()).getAsJsonObject();
                           List<TrackCache.ArtistRelation> results = new ArrayList<>();
                           long nowTs = System.currentTimeMillis();
 
@@ -334,23 +323,10 @@ public class ArtistLineageEnricher {
                     + "&api_key="
                     + apiKey
                     + "&format=json&limit=10";
-
-            HttpRequest request =
-                HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("User-Agent", USER_AGENT)
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response =
-                httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-              return Collections.<TrackCache.ArtistRelation>emptyList();
-            }
-
-            JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-            if (!root.has("similarartists") || !root.get("similarartists").isJsonObject()) {
+            JsonObject root = fetchJsonObject(httpClient, url, USER_AGENT, false);
+            if (root == null
+                || !root.has("similarartists")
+                || !root.get("similarartists").isJsonObject()) {
               return Collections.<TrackCache.ArtistRelation>emptyList();
             }
 

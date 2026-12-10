@@ -1,9 +1,9 @@
 package dev.redbeastsam.vibesindev.party;
 
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.queue.TrackDeck;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
@@ -84,7 +84,7 @@ public final class MusicParty {
   }
 
   public synchronized List<UUID> getMembers() {
-    return Collections.unmodifiableList(new ArrayList<>(members));
+    return List.copyOf(members);
   }
 
   public synchronized int getMemberCount() {
@@ -108,7 +108,7 @@ public final class MusicParty {
       throw new IllegalStateException("Party queue is full (maximum " + maxQueueSize + " tracks).");
     }
 
-    insertTrack(track);
+    TrackDeck.insertTrack(queue, track, shuffle);
   }
 
   public synchronized Track dequeue() {
@@ -120,34 +120,14 @@ public final class MusicParty {
    * completion and manual skips.
    */
   public synchronized Track advance(boolean naturalCompletion) {
-    if (naturalCompletion && repeatMode == RepeatMode.ONE && currentTrack != null) {
-      return currentTrack;
-    }
-
-    Track next = queue.pollFirst();
-
-    if (repeatMode == RepeatMode.ALL && currentTrack != null) {
-      if (next != null) {
-        insertTrack(currentTrack);
-      } else if (naturalCompletion) {
-        next = currentTrack;
-      }
-    }
-
-    return next;
-  }
-
-  private void insertTrack(Track track) {
-    if (shuffle && !queue.isEmpty()) {
-      // Keep index 0 undisturbed so peekNext()/preloading and queue display stay accurate.
-      List<Track> list = new ArrayList<>(queue);
-      int pos = 1 + java.util.concurrent.ThreadLocalRandom.current().nextInt(list.size());
-      list.add(pos, track);
-      queue.clear();
-      queue.addAll(list);
-    } else {
-      queue.addLast(track);
-    }
+    return TrackDeck.advance(
+        queue,
+        currentTrack,
+        naturalCompletion,
+        repeatMode == RepeatMode.ONE,
+        repeatMode == RepeatMode.ALL,
+        shuffle,
+        true);
   }
 
   public synchronized Track peekNext() {
@@ -166,7 +146,7 @@ public final class MusicParty {
   }
 
   public synchronized List<Track> getQueue() {
-    return Collections.unmodifiableList(new ArrayList<>(queue));
+    return List.copyOf(queue);
   }
 
   public synchronized int getQueueSize() {
@@ -178,23 +158,14 @@ public final class MusicParty {
   }
 
   public synchronized void pushFront(Track track) {
-    if (track == null) {
-      return;
-    }
-    int maxPushSize = Math.max(maxQueueSize, 0) + 10;
-    queue.addFirst(track);
-    while (queue.size() > maxPushSize) {
-      queue.pollLast();
+    if (track != null) {
+      TrackDeck.pushFront(queue, track, maxQueueSize);
     }
   }
 
   public synchronized void addHistory(Track track) {
-    if (track == null) {
-      return;
-    }
-    history.addLast(track);
-    while (history.size() > 50) {
-      history.pollFirst();
+    if (track != null) {
+      TrackDeck.addHistory(history, track, 50);
     }
   }
 
@@ -203,7 +174,7 @@ public final class MusicParty {
   }
 
   public synchronized List<Track> getHistory() {
-    return Collections.unmodifiableList(new ArrayList<>(history));
+    return List.copyOf(history);
   }
 
   public synchronized void clearHistory() {
@@ -258,11 +229,8 @@ public final class MusicParty {
     boolean wasEnabled = this.shuffle;
     this.shuffle = shuffle;
 
-    if (shuffle && !wasEnabled && queue.size() > 1) {
-      List<Track> list = new ArrayList<>(queue);
-      Collections.shuffle(list);
-      queue.clear();
-      queue.addAll(list);
+    if (shuffle && !wasEnabled) {
+      TrackDeck.shuffle(queue);
     }
   }
 
@@ -283,38 +251,11 @@ public final class MusicParty {
   // ============================================================
 
   public synchronized boolean removeFromQueue(int index) {
-    if (index < 0 || index >= queue.size()) {
-      return false;
-    }
-
-    int currentIndex = 0;
-
-    for (var iterator = queue.iterator(); iterator.hasNext(); ) {
-      iterator.next();
-
-      if (currentIndex == index) {
-        iterator.remove();
-
-        return true;
-      }
-
-      currentIndex++;
-    }
-
-    return false;
+    return TrackDeck.removeAt(queue, index);
   }
 
   public synchronized boolean moveInQueue(int from, int to) {
-    if (from < 0 || from >= queue.size() || to < 0 || to >= queue.size()) {
-      return false;
-    }
-
-    List<Track> list = new ArrayList<>(queue);
-    Track track = list.remove(from);
-    list.add(to, track);
-    queue.clear();
-    queue.addAll(list);
-    return true;
+    return TrackDeck.move(queue, from, to);
   }
 
   // ============================================================

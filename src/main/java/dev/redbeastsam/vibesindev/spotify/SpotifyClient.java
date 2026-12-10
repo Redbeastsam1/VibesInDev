@@ -1,8 +1,13 @@
 package dev.redbeastsam.vibesindev.spotify;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.audio.YtDlpManager;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.recommendation.ArtistNames;
 import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
 import java.io.File;
 import java.net.URI;
@@ -20,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.bukkit.ChatColor;
+import org.bukkit.Server;
 import org.bukkit.entity.Player;
 
 public final class SpotifyClient {
@@ -30,18 +36,12 @@ public final class SpotifyClient {
   public record SpotifyArtistSummary(String id, String name, List<String> genres) {}
 
   private static final String DEFAULT_API_URL = "https://api.spotify.com/v1";
-
-  private final VibesInDevPlugin plugin;
-  private final HttpClient http;
-  private final SpotifyHttp spotifyHttp;
-  private final String apiUrl;
   private static final int MAX_KNOWN_ARTIST_IDS = 5000;
   private static final Map<String, String> KNOWN_ARTIST_IDS = new ConcurrentHashMap<>();
 
   public static void registerKnownArtist(String artistName, String artistId) {
     if (artistName != null && artistId != null && !artistName.isBlank() && !artistId.isBlank()) {
-      String normalized =
-          dev.redbeastsam.vibesindev.recommendation.ArtistNames.normalize(artistName);
+      String normalized = ArtistNames.normalize(artistName);
       if (!KNOWN_ARTIST_IDS.containsKey(normalized)
           && KNOWN_ARTIST_IDS.size() >= MAX_KNOWN_ARTIST_IDS) {
         KNOWN_ARTIST_IDS.clear();
@@ -52,50 +52,36 @@ public final class SpotifyClient {
 
   public String getKnownArtistId(String artistName) {
     if (artistName == null || artistName.isBlank()) return null;
-    return KNOWN_ARTIST_IDS.get(
-        dev.redbeastsam.vibesindev.recommendation.ArtistNames.normalize(artistName));
-  }
-
-  public static String getKnownArtistIdStatic(String artistName) {
-    if (artistName == null || artistName.isBlank()) return null;
-    return KNOWN_ARTIST_IDS.get(
-        dev.redbeastsam.vibesindev.recommendation.ArtistNames.normalize(artistName));
+    return KNOWN_ARTIST_IDS.get(ArtistNames.normalize(artistName));
   }
 
   public static void clearKnownArtistIds() {
     KNOWN_ARTIST_IDS.clear();
   }
 
-  private final String clientId;
-  private final String clientSecret;
-  private final String redirectUri;
+  private final VibesInDevPlugin plugin;
+  private final HttpClient http;
+  private final SpotifyHttp spotifyHttp;
+  private final String apiUrl;
   private final String market;
   private final SpotifyTokenStore tokenStore;
   private final SpotifyAuthServer authServer;
 
   public SpotifyClient(VibesInDevPlugin plugin, YtDlpManager ytDlp) {
-    this.plugin = plugin;
-    this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-    this.spotifyHttp = new SpotifyHttp();
-    this.apiUrl = DEFAULT_API_URL;
-    clientId = plugin.getConfig().getString("spotify.client-id", "");
-    clientSecret = plugin.getConfig().getString("spotify.client-secret", "");
-
-    redirectUri =
-        plugin.getConfig().getString("spotify.redirect-uri", "http://127.0.0.1:8888/callback");
-
-    market = plugin.getConfig().getString("spotify.market", "IN");
+    this(
+        plugin,
+        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build(),
+        DEFAULT_API_URL,
+        null,
+        new File(plugin.getDataFolder(), "spotify_users"),
+        plugin.getConfig().getString("spotify.client-id", ""),
+        plugin.getConfig().getString("spotify.client-secret", ""),
+        plugin.getConfig().getString("spotify.redirect-uri", "http://127.0.0.1:8888/callback"),
+        plugin.getConfig().getString("spotify.market", "IN"));
     File usersDir = new File(plugin.getDataFolder(), "spotify_users");
-
     if (!usersDir.exists()) {
       usersDir.mkdirs();
     }
-
-    this.tokenStore = new SpotifyTokenStore(plugin, http, usersDir, clientId, clientSecret);
-    this.authServer =
-        new SpotifyAuthServer(
-            plugin, http, tokenStore, clientId, clientSecret, redirectUri, this::syncTasteProfile);
-
     this.tokenStore.loadAllUserSessions();
   }
 
@@ -113,9 +99,6 @@ public final class SpotifyClient {
     this.http = http;
     this.spotifyHttp = new SpotifyHttp();
     this.apiUrl = apiUrl != null ? apiUrl : DEFAULT_API_URL;
-    this.clientId = clientId;
-    this.clientSecret = clientSecret;
-    this.redirectUri = redirectUri;
     this.market = market != null ? market : "US";
     this.tokenStore =
         new SpotifyTokenStore(plugin, http, usersDir, clientId, clientSecret, accountsUrl);
@@ -139,13 +122,8 @@ public final class SpotifyClient {
     return tokenStore;
   }
 
-
   public boolean isConfigured() {
     return tokenStore.isConfigured();
-  }
-
-  public void loadAllUserSessions() {
-    tokenStore.loadAllUserSessions();
   }
 
   public void saveUserSession(UUID playerUuid, UserSession session) {
@@ -158,14 +136,6 @@ public final class SpotifyClient {
 
   public boolean hasUserAuthorization(UUID playerUuid) {
     return tokenStore.hasUserAuthorization(playerUuid);
-  }
-
-  public boolean hasUserAuthorization() {
-    return tokenStore.hasUserAuthorization();
-  }
-
-  public String beginLogin() {
-    return authServer.beginLogin();
   }
 
   public String beginLogin(Player player) {
@@ -184,7 +154,7 @@ public final class SpotifyClient {
     return tokenStore.getClientToken();
   }
 
-  private HttpRequest buildGetRequest(String url, String token, int timeoutSeconds) {
+  private static HttpRequest buildGetRequest(String url, String token, int timeoutSeconds) {
     return HttpRequest.newBuilder()
         .uri(URI.create(url))
         .timeout(Duration.ofSeconds(timeoutSeconds))
@@ -193,30 +163,70 @@ public final class SpotifyClient {
         .build();
   }
 
-  private CompletableFuture<HttpResponse<String>> sendWithRetry(
-      Function<String, HttpRequest> requestFactory,
-      String initialToken,
+  private CompletableFuture<HttpResponse<String>> getJson(
+      CompletableFuture<String> tokenFuture,
+      String url,
+      int timeoutSeconds,
       SpotifyHttp.Feature feature,
       Supplier<CompletableFuture<String>> tokenRefresher) {
-    HttpRequest initialRequest = requestFactory.apply(initialToken);
-    return spotifyHttp
-        .executeWithRetry(http, initialRequest, feature, null, null)
-        .thenCompose(
-            response -> {
-              if (response.statusCode() == 401 && tokenRefresher != null) {
-                return tokenRefresher
-                    .get()
-                    .thenCompose(
-                        newToken -> {
-                          if (newToken == null || newToken.isBlank()) {
-                            return CompletableFuture.completedFuture(response);
-                          }
-                          return spotifyHttp.executeWithRetry(
-                              http, requestFactory.apply(newToken), feature, null, null);
-                        });
-              }
-              return CompletableFuture.completedFuture(response);
-            });
+    return tokenFuture.thenCompose(
+        token -> {
+          if (token == null || token.isBlank()) {
+            return CompletableFuture.failedFuture(
+                new IllegalStateException("Spotify token is unavailable."));
+          }
+          Function<String, HttpRequest> req = t -> buildGetRequest(url, t, timeoutSeconds);
+          return spotifyHttp.executeWithRetryLazy(
+              http, req.apply(token), feature, req, tokenRefresher);
+        });
+  }
+
+  private <T> CompletableFuture<List<T>> fetchList(
+      SpotifyHttp.Feature feature,
+      Supplier<CompletableFuture<String>> tokenSupplier,
+      Supplier<CompletableFuture<String>> tokenRefresher,
+      String url,
+      int timeoutSeconds,
+      Function<String, List<T>> parser) {
+    if (!isFeatureAvailable(feature)) {
+      return CompletableFuture.completedFuture(Collections.emptyList());
+    }
+    return getJson(tokenSupplier.get(), url, timeoutSeconds, feature, tokenRefresher)
+        .thenApply(
+            res ->
+                res.statusCode() == 200 && res.body() != null
+                    ? parser.apply(res.body())
+                    : Collections.<T>emptyList())
+        .exceptionally(ex -> Collections.emptyList());
+  }
+
+  private JsonObject parseJsonLogged(String json, String context) {
+    if (json == null || json.isBlank()) return null;
+    try {
+      return JsonParser.parseString(json).getAsJsonObject();
+    } catch (Exception e) {
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin
+            .getLogger()
+            .warning("[VibesInDev] Failed to parse " + context + ": " + e.getMessage());
+      }
+      return null;
+    }
+  }
+
+  private List<Track> parseTrackListLogged(
+      String json, String arrayKey, boolean wrapped, String context) {
+    JsonObject root = parseJsonLogged(json, context);
+    return SpotifyJson.parseTrackList(SpotifyJson.objArray(root, arrayKey), wrapped);
+  }
+
+  private static Track toLazyTrack(String id, String title, String artist, long durationSeconds) {
+    return new Track(
+        id,
+        title,
+        artist,
+        durationSeconds,
+        "spotify-lazy:" + artist + " - " + title + "::" + durationSeconds);
   }
 
   private List<Track> toLazyTracks(List<SpotifyTrack> items) {
@@ -229,384 +239,172 @@ public final class SpotifyClient {
             plugin != null && plugin.getConfig() != null
                 ? plugin.getConfig().getInt("spotify.playlists.max-tracks", 500)
                 : 500);
-    List<SpotifyTrack> capped = items.size() > maxTracks ? items.subList(0, maxTracks) : items;
-    List<Track> lazyTracks = new ArrayList<>(capped.size());
-    for (SpotifyTrack item : capped) {
-      lazyTracks.add(
-          new Track(
-              item.id(),
-              item.title(),
-              item.artist(),
-              item.durationSeconds(),
-              "spotify-lazy:"
-                  + item.artist()
-                  + " - "
-                  + item.title()
-                  + "::"
-                  + item.durationSeconds()));
+    int limit = Math.min(items.size(), maxTracks);
+    List<Track> lazyTracks = new ArrayList<>(limit);
+    for (int i = 0; i < limit; i++) {
+      SpotifyTrack item = items.get(i);
+      lazyTracks.add(toLazyTrack(item.id(), item.title(), item.artist(), item.durationSeconds()));
     }
     return lazyTracks;
-  }
-
-  public static dev.redbeastsam.vibesindev.model.Track parseTrack(com.google.gson.JsonObject tr) {
-    return SpotifyJson.parseTrack(tr);
   }
 
   public void shutdown() {
     authServer.shutdown();
   }
+
   public CompletableFuture<Track> resolveTrack(String input) {
-    return getTrackId(input)
-        .thenCompose(this::getTrack)
-        .thenApply(
-            track ->
-                new Track(
-                    track.id(),
-                    track.title(),
-                    track.artist(),
-                    track.durationSeconds(),
-                    "spotify-lazy:"
-                        + track.artist()
-                        + " - "
-                        + track.title()
-                        + "::"
-                        + track.durationSeconds()));
-  }
-
-  public CompletableFuture<List<Track>> resolvePlaylist(String input) {
-    if (!isConfigured()) {
-      return CompletableFuture.failedFuture(
-          new IllegalStateException(
-              "Spotify is not configured. Add client-id and client-secret to config.yml."));
-    }
-
-    String playlistId = SpotifyJson.extractId(input, "/playlist/");
-    if (playlistId == null || playlistId.isBlank()) {
-      return CompletableFuture.failedFuture(
-          new IllegalArgumentException("Could not read Spotify playlist ID."));
-    }
-
-    return getPlaylistItems(playlistId).thenApply(this::toLazyTracks);
-  }
-
-  public CompletableFuture<List<Track>> resolveAlbum(String input) {
-    if (!isConfigured()) {
-      return CompletableFuture.failedFuture(
-          new IllegalStateException(
-              "Spotify is not configured. Add client-id and client-secret to config.yml."));
-    }
-
-    String albumId = SpotifyJson.extractId(input, "/album/");
-    if (albumId == null || albumId.isBlank()) {
-      return CompletableFuture.failedFuture(
-          new IllegalArgumentException("Could not read Spotify album ID."));
-    }
-
-    return getAlbumItems(albumId).thenApply(this::toLazyTracks);
-  }
-
-
-  private CompletableFuture<String> getTrackId(String input) {
     String id = SpotifyJson.extractId(input, "/track/");
-
     if (id == null || id.isBlank()) {
       return CompletableFuture.failedFuture(
           new IllegalArgumentException("Could not read Spotify track ID."));
     }
+    return getTrack(id)
+        .thenApply(t -> toLazyTrack(t.id(), t.title(), t.artist(), t.durationSeconds()));
+  }
 
-    return CompletableFuture.completedFuture(id);
+  public CompletableFuture<List<Track>> resolvePlaylist(String input) {
+    return resolveCollection(
+        input,
+        "/playlist/",
+        "playlist",
+        id ->
+            paginateItems(
+                apiUrl + "/playlists/" + SpotifyJson.enc(id) + "/tracks?limit=50&offset=",
+                0,
+                new ArrayList<>(),
+                SpotifyJson::parsePlaylistItems,
+                res -> playlistError(id, res)));
+  }
+
+  public CompletableFuture<List<Track>> resolveAlbum(String input) {
+    return resolveCollection(
+        input,
+        "/album/",
+        "album",
+        id ->
+            paginateItems(
+                apiUrl + "/albums/" + SpotifyJson.enc(id) + "/tracks?limit=50&offset=",
+                0,
+                new ArrayList<>(),
+                SpotifyJson::parseAlbumItems,
+                res ->
+                    new IllegalStateException(
+                        "Spotify album request returned HTTP " + res.statusCode())));
+  }
+
+  private CompletableFuture<List<Track>> resolveCollection(
+      String input,
+      String marker,
+      String kind,
+      Function<String, CompletableFuture<List<SpotifyTrack>>> fetcher) {
+    if (!isConfigured()) {
+      return CompletableFuture.failedFuture(
+          new IllegalStateException(
+              "Spotify is not configured. Add client-id and client-secret to config.yml."));
+    }
+    String id = SpotifyJson.extractId(input, marker);
+    if (id == null || id.isBlank()) {
+      return CompletableFuture.failedFuture(
+          new IllegalArgumentException("Could not read Spotify " + kind + " ID."));
+    }
+    return fetcher.apply(id).thenApply(this::toLazyTracks);
   }
 
   @SuppressWarnings("null")
   private CompletableFuture<SpotifyTrack> getTrack(String id) {
-    return getClientToken()
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.failedFuture(
-                    new IllegalStateException("Spotify client token is unavailable."));
+    String url = apiUrl + "/tracks/" + SpotifyJson.enc(id) + "?market=" + SpotifyJson.enc(market);
+    return getJson(getClientToken(), url, 15, null, tokenStore::forceRefreshClientToken)
+        .thenApply(
+            response -> {
+              if (response.statusCode() != 200) {
+                throw new IllegalStateException(
+                    "Spotify track request returned HTTP " + response.statusCode());
               }
-
-              String url =
-                  apiUrl + "/tracks/" + SpotifyJson.enc(id) + "?market=" + SpotifyJson.enc(market);
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      null,
-                      tokenStore::forceRefreshClientToken)
-                  .thenApply(
-                      response -> {
-                        if (response.statusCode() != 200) {
-                          throw new IllegalStateException(
-                              "Spotify track request returned HTTP " + response.statusCode());
-                        }
-
-                        String json = response.body();
-
-                        com.google.gson.JsonObject root =
-                            com.google.gson.JsonParser.parseString(json).getAsJsonObject();
-
-                        String title =
-                            root.has("name") && !root.get("name").isJsonNull()
-                                ? root.get("name").getAsString()
-                                : "Unknown Title";
-
-                        long durationMs =
-                            root.has("duration_ms") && !root.get("duration_ms").isJsonNull()
-                                ? root.get("duration_ms").getAsLong()
-                                : 0L;
-
-                        String artist = "Unknown Artist";
-
-                        if (root.has("artists") && root.get("artists").isJsonArray()) {
-                          com.google.gson.JsonArray artists = root.getAsJsonArray("artists");
-
-                          java.util.List<String> artistList = new java.util.ArrayList<>();
-
-                          for (com.google.gson.JsonElement el : artists) {
-                            if (el.isJsonObject()) {
-                              com.google.gson.JsonObject a = el.getAsJsonObject();
-
-                              if (a.has("name") && !a.get("name").isJsonNull()) {
-                                artistList.add(a.get("name").getAsString());
-                              }
-                            }
-                          }
-
-                          if (!artistList.isEmpty()) {
-                            artist = String.join(", ", artistList);
-                          }
-                        }
-
-                        if (plugin != null && plugin.getLogger() != null) {
-                          plugin
-                              .getLogger()
-                              .info(
-                                  "[VibesInDev] Resolved Spotify track: "
-                                      + artist
-                                      + " - "
-                                      + title
-                                      + " ("
-                                      + (durationMs / 1000)
-                                      + "s)");
-                        }
-
-                        return new SpotifyTrack(id, title, artist, durationMs / 1000);
-                      });
+              JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
+              String title = SpotifyJson.strOr(root, "name", "Unknown Title");
+              long durationSec = SpotifyJson.numLong(root, "duration_ms", 0L) / 1000L;
+              String artist = SpotifyJson.extractArtists(root, false, "Unknown Artist");
+              if (plugin != null && plugin.getLogger() != null) {
+                plugin
+                    .getLogger()
+                    .info(
+                        "[VibesInDev] Resolved Spotify track: "
+                            + artist
+                            + " - "
+                            + title
+                            + " ("
+                            + durationSec
+                            + "s)");
+              }
+              return new SpotifyTrack(id, title, artist, durationSec);
             });
   }
 
-  private CompletableFuture<List<SpotifyTrack>> getPlaylistItems(String playlistId) {
-    return getPlaylistPage(playlistId, 0, new ArrayList<>());
-  }
-
-  private CompletableFuture<List<SpotifyTrack>> getPlaylistPage(
-      String playlistId, int offset, List<SpotifyTrack> result) {
-    return getClientToken()
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.failedFuture(
-                    new IllegalStateException("Spotify client token is unavailable."));
-              }
-
-              String url =
-                  apiUrl
-                      + "/playlists/"
-                      + SpotifyJson.enc(playlistId)
-                      + "/tracks?limit=50&offset="
-                      + offset
-                      + "&market="
-                      + SpotifyJson.enc(market);
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      null,
-                      tokenStore::forceRefreshClientToken)
-                  .thenCompose(
-                      response -> {
-                        if (response.statusCode() == 401) {
-                          if (plugin != null && plugin.getLogger() != null) {
-                            plugin
-                                .getLogger()
-                                .warning(
-                                    "[VibesInDev] Spotify 401 — client token may be invalid. Check"
-                                        + " client-id/client-secret in config.yml. Body: "
-                                        + response.body());
-                          }
-
-                          return CompletableFuture.failedFuture(
-                              new IllegalStateException(
-                                  "Spotify authorization failed (401). Check your client-id and"
-                                      + " client-secret in config.yml."));
-                        }
-
-                        if (response.statusCode() == 403) {
-                          if (plugin != null && plugin.getLogger() != null) {
-                            plugin
-                                .getLogger()
-                                .warning("[VibesInDev] Spotify 403 for playlist " + playlistId);
-                          }
-
-                          return CompletableFuture.failedFuture(
-                              new IllegalStateException(
-                                  "Cannot access this playlist (403 Forbidden). Make the playlist"
-                                      + " public in Spotify."));
-                        }
-
-                        if (response.statusCode() == 404) {
-                          if (plugin != null && plugin.getLogger() != null) {
-                            plugin
-                                .getLogger()
-                                .warning(
-                                    "[VibesInDev] Spotify playlist HTTP 404 for " + playlistId);
-                          }
-
-                          return CompletableFuture.failedFuture(
-                              new IllegalStateException(
-                                  "Spotify playlist not found or private. Make the playlist public"
-                                      + " in Spotify."));
-                        }
-
-                        if (response.statusCode() != 200) {
-                          if (plugin != null && plugin.getLogger() != null) {
-                            plugin
-                                .getLogger()
-                                .warning(
-                                    "[VibesInDev] Spotify playlist HTTP "
-                                        + response.statusCode()
-                                        + " body: "
-                                        + response
-                                            .body()
-                                            .substring(0, Math.min(300, response.body().length())));
-                          }
-
-                          return CompletableFuture.failedFuture(
-                              new IllegalStateException(
-                                  "Spotify playlist request returned HTTP "
-                                      + response.statusCode()));
-                        }
-
-                        String json = response.body();
-
-                        List<SpotifyTrack> page = SpotifyJson.parsePlaylistItems(json);
-                        result.addAll(page);
-
-                        SpotifyJson.PageMeta meta = SpotifyJson.parsePageMeta(json, 50);
-                        int nextOffset = offset + meta.limit();
-
-                        if (meta.rawItemsCount() == 0
-                            || meta.hasExplicitNextNull()
-                            || offset + meta.rawItemsCount() >= meta.total()
-                            || nextOffset <= offset) {
-                          return CompletableFuture.completedFuture(result);
-                        }
-
-                        return getPlaylistPage(playlistId, nextOffset, result);
-                      });
-            });
-  }
-
-  // =========================================================
-
-  /** Unified Track parser from Spotify track JsonObject (fixes F15). */
-
-  public CompletableFuture<List<String>> fetchUserTopArtists(UUID playerUuid, String timeRange) {
-    if (!isFeatureAvailable(SpotifyHttp.Feature.USER_TOP_ARTISTS)) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
+  private RuntimeException playlistError(String playlistId, HttpResponse<String> response) {
+    int status = response.statusCode();
+    if (status == 401) {
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin
+            .getLogger()
+            .warning(
+                "[VibesInDev] Spotify 401 — client token may be invalid. Check"
+                    + " client-id/client-secret in config.yml. Body: "
+                    + response.body());
+      }
+      return new IllegalStateException(
+          "Spotify authorization failed (401). Check your client-id and client-secret in"
+              + " config.yml.");
     }
-    return getUserToken(playerUuid)
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.<String>emptyList());
-              }
-
-              String url =
-                  apiUrl
-                      + "/me/top/artists?time_range="
-                      + SpotifyJson.enc(timeRange != null ? timeRange : "medium_term")
-                      + "&limit=50";
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      SpotifyHttp.Feature.USER_TOP_ARTISTS,
-                      () -> tokenStore.forceRefreshUserToken(playerUuid))
-                  .thenApply(
-                      response -> {
-                        List<String> artists = new ArrayList<>();
-
-                        if (response.statusCode() == 200) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(response.body())
-                                    .getAsJsonObject();
-
-                            if (root.has("items") && root.get("items").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("items")) {
-                                if (el.isJsonObject()) {
-                                  com.google.gson.JsonObject obj = el.getAsJsonObject();
-
-                                  if (obj.has("name") && !obj.get("name").isJsonNull()) {
-                                    artists.add(obj.get("name").getAsString());
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception ignored) {
-                          }
-                        }
-
-                        return artists;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+    if (status == 403) {
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin.getLogger().warning("[VibesInDev] Spotify 403 for playlist " + playlistId);
+      }
+      return new IllegalStateException(
+          "Cannot access this playlist (403 Forbidden). Make the playlist public in Spotify.");
+    }
+    if (status == 404) {
+      if (plugin != null && plugin.getLogger() != null) {
+        plugin.getLogger().warning("[VibesInDev] Spotify playlist HTTP 404 for " + playlistId);
+      }
+      return new IllegalStateException(
+          "Spotify playlist not found or private. Make the playlist public in Spotify.");
+    }
+    if (plugin != null && plugin.getLogger() != null) {
+      plugin
+          .getLogger()
+          .warning(
+              "[VibesInDev] Spotify playlist HTTP "
+                  + status
+                  + " body: "
+                  + response.body().substring(0, Math.min(300, response.body().length())));
+    }
+    return new IllegalStateException("Spotify playlist request returned HTTP " + status);
   }
 
-  /** Fetches micro-genres for an artist from GET /v1/artists/{id}. */
-  public CompletableFuture<List<String>> fetchArtistGenres(String artistId) {
-    if (artistId == null || artistId.isBlank()) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return getClientToken()
+  private CompletableFuture<List<SpotifyTrack>> paginateItems(
+      String urlPrefix,
+      int offset,
+      List<SpotifyTrack> result,
+      Function<String, List<SpotifyTrack>> pageParser,
+      Function<HttpResponse<String>, RuntimeException> errorMapper) {
+    String url = urlPrefix + offset + "&market=" + SpotifyJson.enc(market);
+    return getJson(getClientToken(), url, 15, null, tokenStore::forceRefreshClientToken)
         .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
+            response -> {
+              if (response.statusCode() != 200) {
+                return CompletableFuture.failedFuture(errorMapper.apply(response));
               }
-
-              String url = apiUrl + "/artists/" + SpotifyJson.enc(artistId);
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      null,
-                      tokenStore::forceRefreshClientToken)
-                  .thenApply(
-                      response -> {
-                        List<String> genres = new ArrayList<>();
-
-                        if (response.statusCode() == 200) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(response.body())
-                                    .getAsJsonObject();
-
-                            if (root.has("genres") && root.get("genres").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("genres")) {
-                                genres.add(el.getAsString());
-                              }
-                            }
-                          } catch (Exception ignored) {
-                          }
-                        }
-
-                        return genres;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
+              String json = response.body();
+              result.addAll(pageParser.apply(json));
+              SpotifyJson.PageMeta meta = SpotifyJson.parsePageMeta(json, 50);
+              int nextOffset = offset + meta.limit();
+              if (meta.rawItemsCount() == 0
+                  || meta.hasExplicitNextNull()
+                  || offset + meta.rawItemsCount() >= meta.total()
+                  || nextOffset <= offset) {
+                return CompletableFuture.completedFuture(result);
+              }
+              return paginateItems(urlPrefix, nextOffset, result, pageParser, errorMapper);
             });
   }
 
@@ -615,139 +413,55 @@ public final class SpotifyClient {
   }
 
   public CompletableFuture<List<String>> searchArtistGenres(String artistName) {
-    if (artistName == null
-        || artistName.isBlank()
-        || !isFeatureAvailable(SpotifyHttp.Feature.ARTIST_LOOKUP)) {
+    if (artistName == null || artistName.isBlank()) {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
-    return getClientToken()
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
+    String url = apiUrl + "/search?q=" + SpotifyJson.enc(artistName) + "&type=artist&limit=1";
+    return fetchList(
+        SpotifyHttp.Feature.ARTIST_LOOKUP,
+        this::getClientToken,
+        tokenStore::forceRefreshClientToken,
+        url,
+        10,
+        body -> {
+          List<String> genres = new ArrayList<>();
+          JsonObject root = parseJsonLogged(body, "artist genres search");
+          JsonArray items = SpotifyJson.objArray(SpotifyJson.objChild(root, "artists"), "items");
+          if (items != null && !items.isEmpty() && items.get(0).isJsonObject()) {
+            JsonObject artistObj = items.get(0).getAsJsonObject();
+            String foundId = SpotifyJson.str(artistObj, "id");
+            if (foundId != null) {
+              registerKnownArtist(artistName, foundId);
+              String foundName = SpotifyJson.str(artistObj, "name");
+              if (foundName != null) {
+                registerKnownArtist(foundName, foundId);
               }
-              String url =
-                  apiUrl + "/search?q=" + SpotifyJson.enc(artistName) + "&type=artist&limit=1";
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 10),
-                      token,
-                      SpotifyHttp.Feature.ARTIST_LOOKUP,
-                      tokenStore::forceRefreshClientToken)
-                  .thenApply(
-                      res -> {
-                        List<String> genres = new ArrayList<>();
-                        if (res.statusCode() == 200 && res.body() != null) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(res.body())
-                                    .getAsJsonObject();
-                            if (root.has("artists")
-                                && root.getAsJsonObject("artists").has("items")) {
-                              com.google.gson.JsonArray items =
-                                  root.getAsJsonObject("artists").getAsJsonArray("items");
-                              if (items.size() > 0) {
-                                com.google.gson.JsonObject artistObj =
-                                    items.get(0).getAsJsonObject();
-                                if (artistObj.has("id") && !artistObj.get("id").isJsonNull()) {
-                                  String foundId = artistObj.get("id").getAsString();
-                                  registerKnownArtist(artistName, foundId);
-                                  if (artistObj.has("name")
-                                      && !artistObj.get("name").isJsonNull()) {
-                                    registerKnownArtist(
-                                        artistObj.get("name").getAsString(), foundId);
-                                  }
-                                }
-                                if (artistObj.has("genres")) {
-                                  for (com.google.gson.JsonElement el :
-                                      artistObj.getAsJsonArray("genres")) {
-                                    genres.add(el.getAsString());
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception e) {
-                            if (plugin != null && plugin.getLogger() != null) {
-                              plugin
-                                  .getLogger()
-                                  .warning(
-                                      "[VibesInDev] Failed to parse artist genres search: "
-                                          + e.getMessage());
-                            }
-                          }
-                        } else if (res.statusCode() == 404
-                            || res.statusCode() == 403
-                            || res.statusCode() == 410) {
-                          spotifyHttp.disableFeature(SpotifyHttp.Feature.ARTIST_LOOKUP);
-                        }
-                        return genres;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+            }
+            JsonArray genreArr = SpotifyJson.objArray(artistObj, "genres");
+            if (genreArr != null) {
+              for (JsonElement el : genreArr) {
+                if (el != null && !el.isJsonNull()) genres.add(el.getAsString());
+              }
+            }
+          }
+          return genres;
+        });
   }
 
   /** Fetches artist top tracks from GET /v1/artists/{id}/top-tracks. */
   public CompletableFuture<List<Track>> getArtistTopTracks(String artistId) {
-    if (artistId == null
-        || artistId.isBlank()
-        || !isFeatureAvailable(SpotifyHttp.Feature.ARTIST_TOP_TRACKS)) {
+    if (artistId == null || artistId.isBlank()) {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
-
-    return getClientToken()
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-              }
-              String url =
-                  apiUrl
-                      + "/artists/"
-                      + SpotifyJson.enc(artistId)
-                      + "/top-tracks?market="
-                      + SpotifyJson.enc(market);
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 10),
-                      token,
-                      SpotifyHttp.Feature.ARTIST_TOP_TRACKS,
-                      tokenStore::forceRefreshClientToken)
-                  .thenApply(
-                      response -> {
-                        List<Track> tracks = new ArrayList<>();
-                        if (response.statusCode() == 200 && response.body() != null) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(response.body())
-                                    .getAsJsonObject();
-                            if (root.has("tracks") && root.get("tracks").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("tracks")) {
-                                if (el.isJsonObject()) {
-                                  dev.redbeastsam.vibesindev.model.Track parsed =
-                                      parseTrack(el.getAsJsonObject());
-                                  if (parsed != null) {
-                                    tracks.add(parsed);
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception e) {
-                            if (plugin != null && plugin.getLogger() != null) {
-                              plugin
-                                  .getLogger()
-                                  .warning(
-                                      "[VibesInDev] Failed to parse artist top tracks: "
-                                          + e.getMessage());
-                            }
-                          }
-                        } else if (response.statusCode() == 404
-                            || response.statusCode() == 403
-                            || response.statusCode() == 410) {
-                          spotifyHttp.disableFeature(SpotifyHttp.Feature.ARTIST_TOP_TRACKS);
-                        }
-                        return tracks;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+    String url =
+        apiUrl + "/artists/" + SpotifyJson.enc(artistId) + "/top-tracks?market=" + SpotifyJson.enc(market);
+    return fetchList(
+        SpotifyHttp.Feature.ARTIST_TOP_TRACKS,
+        this::getClientToken,
+        tokenStore::forceRefreshClientToken,
+        url,
+        10,
+        body -> parseTrackListLogged(body, "tracks", false, "artist top tracks"));
   }
 
   /** Searches for tracks in Spotify by micro-genre: GET /v1/search?q=genre:"{genre}"&type=track. */
@@ -755,7 +469,6 @@ public final class SpotifyClient {
     if (genre == null || genre.isBlank() || !isFeatureAvailable(SpotifyHttp.Feature.GENRE_SEARCH)) {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
-
     return getClientToken()
         .thenCompose(token -> executeGenreSearch(genre, Math.min(50, limit), token, true));
   }
@@ -774,44 +487,23 @@ public final class SpotifyClient {
             + "&market="
             + SpotifyJson.enc(market);
 
-    return sendWithRetry(
-            t -> buildGetRequest(url, t, 10),
-            token,
+    return getJson(
+            CompletableFuture.completedFuture(token),
+            url,
+            10,
             SpotifyHttp.Feature.GENRE_SEARCH,
             tokenStore::forceRefreshClientToken)
         .thenCompose(
             response -> {
               int status = response.statusCode();
               if (status == 200 && response.body() != null) {
-                List<Track> tracks = new ArrayList<>();
-                try {
-                  com.google.gson.JsonObject root =
-                      com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
-                  if (root.has("tracks") && root.getAsJsonObject("tracks").has("items")) {
-                    for (com.google.gson.JsonElement el :
-                        root.getAsJsonObject("tracks").getAsJsonArray("items")) {
-                      if (el.isJsonObject()) {
-                        Track parsed = parseTrack(el.getAsJsonObject());
-                        if (parsed != null) {
-                          tracks.add(parsed);
-                        }
-                      }
-                    }
-                  }
-                } catch (Exception e) {
-                  if (plugin != null && plugin.getLogger() != null) {
-                    plugin
-                        .getLogger()
-                        .warning(
-                            "[VibesInDev] Failed to parse genre search tracks: " + e.getMessage());
-                  }
-                }
-                return CompletableFuture.completedFuture(tracks);
-              } else if (status == 400 && allowRetryOn400 && limit > 4) {
-                // Handle 400 on limit gracefully by retrying once with smaller limit
+                JsonObject root = parseJsonLogged(response.body(), "genre search tracks");
+                JsonArray items =
+                    SpotifyJson.objArray(SpotifyJson.objChild(root, "tracks"), "items");
+                return CompletableFuture.completedFuture(SpotifyJson.parseTrackList(items, false));
+              }
+              if (status == 400 && allowRetryOn400 && limit > 4) {
                 return executeGenreSearch(genre, Math.max(1, limit / 2), token, false);
-              } else if (status == 403 || status == 404 || status == 410) {
-                spotifyHttp.disableFeature(SpotifyHttp.Feature.GENRE_SEARCH);
               }
               return CompletableFuture.completedFuture(Collections.emptyList());
             })
@@ -823,137 +515,48 @@ public final class SpotifyClient {
    */
   public CompletableFuture<List<SpotifyArtistSummary>> fetchUserTopArtistSummaries(
       UUID playerUuid, String timeRange) {
-    if (!isFeatureAvailable(SpotifyHttp.Feature.USER_TOP_ARTISTS)) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return getUserToken(playerUuid)
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-              }
-              String url =
-                  apiUrl
-                      + "/me/top/artists?time_range="
-                      + SpotifyJson.enc(timeRange != null ? timeRange : "medium_term")
-                      + "&limit=50";
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      SpotifyHttp.Feature.USER_TOP_ARTISTS,
-                      () -> tokenStore.forceRefreshUserToken(playerUuid))
-                  .thenApply(
-                      response -> {
-                        List<SpotifyArtistSummary> list = new ArrayList<>();
-                        if (response.statusCode() == 200) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(response.body())
-                                    .getAsJsonObject();
-                            if (root.has("items") && root.get("items").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("items")) {
-                                if (el.isJsonObject()) {
-                                  com.google.gson.JsonObject obj = el.getAsJsonObject();
-                                  String id =
-                                      obj.has("id") && !obj.get("id").isJsonNull()
-                                          ? obj.get("id").getAsString()
-                                          : "";
-                                  String name =
-                                      obj.has("name") && !obj.get("name").isJsonNull()
-                                          ? obj.get("name").getAsString()
-                                          : "";
-                                  List<String> genres = new ArrayList<>();
-                                  if (obj.has("genres") && obj.get("genres").isJsonArray()) {
-                                    for (com.google.gson.JsonElement g :
-                                        obj.getAsJsonArray("genres")) {
-                                      if (!g.isJsonNull()) genres.add(g.getAsString());
-                                    }
-                                  }
-                                  if (!name.isBlank()) {
-                                    list.add(new SpotifyArtistSummary(id, name, genres));
-                                    if (!id.isBlank()) {
-                                      registerKnownArtist(name, id);
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception ignored) {
-                          }
-                        }
-                        return list;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+    String url =
+        apiUrl
+            + "/me/top/artists?time_range="
+            + SpotifyJson.enc(timeRange != null ? timeRange : "medium_term")
+            + "&limit=50";
+    return fetchList(
+        SpotifyHttp.Feature.USER_TOP_ARTISTS,
+        () -> getUserToken(playerUuid),
+        () -> tokenStore.forceRefreshUserToken(playerUuid),
+        url,
+        15,
+        body -> SpotifyJson.parseArtistSummaries(body, "items", true));
   }
 
   public CompletableFuture<List<SpotifyArtistSummary>> fetchRelatedArtists(
       UUID playerUuid, String artistId) {
-    if (artistId == null
-        || artistId.isBlank()
-        || !isFeatureAvailable(SpotifyHttp.Feature.RELATED_ARTISTS)) {
+    if (artistId == null || artistId.isBlank()) {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
     boolean hasUserAuth = hasUserAuthorization(playerUuid);
-    CompletableFuture<String> tokenFuture =
-        hasUserAuth ? getUserToken(playerUuid) : getClientToken();
-    return tokenFuture.thenCompose(
-        token -> {
-          if (token == null || token.isBlank()) {
-            return CompletableFuture.completedFuture(Collections.emptyList());
-          }
-          String url = apiUrl + "/artists/" + SpotifyJson.enc(artistId) + "/related-artists";
-
-          return sendWithRetry(
-                  t -> buildGetRequest(url, t, 10),
-                  token,
-                  SpotifyHttp.Feature.RELATED_ARTISTS,
-                  hasUserAuth
-                      ? () -> tokenStore.forceRefreshUserToken(playerUuid)
-                      : tokenStore::forceRefreshClientToken)
-              .thenApply(
-                  response -> {
-                    List<SpotifyArtistSummary> list = new ArrayList<>();
-                    if (response.statusCode() == 200) {
-                      try {
-                        com.google.gson.JsonObject root =
-                            com.google.gson.JsonParser.parseString(response.body())
-                                .getAsJsonObject();
-                        if (root.has("artists") && root.get("artists").isJsonArray()) {
-                          for (com.google.gson.JsonElement el : root.getAsJsonArray("artists")) {
-                            if (el.isJsonObject()) {
-                              com.google.gson.JsonObject obj = el.getAsJsonObject();
-                              String id =
-                                  obj.has("id") && !obj.get("id").isJsonNull()
-                                      ? obj.get("id").getAsString()
-                                      : "";
-                              String name =
-                                  obj.has("name") && !obj.get("name").isJsonNull()
-                                      ? obj.get("name").getAsString()
-                                      : "";
-                              List<String> genres = new ArrayList<>();
-                              if (obj.has("genres") && obj.get("genres").isJsonArray()) {
-                                for (com.google.gson.JsonElement g :
-                                    obj.getAsJsonArray("genres")) {
-                                  if (!g.isJsonNull()) genres.add(g.getAsString());
-                                }
-                              }
-                              if (!name.isBlank()) {
-                                list.add(new SpotifyArtistSummary(id, name, genres));
-                              }
-                            }
-                          }
-                        }
-                      } catch (Exception ignored) {
-                      }
-                    }
-                    return list;
-                  })
-              .exceptionally(err -> Collections.emptyList());
-        });
+    String url = apiUrl + "/artists/" + SpotifyJson.enc(artistId) + "/related-artists";
+    return fetchList(
+        SpotifyHttp.Feature.RELATED_ARTISTS,
+        hasUserAuth ? () -> getUserToken(playerUuid) : this::getClientToken,
+        hasUserAuth
+            ? () -> tokenStore.forceRefreshUserToken(playerUuid)
+            : tokenStore::forceRefreshClientToken,
+        url,
+        10,
+        body -> SpotifyJson.parseArtistSummaries(body, "artists", false));
   }
 
+  private static void ingestGenreWeights(
+      PlayerTasteProfile profile, List<SpotifyArtistSummary> artists, double baseWeight) {
+    int total = Math.max(1, artists.size());
+    for (int i = 0; i < artists.size(); i++) {
+      double weight = baseWeight * (1.0 - ((double) i / total) * 0.5);
+      profile.ingestSpotifyArtistGenres(artists.get(i).genres(), weight);
+    }
+  }
+
+  @SuppressWarnings("deprecation")
   public CompletableFuture<Void> syncTasteProfile(Player player) {
     if (player == null) return CompletableFuture.completedFuture(null);
     UUID uuid = player.getUniqueId();
@@ -976,44 +579,20 @@ public final class SpotifyClient {
               try {
                 List<SpotifyArtistSummary> st = shortTerm.getNow(Collections.emptyList());
                 List<SpotifyArtistSummary> mt = mediumTerm.getNow(Collections.emptyList());
-
-                List<String> stNames = new ArrayList<>();
-                for (SpotifyArtistSummary a : st) stNames.add(a.name());
-
-                List<String> mtNames = new ArrayList<>();
-                for (SpotifyArtistSummary a : mt) mtNames.add(a.name());
-
                 if (plugin.recommendations() != null) {
                   PlayerTasteProfile profile = plugin.recommendations().getOrCreateProfile(uuid);
-                  profile.ingestSpotifyArtists(stNames, mtNames);
+                  profile.ingestSpotifyArtists(
+                      st.stream().map(SpotifyArtistSummary::name).toList(),
+                      mt.stream().map(SpotifyArtistSummary::name).toList());
 
                   // Ingest real Spotify micro-genres from top artists (idempotent, rank-weighted)
                   profile.clearSpotifyGenreMass();
-                  int rank = 1;
-                  int stTotal = Math.max(1, st.size());
-                  for (SpotifyArtistSummary a : st) {
-                    double weight =
-                        1.0 * (1.0 - ((double) (rank - 1) / stTotal) * 0.5); // 1.0 down to 0.5
-                    profile.ingestSpotifyArtistGenres(a.genres(), weight);
-                    rank++;
-                  }
-                  rank = 1;
-                  int mtTotal = Math.max(1, mt.size());
-                  for (SpotifyArtistSummary a : mt) {
-                    double weight =
-                        0.7 * (1.0 - ((double) (rank - 1) / mtTotal) * 0.5); // 0.7 down to 0.35
-                    profile.ingestSpotifyArtistGenres(a.genres(), weight);
-                    rank++;
-                  }
+                  ingestGenreWeights(profile, st, 1.0);
+                  ingestGenreWeights(profile, mt, 0.7);
 
-                  // Related artists dynamic expansion removed (fixes F17: deprecated 404 endpoint &
-                  // stops genre pollution)
-
-                  if (plugin.recommendations() != null) {
-                    plugin.recommendations().saveProfile(uuid);
-                    if (plugin.recommendations().genreResolver() != null) {
-                      plugin.recommendations().genreResolver().warmTopArtists(profile, 50);
-                    }
+                  plugin.recommendations().saveProfile(uuid);
+                  if (plugin.recommendations().genreResolver() != null) {
+                    plugin.recommendations().genreResolver().warmTopArtists(profile, 50);
                   }
 
                   plugin
@@ -1033,11 +612,9 @@ public final class SpotifyClient {
                           + " recent favorite artists + band/solo lineage).";
                   Runnable sendSyncMessage =
                       () -> {
-                        if (player.isOnline()) {
-                          player.sendMessage(syncMessage);
-                        }
+                        if (player.isOnline()) player.sendMessage(syncMessage);
                       };
-                  org.bukkit.Server server = plugin.getServer();
+                  Server server = plugin.getServer();
                   if (server != null
                       && server.getScheduler() != null
                       && !server.isPrimaryThread()) {
@@ -1047,7 +624,6 @@ public final class SpotifyClient {
                   }
                 }
 
-                // Also sync familiar tracks (top tracks, saved tracks, recently played)
                 syncFamiliarTracks(uuid);
               } catch (Exception e) {
                 plugin
@@ -1060,183 +636,56 @@ public final class SpotifyClient {
 
   public CompletableFuture<List<Track>> fetchUserTopTracks(
       UUID playerUuid, String timeRange, int limit) {
-    if (!isFeatureAvailable(SpotifyHttp.Feature.USER_TOP_TRACKS)) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return getUserToken(playerUuid)
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-              }
-              int lim = Math.max(1, Math.min(limit, 50));
-              String url =
-                  apiUrl
-                      + "/me/top/tracks?time_range="
-                      + SpotifyJson.enc(timeRange != null ? timeRange : "medium_term")
-                      + "&limit="
-                      + lim;
+    int lim = Math.max(1, Math.min(limit, 50));
+    String url =
+        apiUrl
+            + "/me/top/tracks?time_range="
+            + SpotifyJson.enc(timeRange != null ? timeRange : "medium_term")
+            + "&limit="
+            + lim;
+    return fetchList(
+        SpotifyHttp.Feature.USER_TOP_TRACKS,
+        () -> getUserToken(playerUuid),
+        () -> tokenStore.forceRefreshUserToken(playerUuid),
+        url,
+        10,
+        body -> parseTrackListLogged(body, "items", false, "user top tracks"));
+  }
 
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 10),
-                      token,
-                      SpotifyHttp.Feature.USER_TOP_TRACKS,
-                      () -> tokenStore.forceRefreshUserToken(playerUuid))
-                  .thenApply(
-                      res -> {
-                        List<Track> list = new ArrayList<>();
-                        if (res.statusCode() == 200 && res.body() != null) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(res.body())
-                                    .getAsJsonObject();
-                            if (root.has("items") && root.get("items").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("items")) {
-                                if (el.isJsonObject()) {
-                                  Track t = parseTrack(el.getAsJsonObject());
-                                  if (t != null) list.add(t);
-                                }
-                              }
-                            }
-                          } catch (Exception e) {
-                            if (plugin != null && plugin.getLogger() != null) {
-                              plugin
-                                  .getLogger()
-                                  .warning(
-                                      "[VibesInDev] Failed to parse user top tracks: "
-                                          + e.getMessage());
-                            }
-                          }
-                        } else if (res.statusCode() == 403
-                            || res.statusCode() == 404
-                            || res.statusCode() == 410) {
-                          spotifyHttp.disableFeature(SpotifyHttp.Feature.USER_TOP_TRACKS);
-                        }
-                        return list;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+  private CompletableFuture<List<Track>> fetchWrappedTrackList(
+      UUID playerUuid, SpotifyHttp.Feature feature, String path, int limit, String label) {
+    int lim = Math.max(1, Math.min(limit, 50));
+    return fetchList(
+        feature,
+        () -> getUserToken(playerUuid),
+        () -> tokenStore.forceRefreshUserToken(playerUuid),
+        apiUrl + path + "?limit=" + lim,
+        10,
+        body -> parseTrackListLogged(body, "items", true, label));
   }
 
   public CompletableFuture<List<Track>> fetchUserSavedTracks(UUID playerUuid, int limit) {
-    if (!isFeatureAvailable(SpotifyHttp.Feature.USER_SAVED_TRACKS)) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return getUserToken(playerUuid)
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-              }
-              int lim = Math.max(1, Math.min(limit, 50));
-              String url = apiUrl + "/me/tracks?limit=" + lim;
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 10),
-                      token,
-                      SpotifyHttp.Feature.USER_SAVED_TRACKS,
-                      () -> tokenStore.forceRefreshUserToken(playerUuid))
-                  .thenApply(
-                      res -> {
-                        List<Track> list = new ArrayList<>();
-                        if (res.statusCode() == 200 && res.body() != null) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(res.body())
-                                    .getAsJsonObject();
-                            if (root.has("items") && root.get("items").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("items")) {
-                                if (el.isJsonObject()) {
-                                  com.google.gson.JsonObject item = el.getAsJsonObject();
-                                  if (item.has("track") && item.get("track").isJsonObject()) {
-                                    Track t = parseTrack(item.getAsJsonObject("track"));
-                                    if (t != null) list.add(t);
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception e) {
-                            if (plugin != null && plugin.getLogger() != null) {
-                              plugin
-                                  .getLogger()
-                                  .warning(
-                                      "[VibesInDev] Failed to parse user saved tracks: "
-                                          + e.getMessage());
-                            }
-                          }
-                        } else if (res.statusCode() == 403
-                            || res.statusCode() == 404
-                            || res.statusCode() == 410) {
-                          spotifyHttp.disableFeature(SpotifyHttp.Feature.USER_SAVED_TRACKS);
-                        }
-                        return list;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+    return fetchWrappedTrackList(
+        playerUuid,
+        SpotifyHttp.Feature.USER_SAVED_TRACKS,
+        "/me/tracks",
+        limit,
+        "user saved tracks");
   }
 
   public CompletableFuture<List<Track>> fetchUserRecentlyPlayed(UUID playerUuid, int limit) {
-    if (!isFeatureAvailable(SpotifyHttp.Feature.USER_RECENTLY_PLAYED)) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return getUserToken(playerUuid)
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.completedFuture(Collections.emptyList());
-              }
-              int lim = Math.max(1, Math.min(limit, 50));
-              String url = apiUrl + "/me/player/recently-played?limit=" + lim;
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 10),
-                      token,
-                      SpotifyHttp.Feature.USER_RECENTLY_PLAYED,
-                      () -> tokenStore.forceRefreshUserToken(playerUuid))
-                  .thenApply(
-                      res -> {
-                        List<Track> list = new ArrayList<>();
-                        if (res.statusCode() == 200 && res.body() != null) {
-                          try {
-                            com.google.gson.JsonObject root =
-                                com.google.gson.JsonParser.parseString(res.body())
-                                    .getAsJsonObject();
-                            if (root.has("items") && root.get("items").isJsonArray()) {
-                              for (com.google.gson.JsonElement el : root.getAsJsonArray("items")) {
-                                if (el.isJsonObject()) {
-                                  com.google.gson.JsonObject item = el.getAsJsonObject();
-                                  if (item.has("track") && item.get("track").isJsonObject()) {
-                                    Track t = parseTrack(item.getAsJsonObject("track"));
-                                    if (t != null) list.add(t);
-                                  }
-                                }
-                              }
-                            }
-                          } catch (Exception e) {
-                            if (plugin != null && plugin.getLogger() != null) {
-                              plugin
-                                  .getLogger()
-                                  .warning(
-                                      "[VibesInDev] Failed to parse user recently played: "
-                                          + e.getMessage());
-                            }
-                          }
-                        } else if (res.statusCode() == 403
-                            || res.statusCode() == 404
-                            || res.statusCode() == 410) {
-                          spotifyHttp.disableFeature(SpotifyHttp.Feature.USER_RECENTLY_PLAYED);
-                        }
-                        return list;
-                      })
-                  .exceptionally(ex -> Collections.emptyList());
-            });
+    return fetchWrappedTrackList(
+        playerUuid,
+        SpotifyHttp.Feature.USER_RECENTLY_PLAYED,
+        "/me/player/recently-played",
+        limit,
+        "user recently played");
   }
 
   public CompletableFuture<Void> syncFamiliarTracks(UUID playerUuid) {
     if (playerUuid == null || plugin.cache() == null) {
       return CompletableFuture.completedFuture(null);
     }
-
     CompletableFuture<List<Track>> stTop = fetchUserTopTracks(playerUuid, "short_term", 50);
     CompletableFuture<List<Track>> mtTop = fetchUserTopTracks(playerUuid, "medium_term", 50);
     CompletableFuture<List<Track>> saved = fetchUserSavedTracks(playerUuid, 50);
@@ -1251,10 +700,8 @@ public final class SpotifyClient {
                 List<Track> sv = saved.getNow(Collections.emptyList());
                 List<Track> rc = recent.getNow(Collections.emptyList());
 
-                if (!st.isEmpty())
-                  plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_short", st);
-                if (!mt.isEmpty())
-                  plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_medium", mt);
+                if (!st.isEmpty()) plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_short", st);
+                if (!mt.isEmpty()) plugin.cache().savePlayerSpotifyTracks(playerUuid, "top_medium", mt);
                 if (!sv.isEmpty()) plugin.cache().savePlayerSpotifyTracks(playerUuid, "saved", sv);
                 if (!rc.isEmpty()) plugin.cache().savePlayerSpotifyTracks(playerUuid, "recent", rc);
               } catch (Exception e) {
@@ -1267,64 +714,4 @@ public final class SpotifyClient {
               }
             });
   }
-
-
-  private CompletableFuture<List<SpotifyTrack>> getAlbumItems(String albumId) {
-    return getAlbumPage(albumId, 0, new ArrayList<>());
-  }
-
-  private CompletableFuture<List<SpotifyTrack>> getAlbumPage(
-      String albumId, int offset, List<SpotifyTrack> result) {
-    return getClientToken()
-        .thenCompose(
-            token -> {
-              if (token == null || token.isBlank()) {
-                return CompletableFuture.failedFuture(
-                    new IllegalStateException("Spotify client token is unavailable."));
-              }
-
-              String url =
-                  apiUrl
-                      + "/albums/"
-                      + SpotifyJson.enc(albumId)
-                      + "/tracks?limit=50&offset="
-                      + offset
-                      + "&market="
-                      + SpotifyJson.enc(market);
-
-              return sendWithRetry(
-                      t -> buildGetRequest(url, t, 15),
-                      token,
-                      null,
-                      tokenStore::forceRefreshClientToken)
-                  .thenCompose(
-                      response -> {
-                        if (response.statusCode() != 200) {
-                          return CompletableFuture.failedFuture(
-                              new IllegalStateException(
-                                  "Spotify album request returned HTTP "
-                                      + response.statusCode()));
-                        }
-
-                        String json = response.body();
-
-                        List<SpotifyTrack> page = SpotifyJson.parseAlbumItems(json);
-                        result.addAll(page);
-
-                        SpotifyJson.PageMeta meta = SpotifyJson.parsePageMeta(json, 50);
-                        int nextOffset = offset + meta.limit();
-
-                        if (meta.rawItemsCount() == 0
-                            || meta.hasExplicitNextNull()
-                            || offset + meta.rawItemsCount() >= meta.total()
-                            || nextOffset <= offset) {
-                          return CompletableFuture.completedFuture(result);
-                        }
-
-                        return getAlbumPage(albumId, nextOffset, result);
-                      });
-            });
-  }
-
-
 }

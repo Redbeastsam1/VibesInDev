@@ -34,12 +34,17 @@ public final class ArtistNames {
   private static final Pattern MULTI_SPACE = Pattern.compile("\\s+");
 
   // Trailing channel / platform suffixes
-  private static final Pattern TRAILING_TOPIC = Pattern.compile("(?i)\\s*-\\s*topic$");
-  private static final Pattern TRAILING_VEVO =
-      Pattern.compile("(?i)(?:\\s+vevo|(?<=[a-z0-9])vevo)$");
-  private static final Pattern TRAILING_OFFICIAL = Pattern.compile("(?i)\\s+official$");
-  private static final Pattern TRAILING_MUSIC = Pattern.compile("(?i)\\s+music$");
-  private static final Pattern TRAILING_TV = Pattern.compile("(?i)\\s+tv$");
+  private record SuffixRule(Pattern pattern, int minLength) {}
+
+  private static final List<SuffixRule> SUFFIX_RULES =
+      List.of(
+          new SuffixRule(Pattern.compile("(?i)\\s*-\\s*topic$"), 0),
+          new SuffixRule(Pattern.compile("(?i)(?:\\s+vevo|(?<=[a-z0-9])vevo)$"), 4),
+          new SuffixRule(Pattern.compile("(?i)\\s+official$"), 8),
+          new SuffixRule(Pattern.compile("(?i)\\s+music$"), 6),
+          new SuffixRule(Pattern.compile("(?i)\\s+tv$"), 4));
+
+  private static final Pattern WRAPPER_BRACKETS = Pattern.compile("^[\\(\\[]+|[\\)\\]]+$");
 
   // Separators for token splitting
   // Splits on: , ; / & x and with feat. ft. featuring vs.
@@ -92,27 +97,13 @@ public final class ArtistNames {
     if (s.isEmpty()) return "";
 
     // Strip trailing channel suffixes (only if string remains reasonably long)
-    if (TRAILING_TOPIC.matcher(s).find()) {
-      s = TRAILING_TOPIC.matcher(s).replaceFirst("");
-    }
-    if (s.length() > 4 && TRAILING_VEVO.matcher(s).find()) {
-      s = TRAILING_VEVO.matcher(s).replaceFirst("");
-    }
-    if (s.length() > 8 && TRAILING_OFFICIAL.matcher(s).find()) {
-      s = TRAILING_OFFICIAL.matcher(s).replaceFirst("");
-    }
-    if (s.length() > 6 && TRAILING_MUSIC.matcher(s).find()) {
-      s = TRAILING_MUSIC.matcher(s).replaceFirst("");
-    }
-    if (s.length() > 4 && TRAILING_TV.matcher(s).find()) {
-      s = TRAILING_TV.matcher(s).replaceFirst("");
+    for (SuffixRule rule : SUFFIX_RULES) {
+      if (s.length() > rule.minLength()) {
+        s = rule.pattern().matcher(s).replaceFirst("");
+      }
     }
 
-    s = s.trim();
-
-    // Consistent separator representation: normalize ' + ' and ' and ' to ' & '
-    // but avoid breaking protected names if they already match
-    return s;
+    return s.trim();
   }
 
   /**
@@ -152,9 +143,8 @@ public final class ArtistNames {
         }
       }
 
-      token = token.trim();
       // Strip any leftover wrapping brackets e.g. (feat. ...)
-      token = token.replaceAll("^[\\(\\[]+|[\\)\\]]+$", "").trim();
+      token = WRAPPER_BRACKETS.matcher(token.trim()).replaceAll("").trim();
       if (!token.isEmpty()) {
         result.add(token);
       }
@@ -175,9 +165,8 @@ public final class ArtistNames {
     if (aNorm.isEmpty() || bNorm.isEmpty()) return false;
     if (aNorm.equals(bNorm)) return true;
 
-    Set<String> aTokens = tokens(a);
     Set<String> bTokens = tokens(b);
-    for (String at : aTokens) {
+    for (String at : tokens(a)) {
       if (bTokens.contains(at)) {
         return true;
       }
@@ -195,10 +184,6 @@ public final class ArtistNames {
     String bNorm = normalize(b);
     if (aNorm.isEmpty() || bNorm.isEmpty()) return 0.0;
     if (aNorm.equals(bNorm)) return 1.0;
-
-    if (sameArtist(a, b)) {
-      return 0.8;
-    }
-    return 0.0;
+    return sameArtist(a, b) ? 0.8 : 0.0;
   }
 }

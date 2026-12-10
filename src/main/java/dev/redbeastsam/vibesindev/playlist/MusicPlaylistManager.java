@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,9 +51,7 @@ public final class MusicPlaylistManager {
   }
 
   private void initTables() {
-    if (plugin.cache() == null) {
-      return;
-    }
+    if (plugin.cache() == null) return;
     try (Connection conn = plugin.cache().getConnection();
         Statement stmt = conn.createStatement()) {
       stmt.execute(
@@ -61,8 +60,7 @@ public final class MusicPlaylistManager {
               + "playlist_key TEXT NOT NULL, "
               + "name TEXT NOT NULL, "
               + "created_at INTEGER NOT NULL, "
-              + "PRIMARY KEY (player_uuid, playlist_key)"
-              + ")");
+              + "PRIMARY KEY (player_uuid, playlist_key))");
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS playlist_tracks ("
               + "player_uuid TEXT NOT NULL, "
@@ -75,8 +73,7 @@ public final class MusicPlaylistManager {
               + "source_url TEXT, "
               + "PRIMARY KEY (player_uuid, playlist_key, position), "
               + "FOREIGN KEY (player_uuid, playlist_key) "
-              + "REFERENCES user_playlists(player_uuid, playlist_key) ON DELETE CASCADE"
-              + ")");
+              + "REFERENCES user_playlists(player_uuid, playlist_key) ON DELETE CASCADE)");
       stmt.execute(
           "CREATE INDEX IF NOT EXISTS idx_playlist_tracks_lookup "
               + "ON playlist_tracks(player_uuid, playlist_key, position)");
@@ -87,9 +84,7 @@ public final class MusicPlaylistManager {
 
   public synchronized void load() {
     playlists.clear();
-    if (plugin.cache() == null) {
-      return;
-    }
+    if (plugin.cache() == null) return;
 
     try (Connection conn = plugin.cache().getConnection()) {
       try (PreparedStatement ps =
@@ -99,12 +94,12 @@ public final class MusicPlaylistManager {
         while (rs.next()) {
           try {
             UUID uuid = UUID.fromString(rs.getString("player_uuid"));
-            String key = rs.getString("playlist_key");
-            String name = rs.getString("name");
-            long createdAt = rs.getLong("created_at");
             playlists
                 .computeIfAbsent(uuid, k -> new ConcurrentHashMap<>())
-                .put(key, new CustomPlaylist(name, createdAt, new ArrayList<>()));
+                .put(
+                    rs.getString("playlist_key"),
+                    new CustomPlaylist(
+                        rs.getString("name"), rs.getLong("created_at"), new ArrayList<>()));
           } catch (IllegalArgumentException ignored) {
           }
         }
@@ -117,11 +112,9 @@ public final class MusicPlaylistManager {
           ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           try {
-            UUID uuid = UUID.fromString(rs.getString("player_uuid"));
-            String key = rs.getString("playlist_key");
-            Map<String, CustomPlaylist> userMap = playlists.get(uuid);
-            if (userMap == null) continue;
-            CustomPlaylist pl = userMap.get(key);
+            CustomPlaylist pl =
+                getPlaylistByKey(
+                    UUID.fromString(rs.getString("player_uuid")), rs.getString("playlist_key"));
             if (pl == null) continue;
             pl.tracks()
                 .add(
@@ -141,9 +134,7 @@ public final class MusicPlaylistManager {
   }
 
   private void migrateLegacyYamlIfPresent() {
-    if (!legacyFile.exists()) {
-      return;
-    }
+    if (!legacyFile.exists()) return;
 
     YamlConfiguration config = YamlConfiguration.loadConfiguration(legacyFile);
     int migratedCount = 0;
@@ -161,33 +152,21 @@ public final class MusicPlaylistManager {
           if (plSec == null) continue;
 
           String name = plSec.getString("name");
-          if (name == null || name.isBlank()) {
-            name = plKey;
-          }
+          if (name == null || name.isBlank()) name = plKey;
           long createdAt = plSec.getLong("created-at", System.currentTimeMillis());
           List<Track> tracks = new ArrayList<>();
 
-          List<Map<?, ?>> trackList = plSec.getMapList("tracks");
-          for (Map<?, ?> map : trackList) {
-            if (map == null) {
-              continue;
-            }
+          for (Map<?, ?> map : plSec.getMapList("tracks")) {
+            if (map == null) continue;
             String id = extractOptionalString(map, "id");
-            if (id == null) {
-              continue;
-            }
-            String title = extractOptionalString(map, "title");
-            if (title == null) {
-              title = "Unknown Title";
-            }
-            String artist = extractOptionalString(map, "artist");
-            if (artist == null) {
-              artist = "Unknown Artist";
-            }
+            if (id == null) continue;
+            String title =
+                Objects.requireNonNullElse(extractOptionalString(map, "title"), "Unknown Title");
+            String artist =
+                Objects.requireNonNullElse(extractOptionalString(map, "artist"), "Unknown Artist");
             Object durObj = map.get("duration");
             long duration = (durObj instanceof Number num) ? Math.max(0L, num.longValue()) : 0L;
-            String url = extractOptionalString(map, "url");
-            tracks.add(new Track(id, title, artist, duration, url));
+            tracks.add(new Track(id, title, artist, duration, extractOptionalString(map, "url")));
           }
 
           String key = plKey.toLowerCase(Locale.ROOT);
@@ -215,9 +194,7 @@ public final class MusicPlaylistManager {
   }
 
   private void upsertPlaylistInDb(UUID player, String key, CustomPlaylist playlist) {
-    if (plugin.cache() == null) {
-      return;
-    }
+    if (plugin.cache() == null) return;
     try (Connection conn = plugin.cache().getConnection()) {
       boolean oldAutoCommit = conn.getAutoCommit();
       conn.setAutoCommit(false);
@@ -265,7 +242,6 @@ public final class MusicPlaylistManager {
             ins.executeBatch();
           }
         }
-
         conn.commit();
       } catch (SQLException e) {
         conn.rollback();
@@ -279,9 +255,7 @@ public final class MusicPlaylistManager {
   }
 
   private void deletePlaylistInDb(UUID player, String key) {
-    if (plugin.cache() == null) {
-      return;
-    }
+    if (plugin.cache() == null) return;
     try (Connection conn = plugin.cache().getConnection();
         PreparedStatement ps =
             conn.prepareStatement(
@@ -309,7 +283,7 @@ public final class MusicPlaylistManager {
 
     Map<String, CustomPlaylist> userMap =
         playlists.computeIfAbsent(player, k -> new ConcurrentHashMap<>());
-    String key = name.toLowerCase(Locale.ROOT).trim();
+    String key = normalizeKey(name);
     CustomPlaylist pl =
         new CustomPlaylist(name.trim(), System.currentTimeMillis(), new ArrayList<>(tracks));
     userMap.put(key, pl);
@@ -323,39 +297,25 @@ public final class MusicPlaylistManager {
   }
 
   public CustomPlaylist getPlaylist(UUID player, String name) {
-    if (player == null || name == null) return null;
-    Map<String, CustomPlaylist> userMap = playlists.get(player);
-    if (userMap == null) return null;
-    return userMap.get(name.toLowerCase(Locale.ROOT).trim());
+    return name == null ? null : getPlaylistByKey(player, normalizeKey(name));
   }
 
   public Map<String, CustomPlaylist> getPlaylists(UUID player) {
-    if (player == null) return Collections.emptyMap();
-    Map<String, CustomPlaylist> userMap = playlists.get(player);
-    if (userMap == null) return Collections.emptyMap();
-    return Collections.unmodifiableMap(userMap);
+    Map<String, CustomPlaylist> userMap = userMap(player);
+    return userMap == null ? Collections.emptyMap() : Collections.unmodifiableMap(userMap);
   }
 
   public List<String> getPlaylistNames(UUID player) {
-    if (player == null) return Collections.emptyList();
-    Map<String, CustomPlaylist> userMap = playlists.get(player);
+    Map<String, CustomPlaylist> userMap = userMap(player);
     if (userMap == null) return Collections.emptyList();
-    List<String> list = new ArrayList<>();
-    for (CustomPlaylist pl : userMap.values()) {
-      list.add(pl.name());
-    }
-    Collections.sort(list);
-    return list;
+    return userMap.values().stream().map(CustomPlaylist::name).sorted().toList();
   }
 
   public boolean deletePlaylist(UUID player, String name) {
-    if (player == null || name == null) return false;
-    Map<String, CustomPlaylist> userMap = playlists.get(player);
-    if (userMap == null) return false;
-
-    String key = name.toLowerCase(Locale.ROOT).trim();
-    CustomPlaylist removed = userMap.remove(key);
-    if (removed != null) {
+    Map<String, CustomPlaylist> userMap = userMap(player);
+    if (userMap == null || name == null) return false;
+    String key = normalizeKey(name);
+    if (userMap.remove(key) != null) {
       enqueueDbTask(player, () -> deletePlaylistInDb(player, key));
       return true;
     }
@@ -363,18 +323,8 @@ public final class MusicPlaylistManager {
   }
 
   public String formatTotalDuration(List<Track> tracks) {
-    long totalSeconds = 0;
-    for (Track t : tracks) {
-      totalSeconds += t.durationSeconds();
-    }
-    long h = totalSeconds / 3600;
-    long m = (totalSeconds % 3600) / 60;
-    long s = totalSeconds % 60;
-    if (h > 0) {
-      return String.format("%d:%02d:%02d", h, m, s);
-    } else {
-      return String.format("%02d:%02d", m, s);
-    }
+    long totalSeconds = tracks.stream().mapToLong(Track::durationSeconds).sum();
+    return Track.formatDuration(totalSeconds, totalSeconds < 3600L);
   }
 
   public void shutdown() {
@@ -383,17 +333,10 @@ public final class MusicPlaylistManager {
     while (!dbChains.isEmpty()) {
       List<CompletableFuture<Void>> active = new ArrayList<>();
       for (CompletableFuture<Void> f : dbChains.values()) {
-        if (f != null && !f.isDone()) {
-          active.add(f);
-        }
-      }
-      if (active.isEmpty()) {
-        break;
+        if (f != null && !f.isDone()) active.add(f);
       }
       long remainingNanos = deadlineNanos - System.nanoTime();
-      if (remainingNanos <= 0L) {
-        break;
-      }
+      if (active.isEmpty() || remainingNanos <= 0L) break;
       try {
         CompletableFuture.allOf(active.toArray(new CompletableFuture<?>[0]))
             .get(remainingNanos, TimeUnit.NANOSECONDS);
@@ -418,16 +361,27 @@ public final class MusicPlaylistManager {
     dbChains.clear();
   }
 
+  private Map<String, CustomPlaylist> userMap(UUID player) {
+    return player == null ? null : playlists.get(player);
+  }
+
+  private CustomPlaylist getPlaylistByKey(UUID player, String key) {
+    Map<String, CustomPlaylist> userMap = userMap(player);
+    return (userMap == null || key == null) ? null : userMap.get(key);
+  }
+
+  private static String normalizeKey(String name) {
+    return name.toLowerCase(Locale.ROOT).trim();
+  }
+
   private void enqueueDbTask(UUID player, Runnable task) {
-    if (player == null || shuttingDown) {
-      return;
-    }
+    if (player == null || shuttingDown) return;
     CompletableFuture<Void> created =
         dbChains.compute(
             player,
             (uuid, prev) -> {
               CompletableFuture<Void> base =
-                  (prev != null) ? prev : CompletableFuture.completedFuture(null);
+                  prev != null ? prev : CompletableFuture.completedFuture(null);
               return base.handle((ignored, ex) -> null)
                   .thenRunAsync(
                       () -> {
@@ -435,9 +389,7 @@ public final class MusicPlaylistManager {
                           task.run();
                         } catch (Throwable t) {
                           if (plugin.getLogger() != null) {
-                            plugin
-                                .getLogger()
-                                .warning("Playlist DB task failed: " + t.getMessage());
+                            plugin.getLogger().warning("Playlist DB task failed: " + t.getMessage());
                           }
                         }
                       },
@@ -447,13 +399,9 @@ public final class MusicPlaylistManager {
   }
 
   private static String extractOptionalString(Map<?, ?> map, String key) {
-    if (map == null || key == null) {
-      return null;
-    }
+    if (map == null || key == null) return null;
     Object val = map.get(key);
-    if (val == null) {
-      return null;
-    }
+    if (val == null) return null;
     String str = val.toString().trim();
     return str.isEmpty() ? null : str;
   }

@@ -10,10 +10,7 @@ public final class VibesInDevClient implements ClientModInitializer {
   @Override
   public void onInitializeClient() {
     // Tick the audio player recovery loop
-    ClientTickEvents.END_CLIENT_TICK.register(
-        client -> {
-          MusicAudioPlayer.tick();
-        });
+    ClientTickEvents.END_CLIENT_TICK.register(client -> MusicAudioPlayer.tick());
 
     // Register network payload handler
     MusicNetwork.register();

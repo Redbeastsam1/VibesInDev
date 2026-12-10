@@ -4,12 +4,12 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Resilient HTTP execution helper for Spotify Web API with circuit breaker, transparent 401 token
@@ -52,15 +52,11 @@ public final class SpotifyHttp {
   }
 
   public long getRateLimitRemainingMs() {
-    long diff = rateLimitResetTimeMs.get() - System.currentTimeMillis();
-    return Math.max(0L, diff);
+    return Math.max(0L, rateLimitResetTimeMs.get() - System.currentTimeMillis());
   }
 
   /**
-   * Executes an HTTP request with retry logic: - Checks rate limit circuit breaker before network
-   * call - On 401, invokes tokenRefresher and retries with new token - On 429, parses Retry-After
-   * and trips rate-limit circuit breaker - On 403, 404, or 410, marks feature as disabled to
-   * prevent further spam - On 5xx, retries once after short delay
+   * Executes an HTTP request with retry logic using a pre-built refresh future.
    */
   public CompletableFuture<HttpResponse<String>> executeWithRetry(
       HttpClient client,
@@ -68,11 +64,30 @@ public final class SpotifyHttp {
       Feature feature,
       Function<String, HttpRequest> requestWithNewToken,
       CompletableFuture<String> tokenRefreshFuture) {
-    if (feature != null && disabledFeatures.contains(feature)) {
+    return executeWithRetryLazy(
+        client,
+        request,
+        feature,
+        requestWithNewToken,
+        tokenRefreshFuture != null ? () -> tokenRefreshFuture : null);
+  }
+
+  /**
+   * Executes an HTTP request with retry logic: - Checks rate limit circuit breaker before network
+   * call - On 401, invokes tokenRefresher lazily and retries with new token - On 429, parses
+   * Retry-After and trips rate-limit circuit breaker - On 403, 404, or 410, marks feature as
+   * disabled to prevent further spam - On 5xx, retries once
+   */
+  public CompletableFuture<HttpResponse<String>> executeWithRetryLazy(
+      HttpClient client,
+      HttpRequest request,
+      Feature feature,
+      Function<String, HttpRequest> requestWithNewToken,
+      Supplier<CompletableFuture<String>> tokenRefresher) {
+    if (isFeatureDisabled(feature)) {
       return CompletableFuture.failedFuture(
           new FeatureDisabledException("Feature disabled: " + feature));
     }
-
     if (isRateLimited()) {
       return CompletableFuture.failedFuture(
           new RateLimitException(
@@ -84,51 +99,48 @@ public final class SpotifyHttp {
         .thenCompose(
             response -> {
               int status = response.statusCode();
-
-              // 1. Success
               if (status >= 200 && status < 300) {
                 return CompletableFuture.completedFuture(response);
               }
-
-              // 2. 401 Unauthorized -> transparent refresh
-              if (status == 401 && tokenRefreshFuture != null && requestWithNewToken != null) {
-                return tokenRefreshFuture.thenCompose(
-                    newToken -> {
-                      if (newToken == null || newToken.isBlank()) {
-                        return CompletableFuture.completedFuture(response);
-                      }
-                      HttpRequest retried = requestWithNewToken.apply(newToken);
-                      return client.sendAsync(retried, HttpResponse.BodyHandlers.ofString());
-                    });
-              }
-
-              // 3. 429 Rate Limited -> trip circuit breaker
-              if (status == 429) {
-                long retryAfterSec = 5; // default 5 seconds
-                Optional<String> retryHeader = response.headers().firstValue("Retry-After");
-                if (retryHeader.isPresent()) {
-                  try {
-                    retryAfterSec = Long.parseLong(retryHeader.get().trim());
-                  } catch (NumberFormatException ignored) {
-                  }
+              if (status == 401 && tokenRefresher != null && requestWithNewToken != null) {
+                CompletableFuture<String> refreshFuture = tokenRefresher.get();
+                if (refreshFuture != null) {
+                  return refreshFuture.thenCompose(
+                      newToken ->
+                          (newToken == null || newToken.isBlank())
+                              ? CompletableFuture.completedFuture(response)
+                              : executeWithRetryLazy(
+                                  client,
+                                  requestWithNewToken.apply(newToken),
+                                  feature,
+                                  null,
+                                  null));
                 }
+              }
+              if (status == 429) {
+                long retryAfterSec =
+                    response
+                        .headers()
+                        .firstValue("Retry-After")
+                        .map(
+                            val -> {
+                              try {
+                                return Long.parseLong(val.trim());
+                              } catch (NumberFormatException ignored) {
+                                return 5L;
+                              }
+                            })
+                        .orElse(5L);
                 rateLimitResetTimeMs.set(System.currentTimeMillis() + retryAfterSec * 1000L);
                 return CompletableFuture.completedFuture(response);
               }
-
-              // 4. 403, 404, or 410 -> disable feature for session
               if (status == 403 || status == 404 || status == 410) {
-                if (feature != null) {
-                  disabledFeatures.add(feature);
-                }
+                disableFeature(feature);
                 return CompletableFuture.completedFuture(response);
               }
-
-              // 5. 5xx Server Error -> retry once
               if (status >= 500 && status < 600) {
                 return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
               }
-
               return CompletableFuture.completedFuture(response);
             });
   }

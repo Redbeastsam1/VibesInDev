@@ -57,53 +57,18 @@ public final class RecordingIdentity {
 
   // Musical version descriptors stripped ONLY in compositionTitleKey (preserved in
   // recordingTitleKey)
+  private static final String VERSION_TERMS =
+      "slowed\\s*\\+?\\s*reverb|slowed|reverb|sped\\s*up|speed\\s*up|nightcore|remix|"
+          + "live|concert|session|acoustic|cover|instrumental|extended|remastered|"
+          + "remaster|radio\\s*edit|8d|bass\\s*boosted";
+
   private static final Pattern VERSION_BRACKETS =
       Pattern.compile(
-          "\\s*[\\[\\(][^\\]\\)]*?\\b(?:"
-              + "slowed|"
-              + "reverb|"
-              + "sped\\s*up|"
-              + "speed\\s*up|"
-              + "nightcore|"
-              + "remix|"
-              + "live|"
-              + "concert|"
-              + "session|"
-              + "acoustic|"
-              + "cover|"
-              + "instrumental|"
-              + "extended|"
-              + "remastered|"
-              + "remaster|"
-              + "radio\\s*edit|"
-              + "8d|"
-              + "bass\\s*boosted"
-              + ")\\b[^\\]\\)]*?[\\]\\)]",
+          "\\s*[\\[\\(][^\\]\\)]*?\\b(?:" + VERSION_TERMS + ")\\b[^\\]\\)]*?[\\]\\)]",
           Pattern.CASE_INSENSITIVE);
 
   private static final Pattern VERSION_STANDALONE =
-      Pattern.compile(
-          "\\b(?:"
-              + "slowed\\s*\\+?\\s*reverb|"
-              + "slowed|"
-              + "reverb|"
-              + "sped\\s*up|"
-              + "speed\\s*up|"
-              + "nightcore|"
-              + "remix|"
-              + "live|"
-              + "concert|"
-              + "acoustic|"
-              + "cover|"
-              + "instrumental|"
-              + "extended|"
-              + "remastered|"
-              + "remaster|"
-              + "radio\\s*edit|"
-              + "8d|"
-              + "bass\\s*boosted"
-              + ")\\b",
-          Pattern.CASE_INSENSITIVE);
+      Pattern.compile("\\b(?:" + VERSION_TERMS + ")\\b", Pattern.CASE_INSENSITIVE);
 
   // Feat / ft trailer in titles (e.g. "Song feat. Artist")
   private static final Pattern FEAT_TRAILER =
@@ -130,33 +95,25 @@ public final class RecordingIdentity {
     return t;
   }
 
-  /**
-   * Key for recording identity (cross-provider deduplication). Strips promotional wrappers
-   * (Official Video, Lyrics, HD, 4K) but PRESERVES version descriptors (Live, Acoustic, Remix,
-   * Slowed, Reverb, Sped Up, Cover).
-   */
-  public static String recordingTitleKey(String title, String artist) {
+  private static String normalizeTitleKey(String title, String artist, boolean stripVersion) {
     if (title == null || title.isBlank()) return "";
 
-    // 1. Strip artist prefix
-    String s = stripArtistPrefix(title, artist);
-
-    // 2. Unicode NFKC normalization and lowercase
-    s = Normalizer.normalize(s, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-
-    // 3. Remove promotional wrappers
+    String s =
+        Normalizer.normalize(stripArtistPrefix(title, artist), Normalizer.Form.NFKC)
+            .toLowerCase(Locale.ROOT);
     s = PROMOTIONAL_BRACKETS.matcher(s).replaceAll(" ");
     s = PROMOTIONAL_STANDALONE.matcher(s).replaceAll(" ");
+    if (stripVersion) {
+      s = VERSION_BRACKETS.matcher(s).replaceAll(" ");
+      s = VERSION_STANDALONE.matcher(s).replaceAll(" ");
+      s = FEAT_TRAILER.matcher(s).replaceAll(" ");
+    }
+    s = MULTI_SPACE.matcher(UNICODE_STRIP.matcher(s).replaceAll(" ")).replaceAll(" ").trim();
 
-    // 4. Retained characters: Unicode letters (\p{L}), combining marks (\p{M}), numbers (\p{N}),
-    // spaces (\s)
-    s = UNICODE_STRIP.matcher(s).replaceAll(" ");
-    s = MULTI_SPACE.matcher(s).replaceAll(" ").trim();
-
-    // 5. Fallback to raw title if stripped empty
     if (s.isEmpty()) {
-      s =
-          UNICODE_STRIP
+      return stripVersion
+          ? normalizeTitleKey(title, artist, false)
+          : UNICODE_STRIP
               .matcher(Normalizer.normalize(title, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT))
               .replaceAll(" ")
               .trim();
@@ -165,38 +122,21 @@ public final class RecordingIdentity {
   }
 
   /**
+   * Key for recording identity (cross-provider deduplication). Strips promotional wrappers
+   * (Official Video, Lyrics, HD, 4K) but PRESERVES version descriptors (Live, Acoustic, Remix,
+   * Slowed, Reverb, Sped Up, Cover).
+   */
+  public static String recordingTitleKey(String title, String artist) {
+    return normalizeTitleKey(title, artist, false);
+  }
+
+  /**
    * Key for composition identity (seed protection and fatigue penalties). Removes both promotional
    * wrappers and version descriptors (Slowed, Remix, Acoustic, Live). Part numbers (e.g. Part 1,
    * Part 2) are intentionally NOT removed.
    */
   public static String compositionTitleKey(String title, String artist) {
-    if (title == null || title.isBlank()) return "";
-
-    // 1. Strip artist prefix
-    String s = stripArtistPrefix(title, artist);
-
-    // 2. Unicode NFKC normalization and lowercase
-    s = Normalizer.normalize(s, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-
-    // 3. Remove promotional wrappers
-    s = PROMOTIONAL_BRACKETS.matcher(s).replaceAll(" ");
-    s = PROMOTIONAL_STANDALONE.matcher(s).replaceAll(" ");
-
-    // 4. Remove version descriptors (slowed, remix, live, acoustic, cover, etc.)
-    s = VERSION_BRACKETS.matcher(s).replaceAll(" ");
-    s = VERSION_STANDALONE.matcher(s).replaceAll(" ");
-
-    // 5. Remove featuring artist suffix from composition title
-    s = FEAT_TRAILER.matcher(s).replaceAll(" ");
-
-    // 6. Retained characters: Unicode letters, combining marks, numbers, spaces
-    s = UNICODE_STRIP.matcher(s).replaceAll(" ");
-    s = MULTI_SPACE.matcher(s).replaceAll(" ").trim();
-
-    if (s.isEmpty()) {
-      return recordingTitleKey(title, artist);
-    }
-    return s;
+    return normalizeTitleKey(title, artist, true);
   }
 
   /** Returns true if {@code a} and {@code b} represent the exact same audio recording. */

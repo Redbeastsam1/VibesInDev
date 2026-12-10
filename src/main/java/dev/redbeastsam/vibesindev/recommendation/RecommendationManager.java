@@ -184,6 +184,16 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
   }
 
+  private void hydrateCanonical(UUID playerUuid, PlayerTasteProfile canonical) {
+    awaitPendingSave(playerUuid);
+    if (tasteProfiles.get(playerUuid) == canonical && !hydratedProfiles.contains(playerUuid)) {
+      hydrateProfileFromDiskSync(playerUuid, canonical);
+      if (tasteProfiles.get(playerUuid) == canonical) {
+        hydratedProfiles.add(playerUuid);
+      }
+    }
+  }
+
   private CompletableFuture<Void> ensureHydratedAsync(
       UUID playerUuid, PlayerTasteProfile canonical) {
     if (playerUuid == null || canonical == null || plugin == null || plugin.cache() == null) {
@@ -207,14 +217,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     CompletableFuture.runAsync(
             () -> {
               try {
-                awaitPendingSave(playerUuid);
-                if (tasteProfiles.get(playerUuid) == canonical
-                    && !hydratedProfiles.contains(playerUuid)) {
-                  hydrateProfileFromDiskSync(playerUuid, canonical);
-                  if (tasteProfiles.get(playerUuid) == canonical) {
-                    hydratedProfiles.add(playerUuid);
-                  }
-                }
+                hydrateCanonical(playerUuid, canonical);
               } finally {
                 inflightHydrations.remove(playerUuid, future);
               }
@@ -274,13 +277,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
 
     try {
-      awaitPendingSave(playerUuid);
-      if (tasteProfiles.get(playerUuid) == canonical && !hydratedProfiles.contains(playerUuid)) {
-        hydrateProfileFromDiskSync(playerUuid, canonical);
-        if (tasteProfiles.get(playerUuid) == canonical) {
-          hydratedProfiles.add(playerUuid);
-        }
-      }
+      hydrateCanonical(playerUuid, canonical);
       future.complete(null);
     } catch (Throwable t) {
       future.completeExceptionally(t);
@@ -358,10 +355,6 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     if (playerUuid != null && impressionId != null) {
       activeImpressionIds.put(playerUuid, impressionId);
     }
-  }
-
-  public String getActiveImpression(UUID playerUuid) {
-    return playerUuid != null ? activeImpressionIds.get(playerUuid) : null;
   }
 
   public void recordStart(UUID playerUuid, Track track) {
@@ -511,10 +504,6 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     if (plugin.network() != null) {
       plugin.network().setAutoplay(playerUuid, enabled);
     }
-  }
-
-  public void loadAutoplayState(UUID playerUuid, boolean enabled) {
-    autoplayStates.put(playerUuid, enabled);
   }
 
   public boolean isPartyAutoplayEnabled(UUID partyUuid) {
@@ -687,17 +676,6 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     return lastAutoplayPicks.get(targetUuid);
   }
 
-  /**
-   * Predicts the single highest-scoring next track to play.
-   *
-   * @deprecated Use {@link #getOrPredictNextRanked(UUID, Track)} for ranked fallback support.
-   */
-  @Deprecated
-  public CompletableFuture<Track> getOrPredictNext(UUID playerUuid, Track seed) {
-    return getOrPredictNextRanked(playerUuid, seed)
-        .thenApply(picks -> (picks != null && !picks.isEmpty()) ? picks.get(0).track() : null);
-  }
-
   // =========================================================
   // NOTIFICATIONS
   // =========================================================
@@ -827,24 +805,23 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     return plugin.getConfig().getBoolean("recommendations.spotify-familiar.enabled", true);
   }
 
-  public int getSpotifyFamiliarSavedTracksLimit() {
-    if (plugin == null || plugin.getConfig() == null) return 100;
+  private int getPositiveOrConfiguredInt(String key, int defaultValue) {
+    if (plugin == null || plugin.getConfig() == null) return defaultValue;
     org.bukkit.configuration.file.FileConfiguration config = plugin.getConfig();
-    if (config.contains("recommendations.spotify-familiar.saved-tracks-limit")) {
-      return Math.max(0, config.getInt("recommendations.spotify-familiar.saved-tracks-limit", 100));
+    if (config.contains(key)) {
+      return Math.max(0, config.getInt(key, defaultValue));
     }
-    int val = config.getInt("recommendations.spotify-familiar.saved-tracks-limit", 100);
-    return (val > 0) ? val : 100;
+    int val = config.getInt(key, defaultValue);
+    return (val > 0) ? val : defaultValue;
+  }
+
+  public int getSpotifyFamiliarSavedTracksLimit() {
+    return getPositiveOrConfiguredInt(
+        "recommendations.spotify-familiar.saved-tracks-limit", 100);
   }
 
   public int getSpotifyFamiliarRefreshHours() {
-    if (plugin == null || plugin.getConfig() == null) return 24;
-    org.bukkit.configuration.file.FileConfiguration config = plugin.getConfig();
-    if (config.contains("recommendations.spotify-familiar.refresh-hours")) {
-      return Math.max(0, config.getInt("recommendations.spotify-familiar.refresh-hours", 24));
-    }
-    int val = config.getInt("recommendations.spotify-familiar.refresh-hours", 24);
-    return (val > 0) ? val : 24;
+    return getPositiveOrConfiguredInt("recommendations.spotify-familiar.refresh-hours", 24);
   }
 
   public CompletableFuture<Void> refreshSpotifyFamiliarIfNeeded(UUID playerUuid) {

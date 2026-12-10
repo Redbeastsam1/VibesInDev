@@ -5,11 +5,12 @@ import dev.redbeastsam.vibesindev.VibesInDev;
 import dev.redbeastsam.vibesindev.network.MusicNetwork;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.sound.sampled.AudioFormat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.AbstractSoundInstance;
@@ -44,14 +45,10 @@ public final class MusicAudioPlayer {
    */
   private static final ExecutorService DECODER_EXECUTOR =
       Executors.newSingleThreadExecutor(
-          new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-              Thread thread = new Thread(runnable, "VibesInDev-AudioDecoder");
-
-              thread.setDaemon(true);
-              return thread;
-            }
+          runnable -> {
+            Thread thread = new Thread(runnable, "VibesInDev-AudioDecoder");
+            thread.setDaemon(true);
+            return thread;
           });
 
   private static volatile StreamingSoundInstance currentSound;
@@ -59,8 +56,7 @@ public final class MusicAudioPlayer {
   private static volatile float volume = 1.0F;
   private static volatile boolean paused;
   private static volatile boolean recovering;
-  private static final java.util.concurrent.atomic.AtomicLong PLAYBACK_GENERATION =
-      new java.util.concurrent.atomic.AtomicLong(0);
+  private static final AtomicLong PLAYBACK_GENERATION = new AtomicLong(0);
   private static volatile long playedPcmBytes;
   private static volatile long recoveryTargetBytes;
   private static volatile long lastBytesPerSecond;
@@ -70,7 +66,7 @@ public final class MusicAudioPlayer {
   private static volatile boolean pendingPaused = false;
 
   /** Tracks the current stream UUID so the completion signal can reference it. */
-  private static volatile java.util.UUID currentStreamId;
+  private static volatile UUID currentStreamId;
 
   private MusicAudioPlayer() {}
 
@@ -82,10 +78,6 @@ public final class MusicAudioPlayer {
     return playing;
   }
 
-  public static float getVolume() {
-    return volume;
-  }
-
   public static boolean isPaused() {
     return paused;
   }
@@ -94,7 +86,7 @@ public final class MusicAudioPlayer {
     return recovering;
   }
 
-  public static java.util.UUID getCurrentStreamId() {
+  public static UUID getCurrentStreamId() {
     return currentStreamId;
   }
 
@@ -103,13 +95,57 @@ public final class MusicAudioPlayer {
    * PCM byte-rate. Used by the HUD overlay.
    */
   public static long getPositionMs() {
+    long bps = measuredBytesPerSecond();
+    return (bps > 0) ? (playedPcmBytes * 1000L / bps) : 0;
+  }
+
+  private static long measuredBytesPerSecond() {
     long bps = lastBytesPerSecond;
     if (bps <= 0) {
-      StreamingSoundInstance s = currentSound;
-      if (s != null) bps = s.bytesPerSecond;
+      StreamingSoundInstance sound = currentSound;
+      if (sound != null) {
+        bps = sound.bytesPerSecond;
+      }
     }
-    if (bps <= 0) return 0;
-    return playedPcmBytes * 1000L / bps;
+    return bps;
+  }
+
+  private static long effectiveBytesPerSecond(long fallbackBps) {
+    long bps = measuredBytesPerSecond();
+    return (bps > 0) ? bps : fallbackBps;
+  }
+
+  private static void resetCounters() {
+    recovering = false;
+    paused = false;
+    playedPcmBytes = 0;
+    recoveryTargetBytes = 0;
+    lastBytesPerSecond = 0;
+    recoveryAttempts = 0;
+    recoveryStartedAtMillis = 0;
+  }
+
+  private static boolean isPendingOrBufferingNewStream(MusicStreamBuffer.StreamSession session) {
+    return !playing || (session != null && !session.streamId().equals(currentStreamId));
+  }
+
+  private static void launchSoundInstance(
+      boolean resume,
+      long initialSeekMs,
+      boolean stopVanillaMusic,
+      StreamingSoundInstance oldSound) {
+    Minecraft mc = Minecraft.getInstance();
+    if (stopVanillaMusic) {
+      mc.getMusicManager().stopPlaying();
+    }
+    long gen = PLAYBACK_GENERATION.incrementAndGet();
+    StreamingSoundInstance sound = new StreamingSoundInstance(gen, resume, initialSeekMs);
+    currentSound = sound;
+    playing = true;
+    if (oldSound != null) {
+      mc.getSoundManager().stop(oldSound);
+    }
+    mc.getSoundManager().play(sound);
   }
 
   /**
@@ -159,13 +195,7 @@ public final class MusicAudioPlayer {
       pendingPaused = false;
     }
 
-    recovering = false;
-    paused = false;
-    playedPcmBytes = 0;
-    recoveryTargetBytes = 0;
-    recoveryAttempts = 0;
-    recoveryStartedAtMillis = 0;
-    lastBytesPerSecond = 0;
+    resetCounters();
 
     // Capture stream ID so tick() can send the right OP_END when complete
     currentStreamId = session.streamId();
@@ -176,8 +206,7 @@ public final class MusicAudioPlayer {
       currentSound = null;
 
       if (savedPendingSeek > 0) {
-        long bps = 176400L;
-        recoveryTargetBytes = savedPendingSeek * bps / 1000L;
+        recoveryTargetBytes = savedPendingSeek * 176400L / 1000L;
         playedPcmBytes = recoveryTargetBytes;
         pendingSeekPositionMs = savedPendingSeek;
       } else if (savedPendingSeek == 0) {
@@ -188,44 +217,19 @@ public final class MusicAudioPlayer {
       return;
     }
 
-    Minecraft minecraft = Minecraft.getInstance();
-
-    /*
-     * This method is only called from the Minecraft client
-     * thread. The network layer explicitly schedules it there.
-     */
-    minecraft.getMusicManager().stopPlaying();
-
-    long initialSeek = savedPendingSeek;
-
-    long gen = PLAYBACK_GENERATION.incrementAndGet();
-
-    if (initialSeek > 0) {
-      long bps = (lastBytesPerSecond > 0) ? lastBytesPerSecond : 176400L;
-      recoveryTargetBytes = initialSeek * bps / 1000L;
+    if (savedPendingSeek > 0) {
+      recoveryTargetBytes = savedPendingSeek * effectiveBytesPerSecond(176400L) / 1000L;
       recovering = true;
       recoveryStartedAtMillis = System.currentTimeMillis();
-
-      StreamingSoundInstance sound = new StreamingSoundInstance(gen, true, initialSeek);
-
-      currentSound = sound;
-      playing = true;
-
-      minecraft.getSoundManager().play(sound);
-
-      VibesInDev.LOGGER.info("Playback started mid-track at "
-              + initialSeek
+      launchSoundInstance(true, savedPendingSeek, true, null);
+      VibesInDev.LOGGER.info(
+          "Playback started mid-track at "
+              + savedPendingSeek
               + "ms (target PCM bytes: "
               + recoveryTargetBytes
               + ").");
     } else {
-      StreamingSoundInstance sound = new StreamingSoundInstance(gen, false, 0L);
-
-      currentSound = sound;
-      playing = true;
-
-      minecraft.getSoundManager().play(sound);
-
+      launchSoundInstance(false, 0L, true, null);
       VibesInDev.LOGGER.info("Minecraft streaming audio playback started.");
     }
   }
@@ -236,10 +240,7 @@ public final class MusicAudioPlayer {
 
   public static void pause() {
     MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-    boolean bufferingNewStream =
-        playing && session != null && !session.streamId().equals(currentStreamId);
-
-    if (!playing || bufferingNewStream) {
+    if (isPendingOrBufferingNewStream(session)) {
       if (session != null) {
         pendingPaused = true;
         VibesInDev.LOGGER.info("Buffering initial pause (pending playback start).");
@@ -276,10 +277,7 @@ public final class MusicAudioPlayer {
 
   public static void resume() {
     MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-    boolean bufferingNewStream =
-        playing && session != null && !session.streamId().equals(currentStreamId);
-
-    if (!playing || bufferingNewStream) {
+    if (isPendingOrBufferingNewStream(session)) {
       pendingPaused = false;
       return;
     }
@@ -298,8 +296,7 @@ public final class MusicAudioPlayer {
     pendingSeekPositionMs = -1L;
 
     if (initialSeek >= 0) {
-      long bps = (lastBytesPerSecond > 0) ? lastBytesPerSecond : 176400L;
-      recoveryTargetBytes = initialSeek * bps / 1000L;
+      recoveryTargetBytes = initialSeek * effectiveBytesPerSecond(176400L) / 1000L;
       playedPcmBytes = recoveryTargetBytes;
     } else {
       /*
@@ -314,20 +311,10 @@ public final class MusicAudioPlayer {
                   - Math.max(0, (lastBytesPerSecond * RECOVERY_REWIND_MILLIS) / 1000L));
     }
 
-    Minecraft minecraft = Minecraft.getInstance();
+    launchSoundInstance(true, Math.max(0L, initialSeek), true, null);
 
-    minecraft.getMusicManager().stopPlaying();
-
-    long gen = PLAYBACK_GENERATION.incrementAndGet();
-    StreamingSoundInstance sound =
-        new StreamingSoundInstance(gen, true, Math.max(0L, initialSeek));
-
-    currentSound = sound;
-
-    minecraft.getSoundManager().play(sound);
-
-    VibesInDev.LOGGER.info("Minecraft streaming audio resuming from "
-            + formatPosition(recoveryTargetBytes));
+    VibesInDev.LOGGER.info(
+        "Minecraft streaming audio resuming from " + formatPosition(recoveryTargetBytes));
   }
 
   // ============================================================
@@ -345,8 +332,8 @@ public final class MusicAudioPlayer {
   }
 
   /** Stops playback only if no newer stream has replaced {@code streamId}. */
-  public static void stopIfStream(java.util.UUID streamId) {
-    java.util.UUID active = currentStreamId;
+  public static void stopIfStream(UUID streamId) {
+    UUID active = currentStreamId;
     if (active == null || active.equals(streamId)) {
       stop();
     }
@@ -357,14 +344,8 @@ public final class MusicAudioPlayer {
     // client thread cannot enter startRecovery() in the brief
     // window before the SoundManager finishes stopping the instance.
     PLAYBACK_GENERATION.incrementAndGet();
-    recovering = false;
-    paused = false;
     playing = false;
-    playedPcmBytes = 0;
-    recoveryTargetBytes = 0;
-    lastBytesPerSecond = 0;
-    recoveryAttempts = 0;
-    recoveryStartedAtMillis = 0;
+    resetCounters();
     pendingPaused = false;
     pendingSeekPositionMs = -1L;
 
@@ -397,28 +378,19 @@ public final class MusicAudioPlayer {
     long clampedMs = Math.max(0L, positionMs);
 
     MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-    boolean bufferingNewStream =
-        playing && session != null && !session.streamId().equals(currentStreamId);
-
-    if (!playing || bufferingNewStream) {
+    if (isPendingOrBufferingNewStream(session)) {
       pendingSeekPositionMs = clampedMs;
       VibesInDev.LOGGER.info("Buffering initial seek to " + clampedMs + "ms (pending playback start).");
       return;
     }
 
-    long bytesPerSecond = lastBytesPerSecond;
-
-    if (bytesPerSecond <= 0 && currentSound != null) {
-      bytesPerSecond = currentSound.bytesPerSecond;
-    }
-
-    long effectiveBps = (bytesPerSecond > 0) ? bytesPerSecond : 176400L;
-    recoveryTargetBytes = clampedMs * effectiveBps / 1000L;
+    recoveryTargetBytes = clampedMs * effectiveBytesPerSecond(176400L) / 1000L;
 
     if (paused) {
       playedPcmBytes = recoveryTargetBytes;
       pendingSeekPositionMs = clampedMs;
-      VibesInDev.LOGGER.info("Updated paused seek position to "
+      VibesInDev.LOGGER.info(
+          "Updated paused seek position to "
               + clampedMs
               + "ms (target PCM bytes: "
               + recoveryTargetBytes
@@ -431,22 +403,10 @@ public final class MusicAudioPlayer {
     recoveryAttempts = 0;
     recoveryStartedAtMillis = System.currentTimeMillis();
 
-    long gen = PLAYBACK_GENERATION.incrementAndGet();
-    StreamingSoundInstance old = currentSound;
-    StreamingSoundInstance replacement = new StreamingSoundInstance(gen, true, clampedMs);
-    currentSound = replacement;
+    launchSoundInstance(true, clampedMs, false, currentSound);
 
-    Minecraft mc = Minecraft.getInstance();
-    if (old != null) {
-      mc.getSoundManager().stop(old);
-    }
-    mc.getSoundManager().play(replacement);
-
-    VibesInDev.LOGGER.info("Seeking to "
-            + clampedMs
-            + "ms (target PCM bytes: "
-            + recoveryTargetBytes
-            + ").");
+    VibesInDev.LOGGER.info(
+        "Seeking to " + clampedMs + "ms (target PCM bytes: " + recoveryTargetBytes + ").");
   }
 
   // ============================================================
@@ -487,17 +447,12 @@ public final class MusicAudioPlayer {
      * Check if it actually finished playing naturally to the very end of the track.
      */
     if (sound.isPlaybackCompleted()) {
-      java.util.UUID finishedStreamId = currentStreamId;
+      UUID finishedStreamId = currentStreamId;
 
       playing = false;
-      recovering = false;
       currentSound = null;
       currentStreamId = null;
-      playedPcmBytes = 0;
-      recoveryTargetBytes = 0;
-      lastBytesPerSecond = 0;
-      recoveryAttempts = 0;
-      recoveryStartedAtMillis = 0;
+      resetCounters();
 
       VibesInDev.LOGGER.info("Minecraft streaming audio playback finished naturally.");
 
@@ -560,43 +515,25 @@ public final class MusicAudioPlayer {
   }
 
   private static void startRecovery() {
-    StreamingSoundInstance oldSound = currentSound;
-
-    long bytesPerSecond = lastBytesPerSecond;
-
-    if (bytesPerSecond <= 0 && oldSound != null) {
-      bytesPerSecond = oldSound.bytesPerSecond;
-    }
-
-    if (bytesPerSecond <= 0) {
-      bytesPerSecond = 192000L;
-    }
-
+    long bytesPerSecond = effectiveBytesPerSecond(192000L);
     long rewindBytes = Math.max(0, (bytesPerSecond * RECOVERY_REWIND_MILLIS) / 1000L);
 
     recoveryTargetBytes = Math.max(0, playedPcmBytes - rewindBytes);
     recovering = true;
-
     recoveryAttempts++;
-
     recoveryStartedAtMillis = System.currentTimeMillis();
 
-    VibesInDev.LOGGER.info("Minecraft stopped the VibesInDev "
-            + "SoundInstance. Recovery attempt "
+    VibesInDev.LOGGER.info(
+        "Minecraft stopped the VibesInDev SoundInstance. Recovery attempt "
             + recoveryAttempts
             + "/"
             + MAX_RECOVERY_ATTEMPTS);
 
-    VibesInDev.LOGGER.info("Rebuilding decoder from OGG byte 0 "
-            + "and resuming around "
+    VibesInDev.LOGGER.info(
+        "Rebuilding decoder from OGG byte 0 and resuming around "
             + formatPosition(recoveryTargetBytes));
 
-    long gen = PLAYBACK_GENERATION.incrementAndGet();
-    StreamingSoundInstance replacement = new StreamingSoundInstance(gen, true, 0L);
-
-    currentSound = replacement;
-
-    Minecraft.getInstance().getSoundManager().play(replacement);
+    launchSoundInstance(true, 0L, false, null);
   }
 
   // ============================================================
@@ -608,23 +545,13 @@ public final class MusicAudioPlayer {
   }
 
   private static String formatPosition(long bytes) {
-    long bytesPerSecond = lastBytesPerSecond;
-
-    if (bytesPerSecond <= 0 && currentSound != null) {
-      bytesPerSecond = currentSound.bytesPerSecond;
-    }
-
+    long bytesPerSecond = measuredBytesPerSecond();
     if (bytesPerSecond <= 0) {
       return "00:00";
     }
 
     long seconds = bytes / bytesPerSecond;
-
-    long minutes = seconds / 60;
-
-    long remaining = seconds % 60;
-
-    return "%02d:%02d".formatted(minutes, remaining);
+    return "%02d:%02d".formatted(seconds / 60, seconds % 60);
   }
 
   // ============================================================
@@ -743,46 +670,41 @@ public final class MusicAudioPlayer {
               bytesPerSecond = calculateBytesPerSecond(format);
               lastBytesPerSecond = bytesPerSecond;
 
+              long startPos = 0;
               if (!resume) {
                 playedPcmBytes = 0;
-
                 VibesInDev.LOGGER.info("Audio format: " + format);
-
                 VibesInDev.LOGGER.info("PCM rate: " + bytesPerSecond + " bytes/sec");
+              } else {
+                long target =
+                    (initialSeekMs > 0 && bytesPerSecond > 0)
+                        ? (initialSeekMs * bytesPerSecond / 1000L)
+                        : recoveryTargetBytes;
 
-                PositionTrackingAudioStream tracking =
-                    new PositionTrackingAudioStream(this, decoder, input, 0);
-                this.trackingStream = tracking;
-                return tracking;
+                VibesInDev.LOGGER.info(
+                    "Recovery decoder seeking to approximately "
+                        + target
+                        + " PCM bytes ("
+                        + (bytesPerSecond > 0 ? (target * 1000L / bytesPerSecond) : 0)
+                        + "ms).");
+
+                skipDecodedPcm(decoder, target);
+
+                if (isSuperseded()) {
+                  decoder.close();
+                  throw new IOException(
+                      "Sound instance superseded by newer seek or playback action.");
+                }
+
+                playedPcmBytes = target;
+                recoveryTargetBytes = target;
+                startPos = target;
+
+                VibesInDev.LOGGER.info("Recovery decoder ready at " + formatPosition(target));
               }
-
-              long target =
-                  (initialSeekMs > 0 && bytesPerSecond > 0)
-                      ? (initialSeekMs * bytesPerSecond / 1000L)
-                      : recoveryTargetBytes;
-
-              VibesInDev.LOGGER.info("Recovery decoder "
-                      + "seeking to approximately "
-                      + target
-                      + " PCM bytes ("
-                      + (bytesPerSecond > 0 ? (target * 1000L / bytesPerSecond) : 0)
-                      + "ms).");
-
-              skipDecodedPcm(decoder, target);
-
-              if (isSuperseded()) {
-                decoder.close();
-                throw new IOException(
-                    "Sound instance superseded by newer seek or playback action.");
-              }
-
-              playedPcmBytes = target;
-              recoveryTargetBytes = target;
-
-              VibesInDev.LOGGER.info("Recovery decoder " + "ready at " + formatPosition(target));
 
               PositionTrackingAudioStream tracking =
-                  new PositionTrackingAudioStream(this, decoder, input, target);
+                  new PositionTrackingAudioStream(this, decoder, input, startPos);
               this.trackingStream = tracking;
               return tracking;
             } catch (IOException e) {

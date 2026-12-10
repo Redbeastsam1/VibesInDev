@@ -45,10 +45,6 @@ public class PlaybackSession {
     return streamId;
   }
 
-  public synchronized void setStreamId(UUID streamId) {
-    this.streamId = streamId;
-  }
-
   public synchronized void setState(PlaybackState state) {
     this.state = state;
 
@@ -56,6 +52,7 @@ public class PlaybackSession {
     if (state == PlaybackState.PLAYING) {
       if (startedAt == -1) {
         startedAt = now;
+        pausedAt = -1;
       } else if (pausedAt != -1) {
         pauseDuration += (now - pausedAt);
         pausedAt = -1;
@@ -83,13 +80,11 @@ public class PlaybackSession {
 
   public synchronized void seek(long positionMs) {
     long clamped = Math.max(0L, positionMs);
-    long now = System.currentTimeMillis();
-    if (pausedAt != -1) {
-      startedAt = pausedAt - clamped;
-      pauseDuration = 0;
-    } else {
-      startedAt = now - clamped;
-      pauseDuration = 0;
+    long base = (pausedAt != -1) ? pausedAt : System.currentTimeMillis();
+    startedAt = base - clamped;
+    pauseDuration = 0;
+    if (pausedAt == -1 && state != PlaybackState.PLAYING) {
+      pausedAt = base;
     }
   }
 }

@@ -150,16 +150,8 @@ public final class PlayerTasteProfile {
     this.exploreRatioCustomized = true;
   }
 
-  public synchronized boolean isExploreAdaptive() {
-    return exploreAdaptive;
-  }
-
   public synchronized void setExploreAdaptive(boolean exploreAdaptive) {
     this.exploreAdaptive = exploreAdaptive;
-  }
-
-  public synchronized double getExploreMin() {
-    return exploreMin;
   }
 
   public synchronized void setExploreMin(double exploreMin) {
@@ -170,20 +162,12 @@ public final class PlayerTasteProfile {
     this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, this.exploreRatio));
   }
 
-  public synchronized double getExploreMax() {
-    return exploreMax;
-  }
-
   public synchronized void setExploreMax(double exploreMax) {
     this.exploreMax = Math.max(0.0, Math.min(1.0, exploreMax));
     if (this.exploreMin > this.exploreMax) {
       this.exploreMin = this.exploreMax;
     }
     this.exploreRatio = Math.max(this.exploreMin, Math.min(this.exploreMax, this.exploreRatio));
-  }
-
-  public synchronized int getExploreMinOutcomes() {
-    return exploreMinOutcomes;
   }
 
   public synchronized void setExploreMinOutcomes(int minOutcomes) {
@@ -267,11 +251,6 @@ public final class PlayerTasteProfile {
   // CANONICAL TITLE MATCHING & REMIX/SLOWED DEDUPLICATION
   // =========================================================
 
-  @Deprecated
-  public static String canonicalizeTitle(String title, String artist) {
-    return RecordingIdentity.compositionTitleKey(title, artist);
-  }
-
   public static boolean isSameSongOrRemix(Track a, Track b) {
     if (a == null || b == null) return false;
     if (RecordingIdentity.sameRecording(a, b)) return true;
@@ -287,48 +266,52 @@ public final class PlayerTasteProfile {
   }
 
   static {
-    registerStaticLineage(
-        "one direction", "harry styles", "zayn", "niall horan", "louis tomlinson", "liam payne");
-    registerStaticLineage(
-        "the beatles", "john lennon", "paul mccartney", "george harrison", "ringo starr", "wings");
-    registerStaticLineage(
-        "destiny's child", "beyonce", "beyoncé", "kelly rowland", "michelle williams");
-    registerStaticLineage("daft punk", "thomas bangalter", "guy-manuel de homem-christo");
-    registerStaticLineage("nirvana", "foo fighters", "kurt cobain", "dave grohl");
-    registerStaticLineage("foo fighters", "dave grohl", "nirvana");
-    registerStaticLineage("wham!", "george michael");
-    registerStaticLineage("wham", "george michael");
-    registerStaticLineage("fleetwood mac", "stevie nicks", "lindsey buckingham");
-    registerStaticLineage("genesis", "phil collins", "peter gabriel");
-    registerStaticLineage("black sabbath", "ozzy osbourne");
-    registerStaticLineage(
-        "oasis",
-        "noel gallagher",
-        "noel gallagher's high flying birds",
-        "liam gallagher",
-        "beady eye");
-    registerStaticLineage("the police", "sting");
-    registerStaticLineage("the jackson 5", "michael jackson", "janet jackson");
-    registerStaticLineage("jackson 5", "michael jackson", "janet jackson");
-    registerStaticLineage("the fugees", "ms. lauryn hill", "lauryn hill", "wyclef jean");
-    registerStaticLineage("fugees", "ms. lauryn hill", "lauryn hill", "wyclef jean");
-    registerStaticLineage("audioslave", "soundgarden", "rage against the machine", "chris cornell");
-    registerStaticLineage("soundgarden", "chris cornell", "audioslave");
-    registerStaticLineage("joy division", "new order");
-    registerStaticLineage("the velvet underground", "lou reed");
-    registerStaticLineage("velvet underground", "lou reed");
-    registerStaticLineage(
-        "blink-182", "angels & airwaves", "+44", "box car racer", "travis barker");
-    registerStaticLineage("the white stripes", "jack white", "the raconteurs", "the dead weather");
-    registerStaticLineage("white stripes", "jack white", "the raconteurs", "the dead weather");
-    registerStaticLineage("fifth harmony", "camila cabello", "normani");
-    registerStaticLineage("simon & garfunkel", "paul simon", "art garfunkel");
-    registerStaticLineage("guns n' roses", "slash", "velvet revolver");
-    registerStaticLineage("creed", "alter bridge");
-    registerStaticLineage("n.w.a", "dr. dre", "ice cube", "eazy-e");
-    registerStaticLineage("*nsync", "justin timberlake");
-    registerStaticLineage("nsync", "justin timberlake");
-    registerStaticLineage("queen", "freddie mercury", "brian may");
+    List<List<String>> groups =
+        List.of(
+            List.of(
+                "one direction", "harry styles", "zayn", "niall horan", "louis tomlinson",
+                "liam payne"),
+            List.of(
+                "the beatles", "john lennon", "paul mccartney", "george harrison", "ringo starr",
+                "wings"),
+            List.of("destiny's child", "beyonce", "beyoncé", "kelly rowland", "michelle williams"),
+            List.of("daft punk", "thomas bangalter", "guy-manuel de homem-christo"),
+            List.of("nirvana", "foo fighters", "kurt cobain", "dave grohl"),
+            List.of("wham!", "george michael"),
+            List.of("wham", "george michael"),
+            List.of("fleetwood mac", "stevie nicks", "lindsey buckingham"),
+            List.of("genesis", "phil collins", "peter gabriel"),
+            List.of("black sabbath", "ozzy osbourne"),
+            List.of(
+                "oasis", "noel gallagher", "noel gallagher's high flying birds", "liam gallagher",
+                "beady eye"),
+            List.of("the police", "sting"),
+            List.of("the jackson 5", "michael jackson", "janet jackson"),
+            List.of("jackson 5", "michael jackson", "janet jackson"),
+            List.of("the fugees", "ms. lauryn hill", "lauryn hill", "wyclef jean"),
+            List.of("fugees", "ms. lauryn hill", "lauryn hill", "wyclef jean"),
+            List.of("audioslave", "soundgarden", "rage against the machine", "chris cornell"),
+            List.of("joy division", "new order"),
+            List.of("the velvet underground", "lou reed"),
+            List.of("velvet underground", "lou reed"),
+            List.of("blink-182", "angels & airwaves", "+44", "box car racer", "travis barker"),
+            List.of("the white stripes", "jack white", "the raconteurs", "the dead weather"),
+            List.of("white stripes", "jack white", "the raconteurs", "the dead weather"),
+            List.of("fifth harmony", "camila cabello", "normani"),
+            List.of("simon & garfunkel", "paul simon", "art garfunkel"),
+            List.of("guns n' roses", "slash", "velvet revolver"),
+            List.of("creed", "alter bridge"),
+            List.of("n.w.a", "dr. dre", "ice cube", "eazy-e"),
+            List.of("*nsync", "justin timberlake"),
+            List.of("nsync", "justin timberlake"),
+            List.of("queen", "freddie mercury", "brian may"));
+    for (List<String> group : groups) {
+      for (int i = 0; i < group.size(); i++) {
+        for (int j = i + 1; j < group.size(); j++) {
+          registerGlobalLineage(group.get(i), group.get(j));
+        }
+      }
+    }
   }
 
   /** Registers a global bidirectional connection between two artists (e.g. from config.yml). */
@@ -340,25 +323,6 @@ public final class PlayerTasteProfile {
 
     STATIC_LINEAGE_GRAPH.computeIfAbsent(aNorm, k -> ConcurrentHashMap.newKeySet()).add(bNorm);
     STATIC_LINEAGE_GRAPH.computeIfAbsent(bNorm, k -> ConcurrentHashMap.newKeySet()).add(aNorm);
-  }
-
-  private static void registerStaticLineage(String hub, String... members) {
-    String hubNorm = hub.toLowerCase(Locale.ROOT).trim();
-    Set<String> hubSet =
-        STATIC_LINEAGE_GRAPH.computeIfAbsent(hubNorm, k -> ConcurrentHashMap.newKeySet());
-    for (String m : members) {
-      String mNorm = m.toLowerCase(Locale.ROOT).trim();
-      hubSet.add(mNorm);
-      STATIC_LINEAGE_GRAPH.computeIfAbsent(mNorm, k -> ConcurrentHashMap.newKeySet()).add(hubNorm);
-      for (String sibling : members) {
-        String sNorm = sibling.toLowerCase(Locale.ROOT).trim();
-        if (!sNorm.equals(mNorm)) {
-          STATIC_LINEAGE_GRAPH
-              .computeIfAbsent(mNorm, k -> ConcurrentHashMap.newKeySet())
-              .add(sNorm);
-        }
-      }
-    }
   }
 
   private volatile long lastSyncTimestamp = 0;
@@ -390,10 +354,6 @@ public final class PlayerTasteProfile {
     this.cachedGenreDistribution = null;
   }
 
-  public java.time.Clock getClock() {
-    return this.clock;
-  }
-
   private long currentTimeMillis() {
     java.time.Clock c = this.clock;
     return c != null ? c.millis() : System.currentTimeMillis();
@@ -408,19 +368,11 @@ public final class PlayerTasteProfile {
     }
   }
 
-  public double getHalfLifeDays() {
-    return this.halfLifeDays;
-  }
-
   public synchronized void setMiseryLambda(double lambda) {
     if (this.miseryLambda != lambda) {
       this.miseryLambda = lambda;
       invalidateAffinityCache();
     }
-  }
-
-  public double getMiseryLambda() {
-    return this.miseryLambda;
   }
 
   public synchronized double getCompletionGain() {
@@ -433,18 +385,10 @@ public final class PlayerTasteProfile {
     }
   }
 
-  public synchronized double getPlaylistAddGain() {
-    return playlistAddGain;
-  }
-
   public synchronized void setPlaylistAddGain(double playlistAddGain) {
     if (playlistAddGain >= 0.0) {
       this.playlistAddGain = playlistAddGain;
     }
-  }
-
-  public synchronized double getLikeGain() {
-    return likeGain;
   }
 
   public synchronized void setLikeGain(double likeGain) {
@@ -453,45 +397,48 @@ public final class PlayerTasteProfile {
     }
   }
 
-  public synchronized double getArtistSkipPenalty() {
-    return artistSkipPenalty;
-  }
-
   public synchronized void setArtistSkipPenalty(double artistSkipPenalty) {
     this.artistSkipPenalty = Math.max(0.0, Math.min(1.0, artistSkipPenalty));
-  }
-
-  public synchronized double getDislikeArtistFactor() {
-    return dislikeArtistFactor;
   }
 
   public synchronized void setDislikeArtistFactor(double dislikeArtistFactor) {
     this.dislikeArtistFactor = Math.max(0.0, Math.min(1.0, dislikeArtistFactor));
   }
 
-  public synchronized int getMonopolyWindow() {
-    return monopolyWindow;
+  private void appendRecentArtist(String rawArtist) {
+    if (rawArtist == null || rawArtist.isBlank()) return;
+    String norm = ArtistNames.normalize(rawArtist);
+    if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
+      recentArtists.addLast(norm);
+      while (recentArtists.size() > monopolyWindow) {
+        recentArtists.removeFirst();
+      }
+    }
+  }
+
+  private void rebuildRecentArtistsFromFatigue() {
+    recentArtists.clear();
+    List<String> artists = new ArrayList<>();
+    Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
+    while (it.hasNext() && artists.size() < monopolyWindow) {
+      FatigueEntry fe = it.next();
+      if (fe != null && fe.artist() != null && !fe.artist().isBlank()) {
+        String norm = ArtistNames.normalize(fe.artist());
+        if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
+          artists.add(norm);
+        }
+      }
+    }
+    for (int i = artists.size() - 1; i >= 0; i--) {
+      recentArtists.addLast(artists.get(i));
+    }
   }
 
   public synchronized void setMonopolyWindow(int window) {
     if (window <= 0 || this.monopolyWindow == window) return;
     this.monopolyWindow = window;
     if (!fatigueHistory.isEmpty()) {
-      recentArtists.clear();
-      List<String> artists = new ArrayList<>();
-      Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
-      while (it.hasNext() && artists.size() < monopolyWindow) {
-        FatigueEntry fe = it.next();
-        if (fe != null && fe.artist() != null && !fe.artist().isBlank()) {
-          String norm = ArtistNames.normalize(fe.artist());
-          if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
-            artists.add(norm);
-          }
-        }
-      }
-      for (int i = artists.size() - 1; i >= 0; i--) {
-        recentArtists.addLast(artists.get(i));
-      }
+      rebuildRecentArtistsFromFatigue();
     } else {
       while (recentArtists.size() > monopolyWindow) {
         recentArtists.removeFirst();
@@ -550,21 +497,14 @@ public final class PlayerTasteProfile {
 
   private static double readNonNegativeDouble(
       org.bukkit.configuration.ConfigurationSection config, String path, double def) {
-    if (!config.contains(path)) {
-      double val = config.getDouble(path, def);
-      return (val > 0.0) ? val : def;
-    }
-    return config.getDouble(path, def);
+    double val = config.getDouble(path, def);
+    return (!config.contains(path) && val <= 0.0) ? def : val;
   }
 
   private static int readPositiveInt(
       org.bukkit.configuration.ConfigurationSection config, String path, int def) {
     int val = config.getInt(path, def);
     return (val > 0) ? val : def;
-  }
-
-  public synchronized Map<String, Long> getArtistAffinityTimestamps() {
-    return Collections.unmodifiableMap(artistAffinityTimestamps);
   }
 
   public synchronized String exportAffinityTimestampsJson() {
@@ -628,23 +568,13 @@ public final class PlayerTasteProfile {
     }
 
     // 2. Recent artists tracking (window is configurable monopolyWindow)
-    String artist = ArtistNames.normalize(track.artist());
-    if (!artist.isEmpty() && !artist.equalsIgnoreCase("unknown")) {
-      recentArtists.addLast(artist);
-      while (recentArtists.size() > monopolyWindow) {
-        recentArtists.removeFirst();
-      }
-    }
+    appendRecentArtist(track.artist());
 
     totalPlays++;
   }
 
   public synchronized int getTotalPlays() {
     return Math.max(totalPlays, fatigueHistory.size());
-  }
-
-  public synchronized void setTotalPlays(int totalPlays) {
-    this.totalPlays = totalPlays;
   }
 
   public synchronized boolean isColdStart() {
@@ -702,14 +632,10 @@ public final class PlayerTasteProfile {
       // 50-80%: neutral
     } else if (ratio >= 0.10 && ratio < 0.50) {
       // 10-50% played then skipped: mild negative, 6h track cooldown, no artist change
-      if (track.id() != null) customTrackCooldowns.put(track.id(), now + 6 * 3600_000L);
-      String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
-      if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, now + 6 * 3600_000L);
+      addTrackCooldown(track, now + 6 * 3600_000L);
     } else {
       // < 10% or < 30s: strong negative on track (24h cooldown)
-      if (track.id() != null) customTrackCooldowns.put(track.id(), now + 24 * 3600_000L);
-      String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
-      if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, now + 24 * 3600_000L);
+      addTrackCooldown(track, now + 24 * 3600_000L);
 
       // Artist penalized only if 2nd+ early skip in 24h
       String normArtist = ArtistNames.normalize(track.artist());
@@ -766,20 +692,24 @@ public final class PlayerTasteProfile {
     boostArtistDiminishing(artist, likeGain);
   }
 
+  private void addTrackCooldown(Track track, long expiry) {
+    if (track.id() != null) customTrackCooldowns.put(track.id(), expiry);
+    String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
+    if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, expiry);
+  }
+
   /**
    * Ingests an explicit thumbs-down dislike: applies a 7-day soft ban and downweights artist by
    * dislikeArtistFactor.
    */
   public synchronized void recordDislike(Track track) {
     if (track == null) return;
-    long sevenDays = 7L * 24 * 60 * 60 * 1000L;
-    long now = currentTimeMillis();
-    if (track.id() != null) dislikedTracks.put(track.id(), now + sevenDays);
+    long expiry = currentTimeMillis() + 7L * 24 * 60 * 60 * 1000L;
+    if (track.id() != null) dislikedTracks.put(track.id(), expiry);
     String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
-    if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, now + sevenDays);
+    if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, expiry);
 
-    String artist = ArtistNames.normalize(track.artist());
-    downweightArtist(artist, dislikeArtistFactor);
+    downweightArtist(ArtistNames.normalize(track.artist()), dislikeArtistFactor);
   }
 
   private void boostArtistDiminishing(String artist, double gain) {
@@ -813,6 +743,20 @@ public final class PlayerTasteProfile {
   // SPOTIFY CLOUD DATA INGESTION
   // =========================================================
 
+  private void ingestArtistTier(List<String> artists, double maxWeight, long now) {
+    if (artists == null) return;
+    int rank = 1;
+    int total = Math.max(1, artists.size());
+    for (String artist : artists) {
+      if (artist == null || artist.isBlank()) continue;
+      String key = artist.toLowerCase(Locale.ROOT).trim();
+      double weight = maxWeight * (1.0 - ((double) (rank - 1) / total) * 0.5);
+      artistAffinities.merge(key, weight, Double::max);
+      artistAffinityTimestamps.put(key, now);
+      rank++;
+    }
+  }
+
   /**
    * Ingests top artists from Spotify API.
    *
@@ -822,48 +766,37 @@ public final class PlayerTasteProfile {
   public synchronized void ingestSpotifyArtists(
       List<String> shortTermArtists, List<String> mediumTermArtists) {
     long now = currentTimeMillis();
-    if (shortTermArtists != null) {
-      int rank = 1;
-      int total = Math.max(1, shortTermArtists.size());
-      for (String artist : shortTermArtists) {
-        if (artist == null || artist.isBlank()) continue;
-        String key = artist.toLowerCase(Locale.ROOT).trim();
-        double weight = 1.0 * (1.0 - ((double) (rank - 1) / total) * 0.5); // 1.0 down to 0.5
-        artistAffinities.merge(
-            key,
-            Double.valueOf(weight),
-            (Double oldVal, Double w) -> {
-              double ov = (oldVal != null) ? oldVal.doubleValue() : 0.0;
-              double nw = (w != null) ? w.doubleValue() : 0.0;
-              return Double.valueOf(Math.max(ov, nw));
-            });
-        artistAffinityTimestamps.put(key, now);
-        rank++;
-      }
-    }
-
-    if (mediumTermArtists != null) {
-      int rank = 1;
-      int total = Math.max(1, mediumTermArtists.size());
-      for (String artist : mediumTermArtists) {
-        if (artist == null || artist.isBlank()) continue;
-        String key = artist.toLowerCase(Locale.ROOT).trim();
-        double weight = 0.7 * (1.0 - ((double) (rank - 1) / total) * 0.5); // 0.7 down to 0.35
-        artistAffinities.merge(
-            key,
-            Double.valueOf(weight),
-            (Double oldVal, Double w) -> {
-              double ov = (oldVal != null) ? oldVal.doubleValue() : 0.0;
-              double nw = (w != null) ? w.doubleValue() : 0.0;
-              return Double.valueOf(Math.max(ov, nw));
-            });
-        artistAffinityTimestamps.put(key, now);
-        rank++;
-      }
-    }
-
+    ingestArtistTier(shortTermArtists, 1.0, now);
+    ingestArtistTier(mediumTermArtists, 0.7, now);
     normalizeAffinities();
     this.lastSyncTimestamp = now;
+  }
+
+  static List<String> cleanGenreList(List<String> genres) {
+    if (genres == null || genres.isEmpty()) return Collections.emptyList();
+    List<String> clean = new ArrayList<>(genres.size());
+    for (String g : genres) {
+      if (g != null && !g.isBlank()) {
+        clean.add(g.toLowerCase(Locale.ROOT).trim());
+      }
+    }
+    return clean;
+  }
+
+  private void addGenreMass(
+      Map<String, Double> target, Map<String, Long> timestamps, List<String> genres, double weight) {
+    if (weight <= 0.0) return;
+    List<String> clean = cleanGenreList(genres);
+    if (clean.isEmpty()) return;
+    double perTag = weight / clean.size();
+    long now = (timestamps != null) ? currentTimeMillis() : 0L;
+    for (String key : clean) {
+      target.merge(key, perTag, Double::sum);
+      if (timestamps != null) {
+        timestamps.put(key, now);
+      }
+    }
+    cachedGenreDistribution = null;
   }
 
   /**
@@ -881,28 +814,7 @@ public final class PlayerTasteProfile {
    * {@code playGenreMass} so artists with many tags do not dominate.
    */
   public synchronized void ingestArtistGenres(List<String> genres, double weight) {
-    if (genres == null || genres.isEmpty() || weight <= 0.0) return;
-    List<String> clean = new ArrayList<>();
-    for (String g : genres) {
-      if (g != null && !g.isBlank()) {
-        clean.add(g.toLowerCase(Locale.ROOT).trim());
-      }
-    }
-    if (clean.isEmpty()) return;
-    double perTag = weight / clean.size();
-    long now = currentTimeMillis();
-    for (String key : clean) {
-      playGenreMass.merge(
-          key,
-          Double.valueOf(perTag),
-          (Double a, Double b) -> {
-            double va = (a != null) ? a.doubleValue() : 0.0;
-            double vb = (b != null) ? b.doubleValue() : 0.0;
-            return Double.valueOf(va + vb);
-          });
-      playGenreMassTimestamps.put(key, now);
-    }
-    cachedGenreDistribution = null;
+    addGenreMass(playGenreMass, playGenreMassTimestamps, genres, weight);
   }
 
   /** Clears all Spotify genre mass in preparation for an idempotent full sync. */
@@ -916,26 +828,7 @@ public final class PlayerTasteProfile {
    * into {@code spotifyGenreMass}.
    */
   public synchronized void ingestSpotifyArtistGenres(List<String> genres, double weight) {
-    if (genres == null || genres.isEmpty() || weight <= 0.0) return;
-    List<String> clean = new ArrayList<>();
-    for (String g : genres) {
-      if (g != null && !g.isBlank()) {
-        clean.add(g.toLowerCase(Locale.ROOT).trim());
-      }
-    }
-    if (clean.isEmpty()) return;
-    double perTag = weight / clean.size();
-    for (String key : clean) {
-      spotifyGenreMass.merge(
-          key,
-          Double.valueOf(perTag),
-          (Double a, Double b) -> {
-            double va = (a != null) ? a.doubleValue() : 0.0;
-            double vb = (b != null) ? b.doubleValue() : 0.0;
-            return Double.valueOf(va + vb);
-          });
-    }
-    cachedGenreDistribution = null;
+    addGenreMass(spotifyGenreMass, null, genres, weight);
   }
 
   private synchronized void normalizeAffinities() {
@@ -985,12 +878,7 @@ public final class PlayerTasteProfile {
           double decay = Math.pow(2.0, -((double) deltaMs / halfLifeMs));
           double decayedVal = v.doubleValue() * decay;
           if (decayedVal > 0.0) {
-            combined.merge(
-                e.getKey(),
-                Double.valueOf(decayedVal),
-                (Double a, Double b) ->
-                    Double.valueOf(
-                        (a != null ? a.doubleValue() : 0.0) + (b != null ? b.doubleValue() : 0.0)));
+            combined.merge(e.getKey(), decayedVal, Double::sum);
             totalSum += decayedVal;
           }
         }
@@ -1006,12 +894,7 @@ public final class PlayerTasteProfile {
         if (v != null && v.doubleValue() > 0.0) {
           double decayedVal = v.doubleValue() * spotifyDecay;
           if (decayedVal > 0.0) {
-            combined.merge(
-                e.getKey(),
-                Double.valueOf(decayedVal),
-                (Double a, Double b) ->
-                    Double.valueOf(
-                        (a != null ? a.doubleValue() : 0.0) + (b != null ? b.doubleValue() : 0.0)));
+            combined.merge(e.getKey(), decayedVal, Double::sum);
             totalSum += decayedVal;
           }
         }
@@ -1130,6 +1013,15 @@ public final class PlayerTasteProfile {
     return Collections.unmodifiableSet(getConnectedArtistsWithStrengths(artist).keySet());
   }
 
+  private void syncGlobalLineageVersionLocked() {
+    int globalVer = GLOBAL_LINEAGE_VERSION.get();
+    if (observedGlobalLineageVersion != globalVer) {
+      affinityCacheEpoch++;
+      affinityLookupCache.clear();
+      observedGlobalLineageVersion = globalVer;
+    }
+  }
+
   /**
    * Returns the affinity score for a given artist (0.0 to 1.0).
    *
@@ -1143,12 +1035,7 @@ public final class PlayerTasteProfile {
 
     long startEpoch;
     synchronized (affinityCacheLock) {
-      int globalVer = GLOBAL_LINEAGE_VERSION.get();
-      if (observedGlobalLineageVersion != globalVer) {
-        affinityCacheEpoch++;
-        affinityLookupCache.clear();
-        observedGlobalLineageVersion = globalVer;
-      }
+      syncGlobalLineageVersionLocked();
       Double cached = affinityLookupCache.get(normKey);
       if (cached != null) return cached;
       startEpoch = affinityCacheEpoch;
@@ -1178,12 +1065,7 @@ public final class PlayerTasteProfile {
     }
 
     synchronized (affinityCacheLock) {
-      int globalVer = GLOBAL_LINEAGE_VERSION.get();
-      if (observedGlobalLineageVersion != globalVer) {
-        affinityCacheEpoch++;
-        affinityLookupCache.clear();
-        observedGlobalLineageVersion = globalVer;
-      }
+      syncGlobalLineageVersionLocked();
       if (affinityCacheEpoch == startEpoch) {
         affinityLookupCache.put(normKey, Double.valueOf(result));
       }
@@ -1280,52 +1162,39 @@ public final class PlayerTasteProfile {
     }
   }
 
+  static double genreCosineSimilarity(
+      List<String> candidateGenres, Map<String, Double> dist, boolean distAlreadyUnitNorm) {
+    if (candidateGenres == null || candidateGenres.isEmpty() || dist == null || dist.isEmpty()) {
+      return -1.0;
+    }
+    Set<String> clean = new HashSet<>(cleanGenreList(candidateGenres));
+    if (clean.isEmpty()) return -1.0;
+
+    double dot = 0.0;
+    for (String g : clean) {
+      Double p = dist.get(g);
+      if (p != null) dot += p;
+    }
+    if (dot <= 0.0) return 0.0;
+
+    double distNorm = 1.0;
+    if (!distAlreadyUnitNorm) {
+      double normSq = 0.0;
+      for (double p : dist.values()) normSq += p * p;
+      if (normSq <= 0.0) return 0.0;
+      distNorm = Math.sqrt(normSq);
+    }
+    double cosine = dot / (Math.sqrt(clean.size()) * distNorm);
+    return Math.max(0.0, Math.min(1.0, cosine));
+  }
+
   /**
    * Calculates cosine similarity between candidate micro-genres and this profile's normalized genre
    * distribution. Returns a score between 0.0 and 1.0, or -1.0 if the candidate has no genres or
    * profile has no genres (missing feature).
    */
   public double calculateGenreCosineSimilarity(List<String> candidateGenres) {
-    if (candidateGenres == null || candidateGenres.isEmpty()) {
-      return -1.0; // missing feature
-    }
-    Map<String, Double> dist = getGenreDistribution();
-    if (dist.isEmpty()) {
-      return -1.0; // missing feature
-    }
-
-    Set<String> cleanCandidate = new HashSet<>();
-    for (String g : candidateGenres) {
-      if (g != null && !g.isBlank()) {
-        cleanCandidate.add(g.toLowerCase(Locale.ROOT).trim());
-      }
-    }
-    if (cleanCandidate.isEmpty()) {
-      return -1.0;
-    }
-
-    double dotProduct = 0.0;
-    for (String g : cleanCandidate) {
-      Double p = dist.get(g);
-      if (p != null) {
-        dotProduct += p;
-      }
-    }
-
-    double profileNormSq = 0.0;
-    for (double p : dist.values()) {
-      profileNormSq += p * p;
-    }
-
-    if (profileNormSq <= 0.0 || dotProduct <= 0.0) {
-      return 0.0;
-    }
-
-    double candidateNorm = Math.sqrt(cleanCandidate.size());
-    double profileNorm = Math.sqrt(profileNormSq);
-
-    double cosine = dotProduct / (candidateNorm * profileNorm);
-    return Math.max(0.0, Math.min(1.0, cosine));
+    return genreCosineSimilarity(candidateGenres, getGenreDistribution(), false);
   }
 
   /**
@@ -1335,10 +1204,16 @@ public final class PlayerTasteProfile {
    */
   public double calculateGenreMatch(List<String> candidateGenres) {
     double sim = calculateGenreCosineSimilarity(candidateGenres);
-    if (sim < 0.0) {
-      return 0.2; // neutral prior when missing
-    }
-    return sim;
+    return (sim < 0.0) ? 0.2 : sim;
+  }
+
+  private static boolean hasActiveExpiry(Map<String, Long> map, String key, long now) {
+    if (key == null || key.isEmpty()) return false;
+    Long expiry = map.get(key);
+    if (expiry == null) return false;
+    if (now < expiry) return true;
+    map.remove(key);
+    return false;
   }
 
   /**
@@ -1355,44 +1230,14 @@ public final class PlayerTasteProfile {
     if (trackId == null && title == null) return false;
     long now = currentTimeMillis();
 
-    // Check 7-day dislike soft ban
-    if (trackId != null) {
-      Long dislikeExpiry = dislikedTracks.get(trackId);
-      if (dislikeExpiry != null) {
-        if (now < dislikeExpiry) {
-          return true;
-        } else {
-          dislikedTracks.remove(trackId);
-        }
-      }
-    }
-
-    // Check custom track cooldowns (24h early skip, 6h late skip)
-    if (trackId != null) {
-      Long customExpiry = customTrackCooldowns.get(trackId);
-      if (customExpiry != null) {
-        if (now < customExpiry) {
-          return true;
-        } else {
-          customTrackCooldowns.remove(trackId);
-        }
-      }
-    }
-    if (title != null) {
-      String compKey = RecordingIdentity.compositionTitleKey(title, artist);
-      if (!compKey.isEmpty()) {
-        Long compExpiry = customTrackCooldowns.get(compKey);
-        if (compExpiry != null) {
-          if (now < compExpiry) {
-            return true;
-          } else {
-            customTrackCooldowns.remove(compKey);
-          }
-        }
-      }
-    }
-
+    // Check 7-day dislike soft ban and custom track cooldowns (24h early skip, 6h late skip)
     String canTitle = RecordingIdentity.compositionTitleKey(title, artist);
+    if (hasActiveExpiry(dislikedTracks, trackId, now)
+        || hasActiveExpiry(customTrackCooldowns, trackId, now)
+        || hasActiveExpiry(customTrackCooldowns, canTitle, now)) {
+      return true;
+    }
+
     long cutoff = now - cooldownMs;
 
     int indexFromEnd = 0;
@@ -1451,27 +1296,7 @@ public final class PlayerTasteProfile {
   }
 
   public synchronized boolean isDisliked(String trackId) {
-    if (trackId == null) return false;
-    long now = currentTimeMillis();
-    Long expiry = dislikedTracks.get(trackId);
-    if (expiry != null) {
-      if (now < expiry) {
-        return true;
-      }
-      dislikedTracks.remove(trackId);
-    }
-    return false;
-  }
-
-  public Set<String> getRecentTrackIds(int maxCount) {
-    Set<String> set = new HashSet<>();
-    synchronized (this) {
-      Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
-      while (it.hasNext() && set.size() < maxCount) {
-        set.add(it.next().trackId());
-      }
-    }
-    return set;
+    return hasActiveExpiry(dislikedTracks, trackId, currentTimeMillis());
   }
 
   // =========================================================
@@ -1491,8 +1316,8 @@ public final class PlayerTasteProfile {
     if (profiles == null || profiles.isEmpty()) {
       return new PlayerTasteProfile(partyUuid != null ? partyUuid : UUID.randomUUID());
     }
-    java.time.Clock blendClock = profiles.get(0).getClock();
-    int window = Math.max(1, profiles.get(0).getMonopolyWindow());
+    java.time.Clock blendClock = profiles.get(0).clock;
+    int window = Math.max(1, profiles.get(0).monopolyWindow);
     PlayerTasteProfile blend =
         new PlayerTasteProfile(
             partyUuid != null ? partyUuid : UUID.randomUUID(), profiles, blendClock);
@@ -1509,28 +1334,14 @@ public final class PlayerTasteProfile {
         // 1. Blend artist affinities
         for (Map.Entry<String, Double> e : p.artistAffinities.entrySet()) {
           double effective = p.getEffectiveArtistAffinity(e.getKey());
-          blend.artistAffinities.merge(
-              e.getKey(),
-              Double.valueOf(effective / n),
-              (Double a, Double b) -> {
-                double va = (a != null) ? a.doubleValue() : 0.0;
-                double vb = (b != null) ? b.doubleValue() : 0.0;
-                return Double.valueOf(va + vb);
-              });
+          blend.artistAffinities.merge(e.getKey(), effective / n, Double::sum);
           blend.artistAffinityTimestamps.put(e.getKey(), blendNow);
         }
 
         // 2. Blend genre distributions across profiles: mean-based over normalized views
         Map<String, Double> normDist = p.getGenreDistribution();
         for (Map.Entry<String, Double> e : normDist.entrySet()) {
-          blend.playGenreMass.merge(
-              e.getKey(),
-              Double.valueOf(e.getValue().doubleValue() / n),
-              (Double a, Double b) -> {
-                double va = (a != null) ? a.doubleValue() : 0.0;
-                double vb = (b != null) ? b.doubleValue() : 0.0;
-                return Double.valueOf(va + vb);
-              });
+          blend.playGenreMass.merge(e.getKey(), e.getValue() / n, Double::sum);
         }
 
         // 3. Merge fatigue histories: deduplicate by composition key and sort by playedAt ascending
@@ -1592,11 +1403,7 @@ public final class PlayerTasteProfile {
     // Rebuild recentArtists from the last monopolyWindow plays across the merged list
     int recentStart = Math.max(0, sortedFatigue.size() - window);
     for (int i = recentStart; i < sortedFatigue.size(); i++) {
-      FatigueEntry fe = sortedFatigue.get(i);
-      String norm = ArtistNames.normalize(fe.artist());
-      if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
-        blend.recentArtists.add(norm);
-      }
+      blend.appendRecentArtist(sortedFatigue.get(i).artist());
     }
 
     blend.normalizeAffinities();
@@ -1636,22 +1443,6 @@ public final class PlayerTasteProfile {
         .limit(limit > 0 ? limit : 50)
         .map(Map.Entry::getKey)
         .toList();
-  }
-
-  public Map<String, Long> getDislikedTracks() {
-    return Collections.unmodifiableMap(dislikedTracks);
-  }
-
-  public Map<String, Set<String>> getDynamicLineage() {
-    return Collections.unmodifiableMap(dynamicLineage);
-  }
-
-  public Map<String, Double> getPlayGenreMass() {
-    return Collections.unmodifiableMap(playGenreMass);
-  }
-
-  public Map<String, Double> getSpotifyGenreMass() {
-    return Collections.unmodifiableMap(spotifyGenreMass);
   }
 
   public synchronized String exportAffinitiesJson() {
@@ -1797,15 +1588,7 @@ public final class PlayerTasteProfile {
         while (this.fatigueHistory.size() > 50) {
           this.fatigueHistory.removeFirst();
         }
-        if (fe.artist() != null && !fe.artist().isBlank()) {
-          String norm = ArtistNames.normalize(fe.artist());
-          if (!norm.isEmpty() && !norm.equalsIgnoreCase("unknown")) {
-            this.recentArtists.add(norm);
-            while (this.recentArtists.size() > monopolyWindow) {
-              this.recentArtists.removeFirst();
-            }
-          }
-        }
+        appendRecentArtist(fe.artist());
       }
     }
   }

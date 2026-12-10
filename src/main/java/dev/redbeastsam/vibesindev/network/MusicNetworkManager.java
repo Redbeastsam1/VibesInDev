@@ -7,6 +7,7 @@ import dev.redbeastsam.vibesindev.playback.MusicPlaybackManager;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Set;
@@ -69,7 +70,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
             try {
               float vol = entry.getValue().getAsFloat();
               if (Float.isFinite(vol)) {
-                volumes.put(UUID.fromString(entry.getKey()), Math.max(0.0F, Math.min(1.0F, vol)));
+                volumes.put(UUID.fromString(entry.getKey()), clamp01(vol));
               }
             } catch (Exception ignored) {
             }
@@ -104,7 +105,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
             UUID uuid = UUID.fromString(key);
             float vol = (float) sec.getDouble(key, 1.0);
             if (Float.isFinite(vol)) {
-              volumes.put(uuid, Math.max(0.0F, Math.min(1.0F, vol)));
+              volumes.put(uuid, clamp01(vol));
             }
           } catch (IllegalArgumentException ignored) {
           }
@@ -307,22 +308,6 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     streamer.stop(player);
   }
 
-  public void stopParty(MusicParty party) {
-    if (party == null) {
-      return;
-    }
-
-    for (UUID memberId : party.getMembers()) {
-      Player member = Bukkit.getPlayer(memberId);
-
-      if (member == null || !member.isOnline()) {
-        continue;
-      }
-
-      streamer.stop(member);
-    }
-  }
-
   public void pause(Player player) {
     streamer.pause(player);
   }
@@ -339,62 +324,12 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     streamer.sync(player, sessionId, trackId, state, positionMs);
   }
 
-  public void resumeParty(MusicParty party) {
-    if (party == null) {
-      return;
-    }
-
-    for (UUID memberId : party.getMembers()) {
-      Player member = Bukkit.getPlayer(memberId);
-
-      if (member == null || !member.isOnline()) {
-        continue;
-      }
-
-      if (streamer.isPlaying(member) && streamer.isPaused(member)) {
-        streamer.resume(member);
-      }
-    }
-  }
-
   public boolean isPaused(Player player) {
     return streamer.isPaused(player);
   }
 
-  public boolean isPartyPaused(MusicParty party) {
-    if (party == null) {
-      return false;
-    }
-
-    for (UUID memberId : party.getMembers()) {
-      Player member = Bukkit.getPlayer(memberId);
-
-      if (member != null && member.isOnline() && streamer.isPaused(member)) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
   public boolean isPlaying(Player player) {
     return streamer.isPlaying(player);
-  }
-
-  public boolean isPartyPlaying(MusicParty party) {
-    if (party == null) {
-      return false;
-    }
-
-    for (UUID memberId : party.getMembers()) {
-      Player member = Bukkit.getPlayer(memberId);
-
-      if (member != null && member.isOnline() && streamer.isPlaying(member)) {
-        return true;
-      }
-    }
-
-    return false;
   }
 
   public float getVolume(Player player) {
@@ -406,7 +341,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
       return getVolume(player);
     }
 
-    volume = Math.max(0.0F, Math.min(1.0F, volume));
+    volume = clamp01(volume);
 
     volumes.put(player.getUniqueId(), volume);
 
@@ -441,14 +376,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     byte opcode = message[0];
 
     if (opcode == OP_HELLO) {
-      int version = 0;
-      if (message.length >= 5) {
-        version =
-            ((message[1] & 0xFF) << 24)
-                | ((message[2] & 0xFF) << 16)
-                | ((message[3] & 0xFF) << 8)
-                | (message[4] & 0xFF);
-      }
+      int version = (message.length >= 5) ? ByteBuffer.wrap(message, 1, 4).getInt() : 0;
 
       if (version != PROTOCOL_VERSION) {
         plugin
@@ -500,44 +428,31 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
       if (!isSupported(player)) {
         return;
       }
-      handleReconnectQuery(player);
+      handleReconnectResume(player, true);
     } else if (opcode == OP_END) {
       if (!isSupported(player)) {
         return;
       }
       if (message.length >= 17) {
-        long msb =
-            (((long) message[1] & 0xFF) << 56)
-                | (((long) message[2] & 0xFF) << 48)
-                | (((long) message[3] & 0xFF) << 40)
-                | (((long) message[4] & 0xFF) << 32)
-                | (((long) message[5] & 0xFF) << 24)
-                | (((long) message[6] & 0xFF) << 16)
-                | (((long) message[7] & 0xFF) << 8)
-                | ((long) message[8] & 0xFF);
-        long lsb =
-            (((long) message[9] & 0xFF) << 56)
-                | (((long) message[10] & 0xFF) << 48)
-                | (((long) message[11] & 0xFF) << 40)
-                | (((long) message[12] & 0xFF) << 32)
-                | (((long) message[13] & 0xFF) << 24)
-                | (((long) message[14] & 0xFF) << 16)
-                | (((long) message[15] & 0xFF) << 8)
-                | ((long) message[16] & 0xFF);
-        UUID streamId = new UUID(msb, lsb);
-        streamer.handleClientEnd(player, streamId);
+        ByteBuffer buf = ByteBuffer.wrap(message, 1, 16);
+        streamer.handleClientEnd(player, new UUID(buf.getLong(), buf.getLong()));
       } else {
         streamer.handleClientEndLegacy(player);
       }
     }
   }
 
-  private void sendHelloAck(Player player) {
-    byte[] packet = new byte[5];
-    packet[0] = OP_HELLO_ACK;
-    writeIntBytes(packet, 1, PROTOCOL_VERSION);
-
+  private void sendPacket(Player player, byte[] packet) {
     player.sendPluginMessage(plugin, CHANNEL, packet);
+  }
+
+  private void sendStreamControl(Player player, byte opcode, UUID streamId) {
+    sendPacket(player, putUuid(ByteBuffer.allocate(17).put(opcode), streamId).array());
+  }
+
+  private void sendHelloAck(Player player) {
+    sendPacket(
+        player, ByteBuffer.allocate(5).put(OP_HELLO_ACK).putInt(PROTOCOL_VERSION).array());
   }
 
   void sendStart(
@@ -546,73 +461,44 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     // 100%
     sendVolume(player, getVolume(player));
 
-    byte[] title = track.title().getBytes(StandardCharsets.UTF_8);
-
-    byte[] artist = track.artist().getBytes(StandardCharsets.UTF_8);
-
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-
     try (DataOutputStream out = new DataOutputStream(bytes)) {
       out.writeByte(OP_START);
-
       writeUuid(out, streamId);
-
       out.writeLong(totalBytes);
       out.writeInt(chunkSize);
       out.writeInt(totalChunks);
       out.writeLong(track.durationSeconds());
-
-      writeBytes(out, title);
-
-      writeBytes(out, artist);
+      writeString(out, track.title());
+      writeString(out, track.artist());
     } catch (IOException impossible) {
       throw new IllegalStateException(impossible);
     }
 
-    player.sendPluginMessage(plugin, CHANNEL, bytes.toByteArray());
+    sendPacket(player, bytes.toByteArray());
   }
 
   void sendData(Player player, UUID streamId, int sequence, byte[] data, int length) {
-    byte[] packet = new byte[21 + length];
-    packet[0] = OP_DATA;
-    writeUuidBytes(packet, 1, streamId);
-    writeIntBytes(packet, 17, sequence);
-    System.arraycopy(data, 0, packet, 21, length);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    ByteBuffer buf = ByteBuffer.allocate(21 + length).put(OP_DATA);
+    putUuid(buf, streamId).putInt(sequence).put(data, 0, length);
+    sendPacket(player, buf.array());
   }
 
   void sendEnd(Player player, UUID streamId) {
-    byte[] packet = new byte[17];
-    packet[0] = OP_END;
-    writeUuidBytes(packet, 1, streamId);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendStreamControl(player, OP_END, streamId);
   }
 
   public void sendStop(Player player, UUID streamId) {
-    byte[] packet = new byte[17];
-    packet[0] = OP_STOP;
-    writeUuidBytes(packet, 1, streamId);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendStreamControl(player, OP_STOP, streamId);
   }
 
   void sendPause(Player player, UUID streamId) {
-    byte[] packet = new byte[17];
-    packet[0] = OP_PAUSE;
-    writeUuidBytes(packet, 1, streamId);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendStreamControl(player, OP_PAUSE, streamId);
   }
 
   public void sendSeek(Player player, UUID streamId, long positionMs) {
-    byte[] packet = new byte[25];
-    packet[0] = OP_SEEK;
-    writeUuidBytes(packet, 1, streamId);
-    writeLongBytes(packet, 17, positionMs);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendPacket(
+        player, putUuid(ByteBuffer.allocate(25).put(OP_SEEK), streamId).putLong(positionMs).array());
   }
 
   public void sendSync(Player player, UUID sessionId, String trackId, byte state, long positionMs) {
@@ -620,9 +506,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
 
     try (DataOutputStream out = new DataOutputStream(bytes)) {
       out.writeByte(OP_SYNC);
-
       writeUuid(out, sessionId);
-
       out.writeUTF(trackId);
       out.writeByte(state);
       out.writeLong(positionMs);
@@ -630,7 +514,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
       throw new IllegalStateException(impossible);
     }
 
-    player.sendPluginMessage(plugin, CHANNEL, bytes.toByteArray());
+    sendPacket(player, bytes.toByteArray());
   }
 
   void sendVolume(Player player, float volume) {
@@ -641,80 +525,37 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
     // Apply quadratic perceptual curve: gain = volume^2
     // Linear 10% (0.10) becomes 0.01 (-40 dB), 50% (0.50) becomes 0.25 (-12 dB), 100% (1.00)
     // becomes 1.0 (0 dB)
-    float clamped = Math.max(0.0F, Math.min(1.0F, volume));
+    float clamped = clamp01(volume);
     float gain = clamped * clamped;
 
-    byte[] packet = new byte[5];
-    packet[0] = OP_VOLUME;
-    writeIntBytes(packet, 1, Float.floatToIntBits(gain));
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendPacket(
+        player,
+        ByteBuffer.allocate(5).put(OP_VOLUME).putInt(Float.floatToIntBits(gain)).array());
   }
 
   void sendResume(Player player, UUID streamId) {
     // Auto-sync volume guarantee: re-send saved volume on resume
     sendVolume(player, getVolume(player));
-
-    byte[] packet = new byte[17];
-    packet[0] = OP_RESUME;
-    writeUuidBytes(packet, 1, streamId);
-
-    player.sendPluginMessage(plugin, CHANNEL, packet);
+    sendStreamControl(player, OP_RESUME, streamId);
   }
 
-  private static void writeUuidBytes(byte[] dest, int offset, UUID uuid) {
-    long msb = uuid.getMostSignificantBits();
-    dest[offset] = (byte) (msb >>> 56);
-    dest[offset + 1] = (byte) (msb >>> 48);
-    dest[offset + 2] = (byte) (msb >>> 40);
-    dest[offset + 3] = (byte) (msb >>> 32);
-    dest[offset + 4] = (byte) (msb >>> 24);
-    dest[offset + 5] = (byte) (msb >>> 16);
-    dest[offset + 6] = (byte) (msb >>> 8);
-    dest[offset + 7] = (byte) msb;
-
-    long lsb = uuid.getLeastSignificantBits();
-    dest[offset + 8] = (byte) (lsb >>> 56);
-    dest[offset + 9] = (byte) (lsb >>> 48);
-    dest[offset + 10] = (byte) (lsb >>> 40);
-    dest[offset + 11] = (byte) (lsb >>> 32);
-    dest[offset + 12] = (byte) (lsb >>> 24);
-    dest[offset + 13] = (byte) (lsb >>> 16);
-    dest[offset + 14] = (byte) (lsb >>> 8);
-    dest[offset + 15] = (byte) lsb;
+  private static float clamp01(float value) {
+    return Math.max(0.0F, Math.min(1.0F, value));
   }
 
-  private static void writeLongBytes(byte[] dest, int offset, long val) {
-    dest[offset] = (byte) (val >>> 56);
-    dest[offset + 1] = (byte) (val >>> 48);
-    dest[offset + 2] = (byte) (val >>> 40);
-    dest[offset + 3] = (byte) (val >>> 32);
-    dest[offset + 4] = (byte) (val >>> 24);
-    dest[offset + 5] = (byte) (val >>> 16);
-    dest[offset + 6] = (byte) (val >>> 8);
-    dest[offset + 7] = (byte) val;
-  }
-
-  private static void writeIntBytes(byte[] dest, int offset, int val) {
-    dest[offset] = (byte) (val >>> 24);
-    dest[offset + 1] = (byte) (val >>> 16);
-    dest[offset + 2] = (byte) (val >>> 8);
-    dest[offset + 3] = (byte) val;
+  private static ByteBuffer putUuid(ByteBuffer buf, UUID uuid) {
+    return buf.putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
   }
 
   private static void writeUuid(DataOutputStream out, UUID uuid) throws IOException {
     out.writeLong(uuid.getMostSignificantBits());
-
     out.writeLong(uuid.getLeastSignificantBits());
   }
 
-  private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
-    out.writeInt(bytes.length);
-    out.write(bytes);
-  }
-
-  public void handleReconnectQuery(Player player) {
-    handleReconnectResume(player, true);
+  private static void writeString(DataOutputStream out, String value) throws IOException {
+    byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+    out.writeInt(utf8.length);
+    out.write(utf8);
   }
 
   private void handleReconnectResume(Player player, boolean sendQueryReply) {
@@ -847,22 +688,15 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
 
         if (track != null) {
           out.writeLong(track.durationSeconds());
-          byte[] titleBytes = track.title().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-          out.writeInt(titleBytes.length);
-          out.write(titleBytes);
-
-          byte[] artistBytes = track.artist().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-          out.writeInt(artistBytes.length);
-          out.write(artistBytes);
+          writeString(out, track.title());
+          writeString(out, track.artist());
 
           String ownerName = "";
           if (party != null && party.getOwner() != null) {
             Player ownerP = plugin.getServer().getPlayer(party.getOwner());
             ownerName = (ownerP != null) ? ownerP.getName() : party.getOwner().toString();
           }
-          byte[] ownerBytes = ownerName.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-          out.writeInt(ownerBytes.length);
-          out.write(ownerBytes);
+          writeString(out, ownerName);
         } else {
           out.writeLong(0L);
           out.writeInt(0);
@@ -871,7 +705,7 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
         }
       }
 
-      player.sendPluginMessage(plugin, CHANNEL, bytes.toByteArray());
+      sendPacket(player, bytes.toByteArray());
     } catch (IOException e) {
       plugin
           .getLogger()

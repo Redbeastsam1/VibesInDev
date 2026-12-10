@@ -1,13 +1,20 @@
 package dev.redbeastsam.vibesindev.command;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.cache.TrackCache.TelemetryStats;
+import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.party.MusicParty;
+import dev.redbeastsam.vibesindev.playback.PlaybackSession;
+import dev.redbeastsam.vibesindev.util.ProcessRunner;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
-
 
 final class AdminCommandHandler {
   private final VibesInDevPlugin plugin;
@@ -17,8 +24,8 @@ final class AdminCommandHandler {
   }
 
   boolean reload(CommandSender sender) {
-    if (!sender.hasPermission("vibesindev.admin")) {
-      return CommandUtils.deny(sender);
+    if (!CommandUtils.requirePerm(sender, "vibesindev.admin")) {
+      return true;
     }
     plugin.reloadConfig();
     if (plugin.network() != null) {
@@ -28,97 +35,37 @@ final class AdminCommandHandler {
     return true;
   }
 
-  void rec(CommandSender sender, String[] args) {
-    recCommand(sender, args);
-  }
-
-  void recStats(CommandSender sender, String[] args) {
-    recStatsCommand(sender, args);
-  }
-
-  void statusCmd(Player player) {
-    status(player);
-  }
-
-  void debugCmd(Player player, String[] args) {
-    debug(player, args);
-  }
-
-  private void status(Player player) {
-    if (!player.hasPermission("vibesindev.admin")) {
-      CommandUtils.deny(player);
-      return;
-    }
-
-    player.sendMessage(ChatColor.GOLD + "=== VibesInDev Diagnostics ===");
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Plugin Version: "
-            + ChatColor.WHITE
-            + plugin.getDescription().getVersion());
-    player.sendMessage(
-        ChatColor.YELLOW + "Server Version: " + ChatColor.WHITE + plugin.getServer().getVersion());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Active External Processes: "
-            + ChatColor.WHITE
-            + dev.redbeastsam.vibesindev.util.ProcessRunner.getActiveProcesses().size());
+  void status(Player player) {
+    if (!CommandUtils.requirePerm(player, "vibesindev.admin")) return;
 
     long freeMemory = Runtime.getRuntime().freeMemory() / 1024 / 1024;
     long totalMemory = Runtime.getRuntime().totalMemory() / 1024 / 1024;
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Memory: "
-            + ChatColor.WHITE
-            + freeMemory
-            + "MB free / "
-            + totalMemory
-            + "MB total");
+    var metrics = plugin.metrics();
 
-    player.sendMessage(ChatColor.GOLD + "--- Metrics ---");
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Tracks Requested: "
-            + ChatColor.WHITE
-            + plugin.metrics().getTracksRequested());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Tracks Played: "
-            + ChatColor.WHITE
-            + plugin.metrics().getTracksPlayed());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Tracks Completed: "
-            + ChatColor.WHITE
-            + plugin.metrics().getTracksCompleted());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "Tracks Failed: "
-            + ChatColor.WHITE
-            + plugin.metrics().getTracksFailed());
-    player.sendMessage(
-        ChatColor.YELLOW + "Cache Hits: " + ChatColor.WHITE + plugin.metrics().getCacheHits());
-    player.sendMessage(
-        ChatColor.YELLOW + "Cache Misses: " + ChatColor.WHITE + plugin.metrics().getCacheMisses());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "yt-dlp Failures: "
-            + ChatColor.WHITE
-            + plugin.metrics().getYtDlpFailures());
-    player.sendMessage(
-        ChatColor.YELLOW
-            + "FFmpeg Failures: "
-            + ChatColor.WHITE
-            + plugin.metrics().getFfmpegFailures());
-    player.sendMessage(
-        ChatColor.YELLOW + "Disconnects: " + ChatColor.WHITE + plugin.metrics().getDisconnects());
+    List.of(
+            ChatColor.GOLD + "=== VibesInDev Diagnostics ===",
+            ChatColor.YELLOW + "Plugin Version: " + ChatColor.WHITE + plugin.getDescription().getVersion(),
+            ChatColor.YELLOW + "Server Version: " + ChatColor.WHITE + plugin.getServer().getVersion(),
+            ChatColor.YELLOW
+                + "Active External Processes: "
+                + ChatColor.WHITE
+                + ProcessRunner.getActiveProcesses().size(),
+            ChatColor.YELLOW + "Memory: " + ChatColor.WHITE + freeMemory + "MB free / " + totalMemory + "MB total",
+            ChatColor.GOLD + "--- Metrics ---",
+            ChatColor.YELLOW + "Tracks Requested: " + ChatColor.WHITE + metrics.getTracksRequested(),
+            ChatColor.YELLOW + "Tracks Played: " + ChatColor.WHITE + metrics.getTracksPlayed(),
+            ChatColor.YELLOW + "Tracks Completed: " + ChatColor.WHITE + metrics.getTracksCompleted(),
+            ChatColor.YELLOW + "Tracks Failed: " + ChatColor.WHITE + metrics.getTracksFailed(),
+            ChatColor.YELLOW + "Cache Hits: " + ChatColor.WHITE + metrics.getCacheHits(),
+            ChatColor.YELLOW + "Cache Misses: " + ChatColor.WHITE + metrics.getCacheMisses(),
+            ChatColor.YELLOW + "yt-dlp Failures: " + ChatColor.WHITE + metrics.getYtDlpFailures(),
+            ChatColor.YELLOW + "FFmpeg Failures: " + ChatColor.WHITE + metrics.getFfmpegFailures(),
+            ChatColor.YELLOW + "Disconnects: " + ChatColor.WHITE + metrics.getDisconnects())
+        .forEach(player::sendMessage);
   }
 
-  private void debug(Player player, String[] args) {
-    if (!player.hasPermission("vibesindev.admin")) {
-      CommandUtils.deny(player);
-      return;
-    }
+  void debug(Player player, String[] args) {
+    if (!CommandUtils.requirePerm(player, "vibesindev.admin")) return;
 
     Player target = args.length > 1 ? Bukkit.getPlayer(args[1]) : player;
     if (target == null) {
@@ -127,48 +74,32 @@ final class AdminCommandHandler {
     }
 
     player.sendMessage(ChatColor.GOLD + "=== Debug: " + target.getName() + " ===");
-
-    // [Playback]
     player.sendMessage(ChatColor.YELLOW + "[Playback]");
-    dev.redbeastsam.vibesindev.playback.PlaybackSession session =
-        plugin.playback().getSession(target.getUniqueId());
-
+    PlaybackSession session = plugin.playback().getSession(target.getUniqueId());
     if (session != null) {
       player.sendMessage("player=" + target.getName());
-      player.sendMessage(
-          "track=" + (session.getTrack() != null ? session.getTrack().id() : "null"));
-
+      player.sendMessage("track=" + (session.getTrack() != null ? session.getTrack().id() : "null"));
       if (session.getTrack() != null) {
-        long posS = session.getPositionMs() / 1000;
-        long h = posS / 3600;
-        long m = (posS % 3600) / 60;
-        long s = posS % 60;
-        String posStr =
-            h > 0 ? String.format("%02d:%02d:%02d", h, m, s) : String.format("%02d:%02d", m, s);
+        String posStr = Track.formatDuration(session.getPositionMs() / 1000L);
         player.sendMessage("position=" + posStr + " / " + session.getTrack().durationText());
       }
-
       player.sendMessage("session=" + session.getSessionId());
       player.sendMessage("state=" + session.getState().name());
     } else {
       player.sendMessage("No active playback session.");
     }
 
-    // [Queue]
     player.sendMessage(ChatColor.YELLOW + "\n[Queue]");
-    dev.redbeastsam.vibesindev.model.Track current = plugin.queues().current(target.getUniqueId());
-    java.util.List<dev.redbeastsam.vibesindev.model.Track> q =
-        plugin.queues().list(target.getUniqueId());
+    Track current = plugin.queues().current(target.getUniqueId());
+    List<Track> q = plugin.queues().list(target.getUniqueId());
     player.sendMessage("current=" + (current != null ? current.id() : "null"));
     player.sendMessage("next=" + (!q.isEmpty() ? q.get(0).id() : "null"));
     player.sendMessage("size=" + q.size());
     player.sendMessage("repeat=" + plugin.queues().getRepeatMode(target.getUniqueId()).name());
     player.sendMessage("shuffle=" + plugin.queues().isShuffle(target.getUniqueId()));
 
-    // [Party]
     player.sendMessage(ChatColor.YELLOW + "\n[Party]");
-    dev.redbeastsam.vibesindev.party.MusicParty party =
-        plugin.parties().getPartyByPlayer(target.getUniqueId());
+    MusicParty party = plugin.parties().getPartyByPlayer(target.getUniqueId());
     if (party != null) {
       player.sendMessage("party=" + party.getPartyId());
       player.sendMessage("members=" + party.getMembers().size());
@@ -178,7 +109,6 @@ final class AdminCommandHandler {
       player.sendMessage("No active party.");
     }
 
-    // [Stream]
     player.sendMessage(ChatColor.YELLOW + "\n[Stream]");
     player.sendMessage(
         "Connection: " + (plugin.network().isSupported(target) ? "CONNECTED" : "DISCONNECTED"));
@@ -191,29 +121,17 @@ final class AdminCommandHandler {
     }
   }
 
-  // ============================================================
-  // PARTY COMMANDS
-  // ============================================================
-
-
-  private void recCommand(CommandSender sender, String[] args) {
-    if (!sender.hasPermission("vibesindev.admin")) {
-      CommandUtils.deny(sender);
-      return;
-    }
+  void rec(CommandSender sender, String[] args) {
+    if (!CommandUtils.requirePerm(sender, "vibesindev.admin")) return;
     if (args.length >= 2 && args[1].equalsIgnoreCase("stats")) {
-      String[] statsArgs = Arrays.copyOfRange(args, 1, args.length);
-      recStatsCommand(sender, statsArgs);
+      recStats(sender, Arrays.copyOfRange(args, 1, args.length));
       return;
     }
     sender.sendMessage(ChatColor.RED + "Usage: /music rec stats [days]");
   }
 
-  private void recStatsCommand(CommandSender sender, String[] args) {
-    if (!sender.hasPermission("vibesindev.admin")) {
-      CommandUtils.deny(sender);
-      return;
-    }
+  void recStats(CommandSender sender, String[] args) {
+    if (!CommandUtils.requirePerm(sender, "vibesindev.admin")) return;
     if (plugin.cache() == null) {
       sender.sendMessage(ChatColor.RED + "Database cache is not available.");
       return;
@@ -238,120 +156,14 @@ final class AdminCommandHandler {
     CompletableFuture.runAsync(
         () -> {
           try {
-            dev.redbeastsam.vibesindev.cache.TrackCache.TelemetryStats stats =
-                plugin.cache().getRecommendationStats(queryDays);
-            runSync(
+            TelemetryStats stats = plugin.cache().getRecommendationStats(queryDays);
+            CommandUtils.runSync(
+                plugin,
                 sender,
-                () -> {
-                  if (stats == null || stats.totalImpressions() == 0) {
-                    sender.sendMessage(
-                        ChatColor.YELLOW
-                            + "No recommendation impressions recorded in the last "
-                            + queryDays
-                            + " days.");
-                    return;
-                  }
-
-                  sender.sendMessage(
-                      ChatColor.GOLD
-                          + "=== Recommendation Engine Telemetry (Last "
-                          + queryDays
-                          + "d) ===");
-                  sender.sendMessage(
-                      ChatColor.GRAY
-                          + "Total Impressions: "
-                          + ChatColor.WHITE
-                          + stats.totalImpressions()
-                          + ChatColor.GRAY
-                          + " (v2: "
-                          + ChatColor.GREEN
-                          + stats.v2Count()
-                          + ChatColor.GRAY
-                          + ", v1: "
-                          + ChatColor.YELLOW
-                          + stats.v1Count()
-                          + ChatColor.GRAY
-                          + ")"
-                          + ChatColor.GRAY
-                          + " | Solo: "
-                          + ChatColor.WHITE
-                          + stats.soloCount()
-                          + ChatColor.GRAY
-                          + ", Party: "
-                          + ChatColor.WHITE
-                          + stats.partyCount());
-
-                  sender.sendMessage(
-                      ChatColor.GRAY
-                          + "Listening Outcomes: "
-                          + ChatColor.WHITE
-                          + stats.totalOutcomes()
-                          + ChatColor.GRAY
-                          + " (Completed: "
-                          + ChatColor.GREEN
-                          + String.format(
-                              java.util.Locale.ROOT, "%.1f%%", stats.completionRate() * 100)
-                          + ChatColor.GRAY
-                          + " ["
-                          + stats.completedCount()
-                          + "], Early Skip: "
-                          + ChatColor.RED
-                          + String.format(
-                              java.util.Locale.ROOT, "%.1f%%", stats.earlySkipRate() * 100)
-                          + ChatColor.GRAY
-                          + " ["
-                          + stats.earlySkipCount()
-                          + "], Late Skip: "
-                          + ChatColor.YELLOW
-                          + stats.lateSkipCount()
-                          + ")");
-
-                  sender.sendMessage(
-                      ChatColor.GRAY
-                          + "Latency (ms): "
-                          + ChatColor.AQUA
-                          + "p50="
-                          + stats.p50LatencyMs()
-                          + "ms"
-                          + ChatColor.GRAY
-                          + ", "
-                          + ChatColor.AQUA
-                          + "p95="
-                          + stats.p95LatencyMs()
-                          + "ms");
-
-                  if (!stats.modeCounts().isEmpty()) {
-                    StringBuilder sb = new StringBuilder();
-                    stats
-                        .modeCounts()
-                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-                    sender.sendMessage(
-                        ChatColor.GRAY + "Modes: " + ChatColor.WHITE + sb.toString().trim());
-                  }
-
-                  if (!stats.sourceCounts().isEmpty()) {
-                    StringBuilder sb = new StringBuilder();
-                    stats
-                        .sourceCounts()
-                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-                    sender.sendMessage(
-                        ChatColor.GRAY
-                            + "Selected Sources: "
-                            + ChatColor.WHITE
-                            + sb.toString().trim());
-                  }
-
-                  if (!stats.relaxationLevels().isEmpty()) {
-                    StringBuilder sb = new StringBuilder();
-                    stats
-                        .relaxationLevels()
-                        .forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
-                    sender.sendMessage(
-                        ChatColor.GRAY + "Relaxation: " + ChatColor.WHITE + sb.toString().trim());
-                  }
-                });
+                () -> sendTelemetryStats(sender, queryDays, stats));
           } catch (Exception e) {
-            runSync(
+            CommandUtils.runSync(
+                plugin,
                 sender,
                 () ->
                     sender.sendMessage(
@@ -360,23 +172,87 @@ final class AdminCommandHandler {
         });
   }
 
-  private void runSync(CommandSender sender, Runnable task) {
-    Runnable guarded =
-        () -> {
-          if (!(sender instanceof Player p) || p.isOnline()) {
-            task.run();
-          }
-        };
-    if (plugin.getServer() == null || plugin.getServer().isPrimaryThread()) {
-      guarded.run();
+  private void sendTelemetryStats(CommandSender sender, int queryDays, TelemetryStats stats) {
+    if (stats == null || stats.totalImpressions() == 0) {
+      sender.sendMessage(
+          ChatColor.YELLOW
+              + "No recommendation impressions recorded in the last "
+              + queryDays
+              + " days.");
       return;
     }
-    org.bukkit.scheduler.BukkitScheduler scheduler = plugin.getServer().getScheduler();
-    if (scheduler == null) {
-      guarded.run();
-      return;
-    }
-    scheduler.runTask(plugin, guarded);
+
+    sender.sendMessage(
+        ChatColor.GOLD + "=== Recommendation Engine Telemetry (Last " + queryDays + "d) ===");
+    sender.sendMessage(
+        ChatColor.GRAY
+            + "Total Impressions: "
+            + ChatColor.WHITE
+            + stats.totalImpressions()
+            + ChatColor.GRAY
+            + " (v2: "
+            + ChatColor.GREEN
+            + stats.v2Count()
+            + ChatColor.GRAY
+            + ", v1: "
+            + ChatColor.YELLOW
+            + stats.v1Count()
+            + ChatColor.GRAY
+            + ")"
+            + ChatColor.GRAY
+            + " | Solo: "
+            + ChatColor.WHITE
+            + stats.soloCount()
+            + ChatColor.GRAY
+            + ", Party: "
+            + ChatColor.WHITE
+            + stats.partyCount());
+    sender.sendMessage(
+        ChatColor.GRAY
+            + "Listening Outcomes: "
+            + ChatColor.WHITE
+            + stats.totalOutcomes()
+            + ChatColor.GRAY
+            + " (Completed: "
+            + ChatColor.GREEN
+            + String.format(Locale.ROOT, "%.1f%%", stats.completionRate() * 100)
+            + ChatColor.GRAY
+            + " ["
+            + stats.completedCount()
+            + "], Early Skip: "
+            + ChatColor.RED
+            + String.format(Locale.ROOT, "%.1f%%", stats.earlySkipRate() * 100)
+            + ChatColor.GRAY
+            + " ["
+            + stats.earlySkipCount()
+            + "], Late Skip: "
+            + ChatColor.YELLOW
+            + stats.lateSkipCount()
+            + ")");
+    sender.sendMessage(
+        ChatColor.GRAY
+            + "Latency (ms): "
+            + ChatColor.AQUA
+            + "p50="
+            + stats.p50LatencyMs()
+            + "ms"
+            + ChatColor.GRAY
+            + ", "
+            + ChatColor.AQUA
+            + "p95="
+            + stats.p95LatencyMs()
+            + "ms");
+
+    sendCountsIfPresent(sender, "Modes: ", stats.modeCounts());
+    sendCountsIfPresent(sender, "Selected Sources: ", stats.sourceCounts());
+    sendCountsIfPresent(sender, "Relaxation: ", stats.relaxationLevels());
   }
 
+  private void sendCountsIfPresent(
+      CommandSender sender, String label, Map<String, ?> counts) {
+    if (counts.isEmpty()) return;
+    StringBuilder sb = new StringBuilder();
+    counts.forEach((k, v) -> sb.append(k).append(": ").append(v).append("  "));
+    sender.sendMessage(ChatColor.GRAY + label + ChatColor.WHITE + sb.toString().trim());
+  }
 }

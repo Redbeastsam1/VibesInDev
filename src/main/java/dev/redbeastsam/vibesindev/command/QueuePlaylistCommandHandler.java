@@ -3,10 +3,11 @@ package dev.redbeastsam.vibesindev.command;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.bukkit.ChatColor;
 import org.bukkit.entity.Player;
-
 
 final class QueuePlaylistCommandHandler {
   private final VibesInDevPlugin plugin;
@@ -17,44 +18,28 @@ final class QueuePlaylistCommandHandler {
     this.playbackHandler = playbackHandler;
   }
 
-  void handleQueue(Player player, String[] args) {
-    queue(player, args);
-  }
-
-  void handlePlaylist(Player player, String[] args) {
-    playlistCommand(player, args);
-  }
-
-  private void playlistCommand(Player player, String[] args) {
+  void playlist(Player player, String[] args) {
     if (args.length < 2) {
       plugin.playlistsMenu().open(player);
       return;
     }
 
-    String sub = args[1].toLowerCase(java.util.Locale.ROOT);
-    switch (sub) {
+    switch (args[1].toLowerCase(Locale.ROOT)) {
       case "save" -> {
-        if (!CommandUtils.has(player, "vibesindev.queue")) {
-          CommandUtils.deny(player);
-          return;
-        }
+        if (!CommandUtils.requirePerm(player, "vibesindev.queue")) return;
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist save <name>");
           return;
         }
         String name = args[2];
-        java.util.List<Track> tracks = new java.util.ArrayList<>();
+        List<Track> tracks = new ArrayList<>();
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null) {
-          if (party.getCurrentTrack() != null) {
-            tracks.add(party.getCurrentTrack());
-          }
+          if (party.getCurrentTrack() != null) tracks.add(party.getCurrentTrack());
           tracks.addAll(party.getQueue());
         } else {
           Track current = plugin.queues().current(player.getUniqueId());
-          if (current != null) {
-            tracks.add(current);
-          }
+          if (current != null) tracks.add(current);
           tracks.addAll(plugin.queues().list(player.getUniqueId()));
         }
 
@@ -78,10 +63,7 @@ final class QueuePlaylistCommandHandler {
                 + " songs!");
       }
       case "play", "load" -> {
-        if (!CommandUtils.has(player, "vibesindev.play")) {
-          CommandUtils.deny(player);
-          return;
-        }
+        if (!CommandUtils.requirePerm(player, "vibesindev.play")) return;
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist play <name>");
           return;
@@ -123,64 +105,47 @@ final class QueuePlaylistCommandHandler {
         }
       }
       case "delete", "remove" -> {
-        if (!CommandUtils.has(player, "vibesindev.queue")) {
-          CommandUtils.deny(player);
-          return;
-        }
+        if (!CommandUtils.requirePerm(player, "vibesindev.queue")) return;
         if (args.length < 3) {
           player.sendMessage(ChatColor.RED + "Usage: /music playlist delete <name>");
           return;
         }
         String name = args[2];
         boolean deleted = plugin.playlists().deletePlaylist(player.getUniqueId(), name);
-        if (deleted) {
-          player.sendMessage(
-              ChatColor.GOLD
-                  + "[VibesInDev] "
-                  + ChatColor.GREEN
-                  + "Deleted playlist '"
-                  + name
-                  + "'.");
-        } else {
-          player.sendMessage(ChatColor.RED + "No playlist found named '" + name + "'.");
-        }
+        player.sendMessage(
+            deleted
+                ? ChatColor.GOLD + "[VibesInDev] " + ChatColor.GREEN + "Deleted playlist '" + name + "'."
+                : ChatColor.RED + "No playlist found named '" + name + "'.");
       }
-      default -> {
-        player.sendMessage(ChatColor.GOLD + "=== Playlist Help ===");
-        player.sendMessage(
-            ChatColor.YELLOW + "/music playlist" + ChatColor.GRAY + " - Open playlists GUI");
-        player.sendMessage(
-            ChatColor.YELLOW
-                + "/music playlist save <name>"
-                + ChatColor.GRAY
-                + " - Save current songs as playlist");
-        player.sendMessage(
-            ChatColor.YELLOW
-                + "/music playlist play <name>"
-                + ChatColor.GRAY
-                + " - Play saved playlist");
-        player.sendMessage(
-            ChatColor.YELLOW + "/music playlist list" + ChatColor.GRAY + " - List your playlists");
-        player.sendMessage(
-            ChatColor.YELLOW
-                + "/music playlist delete <name>"
-                + ChatColor.GRAY
-                + " - Delete a playlist");
-      }
+      default ->
+          List.of(
+                  ChatColor.GOLD + "=== Playlist Help ===",
+                  ChatColor.YELLOW + "/music playlist" + ChatColor.GRAY + " - Open playlists GUI",
+                  ChatColor.YELLOW
+                      + "/music playlist save <name>"
+                      + ChatColor.GRAY
+                      + " - Save current songs as playlist",
+                  ChatColor.YELLOW
+                      + "/music playlist play <name>"
+                      + ChatColor.GRAY
+                      + " - Play saved playlist",
+                  ChatColor.YELLOW
+                      + "/music playlist list"
+                      + ChatColor.GRAY
+                      + " - List your playlists",
+                  ChatColor.YELLOW
+                      + "/music playlist delete <name>"
+                      + ChatColor.GRAY
+                      + " - Delete a playlist")
+              .forEach(player::sendMessage);
     }
   }
 
-
-  private void queue(Player player, String[] args) {
-    if (!CommandUtils.has(player, "vibesindev.queue")) {
-      CommandUtils.deny(player);
-      return;
-    }
+  void queue(Player player, String[] args) {
+    if (!CommandUtils.requirePerm(player, "vibesindev.queue")) return;
     if (args.length > 1) {
-      String action = args[1].toLowerCase();
-      switch (action) {
-        case "add":
-          // /music queue add <url/search>
+      switch (args[1].toLowerCase()) {
+        case "add" -> {
           if (args.length < 3) {
             player.sendMessage(ChatColor.YELLOW + "Usage: /music queue add <song>");
             return;
@@ -188,26 +153,26 @@ final class QueuePlaylistCommandHandler {
           String[] playArgs = new String[args.length - 1];
           playArgs[0] = "play";
           System.arraycopy(args, 2, playArgs, 1, args.length - 2);
-          playbackHandler.handlePlay(player, playArgs);
+          playbackHandler.play(player, playArgs);
           return;
-        case "remove":
-          // /music queue remove <position>
+        }
+        case "remove" -> {
           if (args.length < 3) {
             player.sendMessage(ChatColor.YELLOW + "Usage: /music queue remove <position>");
             return;
           }
           try {
             int index = Integer.parseInt(args[2]) - 1;
-            if (plugin.queues().remove(player.getUniqueId(), index)) {
-              player.sendMessage(ChatColor.GREEN + "Removed track from queue.");
-            } else {
-              player.sendMessage(ChatColor.RED + "Invalid queue position.");
-            }
+            player.sendMessage(
+                plugin.queues().remove(player.getUniqueId(), index)
+                    ? ChatColor.GREEN + "Removed track from queue."
+                    : ChatColor.RED + "Invalid queue position.");
           } catch (NumberFormatException e) {
             player.sendMessage(ChatColor.RED + "Position must be a number.");
           }
           return;
-        case "move":
+        }
+        case "move" -> {
           if (args.length < 4) {
             player.sendMessage(ChatColor.YELLOW + "Usage: /music queue move <from> <to>");
             return;
@@ -215,88 +180,40 @@ final class QueuePlaylistCommandHandler {
           try {
             int from = Integer.parseInt(args[2]) - 1;
             int to = Integer.parseInt(args[3]) - 1;
-            if (plugin.queues().move(player.getUniqueId(), from, to)) {
-              player.sendMessage(ChatColor.GREEN + "Moved track in queue.");
-            } else {
-              player.sendMessage(ChatColor.RED + "Invalid queue position.");
-            }
+            player.sendMessage(
+                plugin.queues().move(player.getUniqueId(), from, to)
+                    ? ChatColor.GREEN + "Moved track in queue."
+                    : ChatColor.RED + "Invalid queue position.");
           } catch (NumberFormatException e) {
             player.sendMessage(ChatColor.RED + "Positions must be numbers.");
           }
           return;
-        case "clear":
+        }
+        case "clear" -> {
           plugin.queues().clearQueue(player.getUniqueId());
           player.sendMessage(ChatColor.GREEN + "Queue cleared.");
           return;
+        }
+        default -> {}
       }
     }
 
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
-
     if (party != null) {
-      player.sendMessage(ChatColor.LIGHT_PURPLE + "♫ Party Queue");
-
-      Track current = party.getCurrentTrack();
-
-      if (current != null) {
-        player.sendMessage(ChatColor.GREEN + "Now: " + ChatColor.WHITE + current.title());
-      }
-
-      List<Track> queue = party.getQueue();
-
-      if (queue.isEmpty()) {
-        player.sendMessage(ChatColor.GRAY + "Party queue is empty.");
-        return;
-      }
-
-      for (int i = 0; i < queue.size(); i++) {
-        Track track = queue.get(i);
-
-        player.sendMessage(
-            ChatColor.GRAY
-                + String.valueOf(i + 1)
-                + ". "
-                + ChatColor.WHITE
-                + track.title()
-                + ChatColor.DARK_GRAY
-                + " — "
-                + ChatColor.GRAY
-                + track.artist());
-      }
-
+      CommandUtils.sendQueueList(
+          player,
+          ChatColor.LIGHT_PURPLE + "♫ Party Queue",
+          party.getCurrentTrack(),
+          party.getQueue(),
+          "Party queue is empty.");
       return;
     }
 
-    List<Track> queue = plugin.queues().list(player.getUniqueId());
-
-    Track current = plugin.playback().current(player);
-
-    player.sendMessage(ChatColor.AQUA + "♫ Music Queue");
-
-    if (current != null) {
-      player.sendMessage(ChatColor.GREEN + "Now: " + ChatColor.WHITE + current.title());
-    }
-
-    if (queue.isEmpty()) {
-      player.sendMessage(ChatColor.GRAY + "Queue is empty.");
-      return;
-    }
-
-    for (int i = 0; i < queue.size(); i++) {
-      Track track = queue.get(i);
-
-      player.sendMessage(
-          ChatColor.GRAY
-              + String.valueOf(i + 1)
-              + ". "
-              + ChatColor.WHITE
-              + track.title()
-              + ChatColor.DARK_GRAY
-              + " — "
-              + ChatColor.GRAY
-              + track.artist());
-    }
+    CommandUtils.sendQueueList(
+        player,
+        ChatColor.AQUA + "♫ Music Queue",
+        plugin.playback().current(player),
+        plugin.queues().list(player.getUniqueId()),
+        "Queue is empty.");
   }
-
-
 }

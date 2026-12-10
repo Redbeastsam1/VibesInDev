@@ -7,14 +7,21 @@ public record Track(
   }
 
   public String durationText() {
-    if (durationSeconds <= 0) {
-      return "Unknown";
+    return durationSeconds <= 0 ? "Unknown" : formatDuration(durationSeconds);
+  }
+
+  public static String formatDuration(long seconds) {
+    return formatDuration(seconds, true);
+  }
+
+  public static String formatDuration(long seconds, boolean padLeading) {
+    long totalSeconds = Math.max(0L, seconds);
+    long h = totalSeconds / 3600L;
+    long m = (totalSeconds % 3600L) / 60L;
+    long s = totalSeconds % 60L;
+    if (h > 0) {
+      return (padLeading ? "%02d:%02d:%02d" : "%d:%02d:%02d").formatted(h, m, s);
     }
-
-    long h = durationSeconds / 3600;
-    long m = (durationSeconds % 3600) / 60;
-    long s = durationSeconds % 60;
-
-    return h > 0 ? "%02d:%02d:%02d".formatted(h, m, s) : "%02d:%02d".formatted(m, s);
+    return (padLeading ? "%02d:%02d" : "%d:%02d").formatted(m, s);
   }
 }

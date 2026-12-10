@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.party;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.playback.PlaybackMessaging;
 import dev.redbeastsam.vibesindev.playback.PlaybackSession;
 import dev.redbeastsam.vibesindev.playback.PlaybackState;
 import java.util.UUID;
@@ -14,9 +15,11 @@ import org.bukkit.event.player.PlayerQuitEvent;
 /** Handles party membership changes caused by a player connecting or disconnecting. */
 public final class MusicPartyListener implements Listener {
   private final VibesInDevPlugin plugin;
+  private final PlaybackMessaging messaging;
 
   public MusicPartyListener(VibesInDevPlugin plugin) {
     this.plugin = plugin;
+    this.messaging = new PlaybackMessaging(plugin);
   }
 
   @EventHandler
@@ -44,10 +47,10 @@ public final class MusicPartyListener implements Listener {
 
     if (!hasActivePlayback) {
       player.sendMessage(ChatColor.GREEN + "♫ Welcome back to the music party.");
-      notifyRemaining(
+      messaging.broadcastParty(
           party,
-          playerId,
-          ChatColor.YELLOW + player.getName() + " reconnected to the music party.");
+          ChatColor.YELLOW + player.getName() + " reconnected to the music party.",
+          playerId);
     }
   }
 
@@ -73,26 +76,10 @@ public final class MusicPartyListener implements Listener {
               : (ChatColor.YELLOW
                   + quittingPlayer.getName()
                   + " disconnected. Keeping their party spot for a few minutes.");
-      notifyRemaining(party, result.player(), notice);
+      messaging.broadcastParty(party, notice, result.player());
     } else {
-      notifyRemaining(
-          party, null, ChatColor.GRAY + quittingPlayer.getName() + " left the music party.");
-    }
-  }
-
-  private void notifyRemaining(MusicParty party, UUID excluded, String message) {
-    if (plugin.getServer() == null) {
-      return;
-    }
-    for (UUID member : party.getMembers()) {
-      if (excluded != null && excluded.equals(member)) {
-        continue;
-      }
-
-      Player player = plugin.getServer().getPlayer(member);
-      if (player != null && player.isOnline()) {
-        player.sendMessage(message);
-      }
+      messaging.broadcastParty(
+          party, ChatColor.GRAY + quittingPlayer.getName() + " left the music party.");
     }
   }
 }

@@ -1,7 +1,9 @@
 package dev.redbeastsam.vibesindev.recommendation;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Bukkit;
@@ -25,7 +27,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
  * </ul>
  */
 public final class MinecraftContextSampler implements Listener {
-  private final VibesInDevPlugin plugin;
+  private static final Set<String> BOSS_TYPES = Set.of("WITHER", "ENDER_DRAGON", "WARDEN");
   private final Map<UUID, Long> lastCombatTimes = new ConcurrentHashMap<>();
 
   public record ContextSnapshot(
@@ -40,13 +42,7 @@ public final class MinecraftContextSampler implements Listener {
         new ContextSnapshot("OVERWORLD", false, false, false, false, 0.50, "neutral");
   }
 
-  public MinecraftContextSampler(VibesInDevPlugin plugin) {
-    this.plugin = plugin;
-  }
-
-  public VibesInDevPlugin getPlugin() {
-    return plugin;
-  }
+  public MinecraftContextSampler(VibesInDevPlugin plugin) {}
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void onEntityDamage(EntityDamageByEntityEvent event) {
@@ -117,14 +113,11 @@ public final class MinecraftContextSampler implements Listener {
     try {
       if (player.getLocation() != null && world != null) {
         for (Entity entity : player.getNearbyEntities(64.0, 32.0, 64.0)) {
-          if (entity != null && entity.getType() != null) {
-            String typeName = entity.getType().name();
-            if ("WITHER".equalsIgnoreCase(typeName)
-                || "ENDER_DRAGON".equalsIgnoreCase(typeName)
-                || "WARDEN".equalsIgnoreCase(typeName)) {
-              nearBoss = true;
-              break;
-            }
+          if (entity != null
+              && entity.getType() != null
+              && BOSS_TYPES.contains(entity.getType().name().toUpperCase(Locale.ROOT))) {
+            nearBoss = true;
+            break;
           }
         }
       }
@@ -132,8 +125,8 @@ public final class MinecraftContextSampler implements Listener {
     }
 
     // Target energy mapping in [0.0, 1.0]
-    double targetEnergy;
-    String moodHint;
+    double targetEnergy = 0.55;
+    String moodHint = "day_chill";
 
     if (inCombat || nearBoss) {
       targetEnergy = nearBoss ? 0.90 : 0.85;
@@ -150,9 +143,6 @@ public final class MinecraftContextSampler implements Listener {
     } else if (isNight) {
       targetEnergy = 0.45;
       moodHint = "night_ambient";
-    } else {
-      targetEnergy = 0.55;
-      moodHint = "day_chill";
     }
 
     return new ContextSnapshot(

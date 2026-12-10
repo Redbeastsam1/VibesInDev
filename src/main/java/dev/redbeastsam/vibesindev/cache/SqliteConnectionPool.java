@@ -1,9 +1,12 @@
 package dev.redbeastsam.vibesindev.cache;
 
+import dev.redbeastsam.vibesindev.model.Track;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayDeque;
@@ -12,6 +15,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Logger;
 
 /**
  * Lightweight thread-safe SQLite connection pool that returns {@link Connection} proxies which
@@ -60,22 +64,14 @@ public final class SqliteConnectionPool implements AutoCloseable {
     }
 
     if (poolClosed) {
-      if (physical != null) {
-        try {
-          physical.close();
-        } catch (SQLException ignored) {
-        }
-      }
+      closeQuietly(physical);
       throw new SQLException("SQLite connection pool is closed");
     }
 
     if (physical == null) {
       physical = DriverManager.getConnection(dbUrl);
       if (poolClosed) {
-        try {
-          physical.close();
-        } catch (SQLException ignored) {
-        }
+        closeQuietly(physical);
         throw new SQLException("SQLite connection pool is closed");
       }
       try (Statement pragmaStmt = physical.createStatement()) {
@@ -145,12 +141,7 @@ public final class SqliteConnectionPool implements AutoCloseable {
       connectionPool.clear();
     }
     for (Connection conn : toClose) {
-      try {
-        if (!conn.isClosed()) {
-          conn.close();
-        }
-      } catch (SQLException ignored) {
-      }
+      closeQuietly(conn);
     }
   }
 
@@ -162,5 +153,130 @@ public final class SqliteConnectionPool implements AutoCloseable {
 
   boolean isClosed() {
     return poolClosed;
+  }
+
+  @FunctionalInterface
+  interface SqlConsumer<T> {
+    void accept(T value) throws SQLException;
+  }
+
+  @FunctionalInterface
+  interface SqlFunction<T, R> {
+    R apply(T value) throws SQLException;
+  }
+
+  static void closeQuietly(Connection conn) {
+    if (conn != null) {
+      try {
+        if (!conn.isClosed()) {
+          conn.close();
+        }
+      } catch (SQLException ignored) {
+      }
+    }
+  }
+
+  static void logWarning(Logger logger, String message) {
+    if (logger != null) {
+      logger.warning(message);
+    }
+  }
+
+  static Track readTrack(ResultSet rs) throws SQLException {
+    return new Track(
+        rs.getString("id"),
+        rs.getString("title"),
+        rs.getString("artist"),
+        rs.getLong("duration"),
+        rs.getString("source"));
+  }
+
+  static void inTransaction(Connection conn, SqlConsumer<Connection> work) throws SQLException {
+    boolean oldAutoCommit = conn.getAutoCommit();
+    conn.setAutoCommit(false);
+    try {
+      work.accept(conn);
+      conn.commit();
+    } catch (SQLException e) {
+      try {
+        conn.rollback();
+      } catch (SQLException rollbackEx) {
+        e.addSuppressed(rollbackEx);
+      }
+      throw e;
+    } finally {
+      try {
+        conn.setAutoCommit(oldAutoCommit);
+      } catch (SQLException ignored) {
+      }
+    }
+  }
+
+  void inTransaction(SqlConsumer<Connection> work) throws SQLException {
+    try (Connection conn = getConnection()) {
+      inTransaction(conn, work);
+    }
+  }
+
+  int update(String sql, SqlConsumer<PreparedStatement> binder, Logger logger, String errorPrefix) {
+    try (Connection conn = getConnection();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (binder != null) {
+        binder.accept(ps);
+      }
+      return ps.executeUpdate();
+    } catch (SQLException e) {
+      if (!poolClosed && errorPrefix != null) {
+        logWarning(logger, errorPrefix + ": " + e.getMessage());
+      }
+      return 0;
+    }
+  }
+
+  <T> T query(
+      String sql,
+      SqlConsumer<PreparedStatement> binder,
+      SqlFunction<ResultSet, T> reader,
+      T fallback,
+      Logger logger,
+      String errorPrefix) {
+    try (Connection conn = getConnection();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (binder != null) {
+        binder.accept(ps);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return reader.apply(rs);
+      }
+    } catch (Exception e) {
+      if (!poolClosed && errorPrefix != null) {
+        logWarning(logger, errorPrefix + ": " + e.getMessage());
+      }
+      return fallback;
+    }
+  }
+
+  <T> List<T> queryList(
+      String sql,
+      SqlConsumer<PreparedStatement> binder,
+      SqlFunction<ResultSet, T> rowMapper,
+      Logger logger,
+      String errorPrefix) {
+    return query(
+        sql,
+        binder,
+        rs -> {
+          List<T> list = new ArrayList<>();
+          while (rs.next()) {
+            T item = rowMapper.apply(rs);
+            if (item != null) {
+              list.add(item);
+            }
+          }
+          return list;
+        },
+        new ArrayList<>(),
+        logger,
+        errorPrefix);
   }
 }

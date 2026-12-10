@@ -3,15 +3,11 @@ package dev.redbeastsam.vibesindev.recommendation;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.spotify.SpotifyHttp;
-import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -134,6 +130,26 @@ public class GenreResolver {
     return (mem != null) ? mem.genres() : Collections.emptyList();
   }
 
+  private GenreEntry resolveCachedEntry(String norm) {
+    long now = System.currentTimeMillis();
+    GenreEntry mem = lookupMemoryEntry(norm, now);
+    if (mem != null) {
+      return mem;
+    }
+    if (plugin != null && plugin.cache() != null) {
+      TrackCache.CachedArtistGenres dbEntry = plugin.cache().getCachedArtistGenres(norm);
+      if (dbEntry != null) {
+        List<String> unmodifiable = Collections.unmodifiableList(new ArrayList<>(dbEntry.genres()));
+        GenreEntry entry = new GenreEntry(unmodifiable, dbEntry.source(), dbEntry.fetchedAt());
+        if (!isExpired(entry, now)) {
+          putInMemoryCache(norm, entry);
+          return entry;
+        }
+      }
+    }
+    return null;
+  }
+
   /**
    * Synchronous non-blocking read of cached genres for an artist (in-memory or SQLite). Returns an
    * unmodifiable list of genres, or an empty list if not yet cached or negative-cached.
@@ -142,34 +158,8 @@ public class GenreResolver {
     if (artist == null || artist.isBlank()) return Collections.emptyList();
     String norm = ArtistNames.normalize(artist);
     if (norm.isEmpty()) return Collections.emptyList();
-
-    long now = System.currentTimeMillis();
-
-    // 1. Check in-memory cache (including valid negative-cache entries)
-    GenreEntry mem = lookupMemoryEntry(norm, now);
-    if (mem != null) {
-      return mem.genres();
-    }
-
-    // 2. Check local SQLite cache
-    if (plugin != null && plugin.cache() != null) {
-      TrackCache.CachedArtistGenres dbEntry = plugin.cache().getCachedArtistGenres(norm);
-      if (dbEntry != null) {
-        if (dbEntry.genres().isEmpty() && (now - dbEntry.fetchedAt()) > NEGATIVE_CACHE_TTL_MS) {
-          // Expired negative cache
-          return Collections.emptyList();
-        }
-        if (!dbEntry.genres().isEmpty() && (now - dbEntry.fetchedAt()) > POSITIVE_CACHE_TTL_MS) {
-          // Expired positive cache — do not re-populate memoryCache
-          return Collections.emptyList();
-        }
-        List<String> unmodifiable = Collections.unmodifiableList(new ArrayList<>(dbEntry.genres()));
-        putInMemoryCache(norm, new GenreEntry(unmodifiable, dbEntry.source(), dbEntry.fetchedAt()));
-        return unmodifiable;
-      }
-    }
-
-    return Collections.emptyList();
+    GenreEntry entry = resolveCachedEntry(norm);
+    return (entry != null) ? entry.genres() : Collections.emptyList();
   }
 
   /**
@@ -185,16 +175,10 @@ public class GenreResolver {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
 
-    // Fast path: cached & valid
-    List<String> cached = getCachedGenres(norm);
-    if (!cached.isEmpty()) {
-      return CompletableFuture.completedFuture(cached);
-    }
-    GenreEntry mem = memoryCache.get(norm);
-    if (mem != null
-        && mem.genres().isEmpty()
-        && (System.currentTimeMillis() - mem.fetchedAt()) < NEGATIVE_CACHE_TTL_MS) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
+    // Fast path: cached & valid (covers both positive and negative cache hits)
+    GenreEntry cached = resolveCachedEntry(norm);
+    if (cached != null) {
+      return CompletableFuture.completedFuture(cached.genres());
     }
 
     // Deduplicate in-flight requests safely without ConcurrentHashMap recursive update
@@ -351,31 +335,22 @@ public class GenreResolver {
                     + "&api_key="
                     + URLEncoder.encode(apiKey, StandardCharsets.UTF_8)
                     + "&format=json&autocorrect=1";
-            HttpRequest req =
-                HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(5))
-                    .header("User-Agent", "VibesInDev-Minecraft-Plugin/1.0.0")
-                    .GET()
-                    .build();
-
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-            if (resp.statusCode() == 200 && resp.body() != null) {
-              JsonObject root = JsonParser.parseString(resp.body()).getAsJsonObject();
-              if (root.has("toptags") && root.getAsJsonObject("toptags").has("tag")) {
-                JsonElement tagEl = root.getAsJsonObject("toptags").get("tag");
-                List<String> tags = new ArrayList<>();
-                if (tagEl.isJsonArray()) {
-                  JsonArray arr = tagEl.getAsJsonArray();
-                  for (int i = 0; i < Math.min(10, arr.size()); i++) {
-                    JsonObject obj = arr.get(i).getAsJsonObject();
-                    if (obj.has("name")) {
-                      tags.add(obj.get("name").getAsString());
-                    }
+            JsonObject root =
+                ArtistLineageEnricher.fetchJsonObject(
+                    httpClient, url, "VibesInDev-Minecraft-Plugin/1.0.0", false);
+            if (root != null && root.has("toptags") && root.getAsJsonObject("toptags").has("tag")) {
+              JsonElement tagEl = root.getAsJsonObject("toptags").get("tag");
+              List<String> tags = new ArrayList<>();
+              if (tagEl.isJsonArray()) {
+                JsonArray arr = tagEl.getAsJsonArray();
+                for (int i = 0; i < Math.min(10, arr.size()); i++) {
+                  JsonObject obj = arr.get(i).getAsJsonObject();
+                  if (obj.has("name")) {
+                    tags.add(obj.get("name").getAsString());
                   }
                 }
-                return tags;
               }
+              return tags;
             }
           } catch (Exception e) {
             if (plugin != null) {
@@ -454,13 +429,6 @@ public class GenreResolver {
             drainWarmQueue();
           });
     }
-  }
-
-  public void clearMemoryCache() {
-    memoryCache.clear();
-    inFlight.clear();
-    warmQueue.clear();
-    queuedWarms.clear();
   }
 
   public void shutdown() {

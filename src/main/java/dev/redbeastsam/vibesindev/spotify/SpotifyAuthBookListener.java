@@ -11,6 +11,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerEditBookEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.BookMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 
@@ -35,8 +36,7 @@ public final class SpotifyAuthBookListener implements Listener {
   /** Creates a pre-labeled writable book for pasting Spotify authorization URLs. */
   public static ItemStack createAuthBook() {
     ItemStack book = new ItemStack(Material.WRITABLE_BOOK);
-    ItemMeta rawMeta = book.getItemMeta();
-    if (rawMeta instanceof BookMeta meta) {
+    if (book.getItemMeta() instanceof BookMeta meta) {
       meta.setDisplayName(BOOK_TITLE);
       meta.setLore(
           List.of(
@@ -51,20 +51,17 @@ public final class SpotifyAuthBookListener implements Listener {
   /** Gives an auth book to the player and displays instructions. */
   public static void giveAuthBook(Player player) {
     ItemStack book = createAuthBook();
-    if (player.getInventory().getItemInMainHand().getType() == Material.AIR) {
-      player.getInventory().setItemInMainHand(book);
+    PlayerInventory inv = player.getInventory();
+    if (inv.getItemInMainHand().getType() == Material.AIR) {
+      inv.setItemInMainHand(book);
     } else {
-      player.getInventory().addItem(book);
+      inv.addItem(book);
     }
 
     player.sendMessage("");
     player.sendMessage(ChatColor.GREEN + "=== Spotify Auth Book ===");
     player.sendMessage(
-        ChatColor.WHITE
-            + "A "
-            + BOOK_TITLE
-            + ChatColor.WHITE
-            + " has been placed in your inventory!");
+        ChatColor.WHITE + "A " + BOOK_TITLE + ChatColor.WHITE + " has been placed in your inventory!");
     player.sendMessage(ChatColor.GRAY + "1. Hold the book and right-click to open it.");
     player.sendMessage(
         ChatColor.GRAY
@@ -86,26 +83,22 @@ public final class SpotifyAuthBookListener implements Listener {
   @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
   public void onBookEdit(PlayerEditBookEvent event) {
     Player player = event.getPlayer();
+    PlayerInventory inv = player.getInventory();
+    int slot = event.getSlot();
 
     // Check if the item is our Spotify Auth Book (slot == -1 indicates off-hand edit in Bukkit)
-    final int slot = event.getSlot();
-    ItemStack foundItem =
-        (slot < 0)
-            ? player.getInventory().getItemInOffHand()
-            : player.getInventory().getItem(slot);
-    if (foundItem == null || foundItem.getType() != Material.WRITABLE_BOOK) {
-      if (player.getInventory().getItemInMainHand().getType() == Material.WRITABLE_BOOK) {
-        foundItem = player.getInventory().getItemInMainHand();
-      } else if (player.getInventory().getItemInOffHand().getType() == Material.WRITABLE_BOOK) {
-        foundItem = player.getInventory().getItemInOffHand();
+    ItemStack found = slot < 0 ? inv.getItemInOffHand() : inv.getItem(slot);
+    if (found == null || found.getType() != Material.WRITABLE_BOOK) {
+      if (inv.getItemInMainHand().getType() == Material.WRITABLE_BOOK) {
+        found = inv.getItemInMainHand();
+      } else if (inv.getItemInOffHand().getType() == Material.WRITABLE_BOOK) {
+        found = inv.getItemInOffHand();
       } else {
         return;
       }
     }
 
-    final ItemStack bookItem = foundItem;
-
-    ItemMeta currentMeta = bookItem.getItemMeta();
+    ItemMeta currentMeta = found.getItemMeta();
     if (currentMeta == null
         || !currentMeta.hasDisplayName()
         || !BOOK_TITLE.equals(currentMeta.getDisplayName())) {
@@ -113,11 +106,7 @@ public final class SpotifyAuthBookListener implements Listener {
     }
 
     BookMeta newMeta = event.getNewBookMeta();
-    if (newMeta == null) {
-      return;
-    }
-
-    List<String> pages = newMeta.getPages();
+    List<String> pages = newMeta != null ? newMeta.getPages() : null;
     if (pages == null || pages.isEmpty()) {
       return;
     }
@@ -128,7 +117,6 @@ public final class SpotifyAuthBookListener implements Listener {
         sb.append(page.trim());
       }
     }
-
     String content = sb.toString().trim();
     if (content.isBlank()) {
       player.sendMessage(
@@ -139,6 +127,7 @@ public final class SpotifyAuthBookListener implements Listener {
     }
 
     // Cancel the book edit and remove the book from the player's inventory
+    final ItemStack bookItem = found;
     event.setCancelled(true);
     plugin
         .getServer()
@@ -146,21 +135,15 @@ public final class SpotifyAuthBookListener implements Listener {
         .runTask(
             plugin,
             () -> {
-              if (!player.isOnline()) {
-                return;
-              }
-              if (slot < 0) {
-                if (player.getInventory().getItemInOffHand().isSimilar(bookItem)) {
-                  player.getInventory().setItemInOffHand(null);
-                }
-              } else if (player.getInventory().getItemInMainHand().isSimilar(bookItem)) {
-                player.getInventory().setItemInMainHand(null);
-              } else if (player.getInventory().getItemInOffHand().isSimilar(bookItem)) {
-                player.getInventory().setItemInOffHand(null);
-              } else {
-                ItemStack slotItem = player.getInventory().getItem(slot);
+              if (!player.isOnline()) return;
+              if (slot >= 0 && inv.getItemInMainHand().isSimilar(bookItem)) {
+                inv.setItemInMainHand(null);
+              } else if (inv.getItemInOffHand().isSimilar(bookItem)) {
+                inv.setItemInOffHand(null);
+              } else if (slot >= 0) {
+                ItemStack slotItem = inv.getItem(slot);
                 if (slotItem != null && slotItem.isSimilar(bookItem)) {
-                  player.getInventory().setItem(slot, null);
+                  inv.setItem(slot, null);
                 }
               }
               player.updateInventory();
@@ -168,41 +151,38 @@ public final class SpotifyAuthBookListener implements Listener {
 
     player.sendMessage(
         ChatColor.GRAY + "Exchanging authorization code from Auth Book with Spotify...");
-
-    if (plugin.spotify() != null) {
-      plugin
-          .spotify()
-          .exchangeCodeForPlayer(player, content)
-          .whenComplete(
-              (msg, err) -> {
-                Runnable deliver =
-                    () -> {
-                      if (!player.isOnline()) {
-                        return;
-                      }
-                      if (err != null) {
-                        Throwable cause =
-                            (err instanceof CompletionException && err.getCause() != null)
-                                ? err.getCause()
-                                : err;
-                        player.sendMessage(
-                            ChatColor.RED
-                                + "✖ Spotify authentication failed: "
-                                + cause.getMessage());
-                        player.sendMessage(
-                            ChatColor.YELLOW
-                                + "💡 Make sure you copied the complete URL from your browser"
-                                + " address bar.");
-                      } else {
-                        player.sendMessage(ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg);
-                      }
-                    };
-                if (plugin.getServer().isPrimaryThread()) {
-                  deliver.run();
-                } else {
-                  plugin.getServer().getScheduler().runTask(plugin, deliver);
-                }
-              });
+    if (plugin.spotify() == null) {
+      return;
     }
+
+    plugin
+        .spotify()
+        .exchangeCodeForPlayer(player, content)
+        .whenComplete(
+            (msg, err) -> {
+              Runnable deliver =
+                  () -> {
+                    if (!player.isOnline()) return;
+                    if (err != null) {
+                      Throwable cause =
+                          err instanceof CompletionException && err.getCause() != null
+                              ? err.getCause()
+                              : err;
+                      player.sendMessage(
+                          ChatColor.RED + "✖ Spotify authentication failed: " + cause.getMessage());
+                      player.sendMessage(
+                          ChatColor.YELLOW
+                              + "💡 Make sure you copied the complete URL from your browser"
+                              + " address bar.");
+                    } else {
+                      player.sendMessage(ChatColor.GREEN + "✔ " + ChatColor.WHITE + msg);
+                    }
+                  };
+              if (plugin.getServer().isPrimaryThread()) {
+                deliver.run();
+              } else {
+                plugin.getServer().getScheduler().runTask(plugin, deliver);
+              }
+            });
   }
 }

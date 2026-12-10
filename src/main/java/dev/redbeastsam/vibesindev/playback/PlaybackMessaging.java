@@ -5,6 +5,7 @@ import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.ChatColor;
@@ -116,21 +117,10 @@ public final class PlaybackMessaging {
     if (track == null) {
       return "";
     }
-    if (party) {
-      return ChatColor.GREEN
-          + "▶ "
-          + ChatColor.WHITE
-          + "Now playing: "
-          + ChatColor.AQUA
-          + track.title()
-          + ChatColor.GRAY
-          + " — "
-          + ChatColor.AQUA
-          + track.artist();
-    }
     return ChatColor.GREEN
         + "▶ "
         + ChatColor.WHITE
+        + (party ? "Now playing: " + ChatColor.AQUA : "")
         + track.title()
         + ChatColor.GRAY
         + " — "
@@ -143,10 +133,9 @@ public final class PlaybackMessaging {
   // ============================================================
 
   public void sendActionBarNotification(Player player, Track track) {
-    if (player == null || !player.isOnline() || track == null) {
-      return;
+    if (player != null && player.isOnline() && track != null) {
+      sendActionBarStatus(player, formatNowPlayingActionBar(track));
     }
-    sendActionBarStatus(player, formatNowPlayingActionBar(track));
   }
 
   public void sendActionBarStatus(Player player, String message) {
@@ -161,16 +150,8 @@ public final class PlaybackMessaging {
     }
   }
 
-  /** Sends a chat message to every online member of a party. */
-  public void broadcastParty(MusicParty party, String message) {
-    broadcastParty(party, message, null);
-  }
-
-  /**
-   * Sends a chat message to every online member of a party, optionally excluding {@code exceptUuid}.
-   */
-  public void broadcastParty(MusicParty party, String message, UUID exceptUuid) {
-    if (party == null || message == null) {
+  private void forEachOnlineMember(MusicParty party, UUID exceptUuid, Consumer<Player> action) {
+    if (party == null) {
       return;
     }
     Server srv = server();
@@ -183,50 +164,56 @@ public final class PlaybackMessaging {
       }
       Player target = srv.getPlayer(member);
       if (target != null && target.isOnline()) {
-        target.sendMessage(message);
+        action.accept(target);
       }
+    }
+  }
+
+  private static void send(Player player, String message) {
+    if (player != null) {
+      player.sendMessage(message);
+    }
+  }
+
+  private static void sendOnline(Player player, String message) {
+    if (player != null && player.isOnline()) {
+      player.sendMessage(message);
+    }
+  }
+
+  /** Sends a chat message to every online member of a party. */
+  public void broadcastParty(MusicParty party, String message) {
+    broadcastParty(party, message, null);
+  }
+
+  /**
+   * Sends a chat message to every online member of a party, optionally excluding {@code exceptUuid}.
+   */
+  public void broadcastParty(MusicParty party, String message, UUID exceptUuid) {
+    if (message != null) {
+      forEachOnlineMember(party, exceptUuid, target -> target.sendMessage(message));
     }
   }
 
   /** Sends an action-bar status message to every online member of a party. */
   public void broadcastPartyActionBar(MusicParty party, String message) {
-    if (party == null || message == null) {
-      return;
-    }
-    Server srv = server();
-    if (srv == null) {
-      return;
-    }
-    for (UUID member : party.getMembers()) {
-      if (member == null) {
-        continue;
-      }
-      Player target = srv.getPlayer(member);
-      if (target != null && target.isOnline()) {
-        sendActionBarStatus(target, message);
-      }
+    if (message != null) {
+      forEachOnlineMember(party, null, target -> sendActionBarStatus(target, message));
     }
   }
 
   public void broadcastPartyNowPlaying(MusicParty party, Track track) {
-    if (party == null || track == null) {
-      return;
-    }
-    Server srv = server();
-    if (srv == null) {
+    if (track == null) {
       return;
     }
     String message = formatNowPlayingSummary(track, true);
-    for (UUID member : party.getMembers()) {
-      if (member == null) {
-        continue;
-      }
-      Player target = srv.getPlayer(member);
-      if (target != null && target.isOnline()) {
-        target.sendMessage(message);
-        sendActionBarNotification(target, track);
-      }
-    }
+    forEachOnlineMember(
+        party,
+        null,
+        target -> {
+          target.sendMessage(message);
+          sendActionBarNotification(target, track);
+        });
   }
 
   // ============================================================
@@ -234,48 +221,30 @@ public final class PlaybackMessaging {
   // ============================================================
 
   public void sendRateLimited(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.RED + "You are making too many requests. Please slow down.");
-    }
+    send(player, ChatColor.RED + "You are making too many requests. Please slow down.");
   }
 
   public void sendBlankInput(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.RED + "✕ " + ChatColor.WHITE + "Enter a song name or URL.");
-    }
+    send(player, ChatColor.RED + "✕ " + ChatColor.WHITE + "Enter a song name or URL.");
   }
 
   public void sendSpotifyPermissionDenied(Player player, boolean playlist) {
-    if (player == null) {
-      return;
-    }
-    player.sendMessage(
+    send(
+        player,
         playlist
             ? ChatColor.RED + "You do not have permission to play Spotify playlists."
             : ChatColor.RED + "You do not have permission to play Spotify links.");
   }
 
   public void sendResolving(Player player, String input, boolean party) {
-    if (player == null) {
-      return;
-    }
     String prefix = party ? "Resolving party playlist/track " : "Resolving ";
-    player.sendMessage(ChatColor.GRAY + prefix + ChatColor.AQUA + input + ChatColor.GRAY + "...");
+    send(player, ChatColor.GRAY + prefix + ChatColor.AQUA + input + ChatColor.GRAY + "...");
   }
 
   public void sendSearching(Player player, String query) {
-    if (player == null) {
-      return;
-    }
-    player.sendMessage(
-        ChatColor.GRAY
-            + "Searching for "
-            + ChatColor.AQUA
-            + "\""
-            + query
-            + "\""
-            + ChatColor.GRAY
-            + "...");
+    send(
+        player,
+        ChatColor.GRAY + "Searching for " + ChatColor.AQUA + "\"" + query + "\"" + ChatColor.GRAY + "...");
   }
 
   public void sendFoundTrack(Player player, Track track, boolean includeActionBar) {
@@ -297,29 +266,26 @@ public final class PlaybackMessaging {
   }
 
   public void sendNoTracksFound(Player player, boolean party) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.YELLOW + (party ? "No party tracks were found." : "No tracks were found."));
-    }
+    send(player, ChatColor.YELLOW + (party ? "No party tracks were found." : "No tracks were found."));
   }
 
   public void sendQueuedCount(Player player, int count, boolean party) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.GREEN
-              + "✓ "
-              + ChatColor.WHITE
-              + "Queued "
-              + ChatColor.AQUA
-              + count
-              + ChatColor.WHITE
-              + (party ? " additional party tracks." : " additional tracks."));
-    }
+    send(
+        player,
+        ChatColor.GREEN
+            + "✓ "
+            + ChatColor.WHITE
+            + "Queued "
+            + ChatColor.AQUA
+            + count
+            + ChatColor.WHITE
+            + (party ? " additional party tracks." : " additional tracks."));
   }
 
   public void sendAddedToQueue(Player player, Track track, boolean party) {
-    if (player != null && track != null) {
-      player.sendMessage(
+    if (track != null) {
+      send(
+          player,
           ChatColor.GREEN
               + "✓ "
               + ChatColor.WHITE
@@ -330,8 +296,9 @@ public final class PlaybackMessaging {
   }
 
   public void sendPreparing(Player player, Track track, boolean party) {
-    if (player != null && player.isOnline() && track != null) {
-      player.sendMessage(
+    if (track != null) {
+      sendOnline(
+          player,
           ChatColor.GRAY
               + (party ? "Preparing party track " : "Preparing ")
               + ChatColor.AQUA
@@ -342,67 +309,52 @@ public final class PlaybackMessaging {
   }
 
   public void sendNowPlaying(Player player, Track track) {
-    if (player != null && track != null) {
-      player.sendMessage(formatNowPlayingSummary(track, false));
+    if (track != null) {
+      send(player, formatNowPlayingSummary(track, false));
     }
   }
 
   public void sendPrepareFailed(Player player, Track track, boolean party) {
-    if (player != null && track != null && (!party || player.isOnline())) {
-      player.sendMessage(
-          ChatColor.RED
-              + (party ? "Could not prepare party track " : "Could not prepare ")
-              + track.title()
-              + ".");
+    if (track == null) {
+      return;
+    }
+    String msg =
+        ChatColor.RED + (party ? "Could not prepare party track " : "Could not prepare ") + track.title() + ".";
+    if (party) {
+      sendOnline(player, msg);
+    } else {
+      send(player, msg);
     }
   }
 
   public void sendPlaybackStartFailed(Player player, boolean party) {
-    if (player == null) {
-      return;
-    }
     if (party) {
-      if (player.isOnline()) {
-        player.sendMessage(
-            ChatColor.RED
-                + "Could not start party playback. "
-                + "No party members have the VibesInDev client.");
-      }
+      sendOnline(
+          player,
+          ChatColor.RED
+              + "Could not start party playback. "
+              + "No party members have the VibesInDev client.");
     } else {
-      player.sendMessage(ChatColor.RED + "Could not start music playback.");
+      send(player, ChatColor.RED + "Could not start music playback.");
     }
   }
 
   public void sendResolveError(Player player, String message) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.RED
-              + "✕ "
-              + ChatColor.WHITE
-              + "Could not find/play that song: "
-              + message);
-    }
+    send(player, ChatColor.RED + "✕ " + ChatColor.WHITE + "Could not find/play that song: " + message);
   }
 
   public void sendNoNextTrack(Player player, boolean party) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.YELLOW + (party ? "There is no next party track." : "There is no next track."));
-    }
+    send(player, ChatColor.YELLOW + (party ? "There is no next party track." : "There is no next track."));
   }
 
   public void sendNoPreviousTrack(Player player, boolean party) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.YELLOW
-              + (party ? "There is no previous party track." : "There is no previous track."));
-    }
+    send(
+        player,
+        ChatColor.YELLOW + (party ? "There is no previous party track." : "There is no previous track."));
   }
 
   public void sendRestarted(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.YELLOW + "⏮ Restarted track from beginning.");
-    }
+    send(player, ChatColor.YELLOW + "⏮ Restarted track from beginning.");
   }
 
   public void broadcastPartyRestarted(MusicParty party) {
@@ -410,10 +362,7 @@ public final class PlaybackMessaging {
   }
 
   public void sendStopped(Player player, boolean party) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.RED + "■ " + ChatColor.WHITE + (party ? "Party music stopped." : "Music stopped."));
-    }
+    send(player, ChatColor.RED + "■ " + ChatColor.WHITE + (party ? "Party music stopped." : "Music stopped."));
   }
 
   public void sendPaused(Player player, Track track) {
@@ -427,31 +376,30 @@ public final class PlaybackMessaging {
   }
 
   public void sendPartyPaused(Player actor, MusicParty party) {
-    if (actor != null) {
-      actor.sendMessage(ChatColor.YELLOW + "Ⅱ Party music paused.");
-    }
-    String title =
-        (party != null && party.getCurrentTrack() != null)
-            ? party.getCurrentTrack().title()
-            : "Party Music";
-    broadcastPartyActionBar(party, ChatColor.YELLOW + "⏸ Party Paused: " + ChatColor.WHITE + title);
+    sendPartyPauseState(actor, party, true);
   }
 
   public void sendPartyResumed(Player actor, MusicParty party) {
-    if (actor != null) {
-      actor.sendMessage(ChatColor.GREEN + "▶ Party music resumed.");
-    }
+    sendPartyPauseState(actor, party, false);
+  }
+
+  private void sendPartyPauseState(Player actor, MusicParty party, boolean paused) {
+    send(
+        actor,
+        paused ? ChatColor.YELLOW + "Ⅱ Party music paused." : ChatColor.GREEN + "▶ Party music resumed.");
     String title =
         (party != null && party.getCurrentTrack() != null)
             ? party.getCurrentTrack().title()
             : "Party Music";
-    broadcastPartyActionBar(party, ChatColor.GREEN + "▶ Party Resumed: " + ChatColor.WHITE + title);
+    broadcastPartyActionBar(
+        party,
+        (paused ? ChatColor.YELLOW + "⏸ Party Paused: " : ChatColor.GREEN + "▶ Party Resumed: ")
+            + ChatColor.WHITE
+            + title);
   }
 
   public void sendSeeked(Player player, long positionMs) {
-    if (player != null) {
-      player.sendMessage(ChatColor.GRAY + "Seeked to " + (positionMs / 1000) + "s.");
-    }
+    send(player, ChatColor.GRAY + "Seeked to " + (positionMs / 1000) + "s.");
   }
 
   public void broadcastPartySeeked(MusicParty party, Player actor, long positionMs) {
@@ -459,127 +407,90 @@ public final class PlaybackMessaging {
       return;
     }
     String seekMsg =
-        ChatColor.LIGHT_PURPLE
-            + "[Party] "
-            + ChatColor.GRAY
-            + actor.getName()
-            + " seeked to "
-            + (positionMs / 1000)
-            + "s.";
+        ChatColor.LIGHT_PURPLE + "[Party] " + ChatColor.GRAY + actor.getName() + " seeked to " + (positionMs / 1000) + "s.";
     actor.sendMessage(seekMsg);
     broadcastParty(party, seekMsg, actor.getUniqueId());
   }
 
   public void sendPartyNotInParty(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.YELLOW + "You are not in a music party.");
-    }
+    send(player, ChatColor.YELLOW + "You are not in a music party.");
   }
 
   public void sendPartyOwnerOnly(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.RED + "Only the party owner can control party playback.");
-    }
+    send(player, ChatColor.RED + "Only the party owner can control party playback.");
   }
 
   public void sendPartyNothingPlaying(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.YELLOW + "No party music is currently playing.");
-    }
+    send(player, ChatColor.YELLOW + "No party music is currently playing.");
   }
 
   public void sendPartyAlreadyPaused(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.YELLOW + "Party music is already paused.");
-    }
+    send(player, ChatColor.YELLOW + "Party music is already paused.");
   }
 
   public void sendPartyAlreadyPlaying(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.YELLOW + "Party music is already playing.");
-    }
+    send(player, ChatColor.YELLOW + "Party music is already playing.");
   }
 
   public void sendAutoplayFinding(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.LIGHT_PURPLE + "♫ Autoplay: Finding next recommended track...");
-    }
+    send(player, ChatColor.LIGHT_PURPLE + "♫ Autoplay: Finding next recommended track...");
   }
 
   public void broadcastPartyAutoplayFinding(MusicParty party) {
-    broadcastParty(
-        party, ChatColor.LIGHT_PURPLE + "♫ Party Autoplay: Finding next recommended track...");
+    broadcastParty(party, ChatColor.LIGHT_PURPLE + "♫ Party Autoplay: Finding next recommended track...");
   }
 
   public void sendAutoplayNothingNew(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.LIGHT_PURPLE + "♫ Autoplay: Nothing new to play right now.");
-    }
+    send(player, ChatColor.LIGHT_PURPLE + "♫ Autoplay: Nothing new to play right now.");
   }
 
   public void broadcastPartyAutoplayNothingNew(MusicParty party) {
-    broadcastParty(
-        party, ChatColor.LIGHT_PURPLE + "♫ Party Autoplay: Nothing new to play right now.");
+    broadcastParty(party, ChatColor.LIGHT_PURPLE + "♫ Party Autoplay: Nothing new to play right now.");
   }
 
   public void broadcastPartyAutoplayPick(MusicParty party, Track track) {
-    if (track == null) {
-      return;
+    if (track != null) {
+      broadcastParty(
+          party,
+          ChatColor.LIGHT_PURPLE
+              + "♫ Party Autoplay: "
+              + ChatColor.WHITE
+              + track.title()
+              + ChatColor.GRAY
+              + " by "
+              + ChatColor.WHITE
+              + track.artist()
+              + ChatColor.DARK_GRAY
+              + " (Recommended)");
     }
-    broadcastParty(
-        party,
-        ChatColor.LIGHT_PURPLE
-            + "♫ Party Autoplay: "
-            + ChatColor.WHITE
-            + track.title()
-            + ChatColor.GRAY
-            + " by "
-            + ChatColor.WHITE
-            + track.artist()
-            + ChatColor.DARK_GRAY
-            + " (Recommended)");
   }
 
   public void sendPlaylistEmpty(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.RED + "Playlist is empty.");
-    }
+    send(player, ChatColor.RED + "Playlist is empty.");
   }
 
   public void sendPartyPlaylistOwnerOnly(Player player) {
-    if (player != null) {
-      player.sendMessage(ChatColor.RED + "Only the party owner can start playlists for the party.");
-    }
+    send(player, ChatColor.RED + "Only the party owner can start playlists for the party.");
   }
 
   public void sendPlaylistStarted(Player player, String playlistName, int trackCount) {
-    if (player != null) {
-      player.sendMessage(
-          ChatColor.GOLD
-              + "[VibesInDev] "
-              + ChatColor.GREEN
-              + "Started playlist: "
-              + ChatColor.AQUA
-              + playlistName
-              + ChatColor.GRAY
-              + " ("
-              + trackCount
-              + " tracks)");
-    }
+    send(player, formatPlaylistStarted("[VibesInDev] ", playlistName, trackCount));
   }
 
   public void broadcastPartyPlaylistStarted(MusicParty party, String playlistName, int trackCount) {
-    broadcastParty(
-        party,
-        ChatColor.GOLD
-            + "[Party] "
-            + ChatColor.GREEN
-            + "Started playlist: "
-            + ChatColor.AQUA
-            + playlistName
-            + ChatColor.GRAY
-            + " ("
-            + trackCount
-            + " tracks)");
+    broadcastParty(party, formatPlaylistStarted("[Party] ", playlistName, trackCount));
+  }
+
+  private static String formatPlaylistStarted(String prefix, String playlistName, int trackCount) {
+    return ChatColor.GOLD
+        + prefix
+        + ChatColor.GREEN
+        + "Started playlist: "
+        + ChatColor.AQUA
+        + playlistName
+        + ChatColor.GRAY
+        + " ("
+        + trackCount
+        + " tracks)";
   }
 }

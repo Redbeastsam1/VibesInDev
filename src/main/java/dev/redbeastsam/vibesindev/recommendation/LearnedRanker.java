@@ -5,7 +5,6 @@ import com.google.gson.JsonParser;
 import java.io.File;
 import java.io.FileReader;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.logging.Logger;
@@ -41,32 +40,30 @@ public final class LearnedRanker implements CandidateRanker {
     this.blendAlpha = Math.max(0.0, Math.min(1.0, blendAlpha));
   }
 
+  private boolean failLoad(String warningMessage) {
+    if (!warnedFailure) {
+      LOGGER.warning(warningMessage);
+      warnedFailure = true;
+    }
+    this.loaded = false;
+    return false;
+  }
+
   public synchronized boolean loadFromFile(File file) {
     if (file == null || !file.exists() || !file.isFile()) {
-      if (!warnedFailure) {
-        LOGGER.warning(
-            "[VibesInDev] Learned ranker weights file not found ("
-                + (file != null ? file.getPath() : "null")
-                + "). Serving heuristic baseline.");
-        warnedFailure = true;
-      }
-      this.loaded = false;
-      return false;
+      return failLoad(
+          "[VibesInDev] Learned ranker weights file not found ("
+              + (file != null ? file.getPath() : "null")
+              + "). Serving heuristic baseline.");
     }
 
     try (FileReader reader = new FileReader(file, StandardCharsets.UTF_8)) {
-      JsonObject json = JsonParser.parseReader(reader).getAsJsonObject();
-      return parseJsonObject(json);
+      return parseJsonObject(JsonParser.parseReader(reader).getAsJsonObject());
     } catch (Exception e) {
-      if (!warnedFailure) {
-        LOGGER.warning(
-            "[VibesInDev] Failed to parse learned ranker weights file: "
-                + e.getMessage()
-                + ". Falling back to heuristic.");
-        warnedFailure = true;
-      }
-      this.loaded = false;
-      return false;
+      return failLoad(
+          "[VibesInDev] Failed to parse learned ranker weights file: "
+              + e.getMessage()
+              + ". Falling back to heuristic.");
     }
   }
 
@@ -77,15 +74,9 @@ public final class LearnedRanker implements CandidateRanker {
     }
 
     try {
-      JsonObject json = JsonParser.parseString(jsonContent).getAsJsonObject();
-      return parseJsonObject(json);
+      return parseJsonObject(JsonParser.parseString(jsonContent).getAsJsonObject());
     } catch (Exception e) {
-      if (!warnedFailure) {
-        LOGGER.warning("[VibesInDev] Failed to parse weights JSON: " + e.getMessage());
-        warnedFailure = true;
-      }
-      this.loaded = false;
-      return false;
+      return failLoad("[VibesInDev] Failed to parse weights JSON: " + e.getMessage());
     }
   }
 
@@ -120,10 +111,6 @@ public final class LearnedRanker implements CandidateRanker {
     this.shadowMode = shadowMode;
   }
 
-  public double getBlendAlpha() {
-    return blendAlpha;
-  }
-
   public void setBlendAlpha(double blendAlpha) {
     this.blendAlpha = Math.max(0.0, Math.min(1.0, blendAlpha));
   }
@@ -134,10 +121,6 @@ public final class LearnedRanker implements CandidateRanker {
 
   public double getIntercept() {
     return intercept;
-  }
-
-  public Map<String, Double> getWeights() {
-    return Collections.unmodifiableMap(weights);
   }
 
   /**

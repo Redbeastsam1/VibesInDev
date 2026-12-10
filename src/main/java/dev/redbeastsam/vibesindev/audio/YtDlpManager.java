@@ -9,26 +9,58 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class YtDlpManager {
+  private static final String PRINT_FORMAT =
+      "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s\t%(webpage_url)s";
+  private static final String PLAYLIST_PRINT_FORMAT =
+      "%(id)s\t%(title)s\t%(duration)s\t%(webpage_url)s";
+  private static final String[][] PENALTIES = {
+    {"translation", "700"},
+    {"translated", "700"},
+    {"terjemahan", "700"},
+    {"reaction", "1200"},
+    {"slowed", "500"},
+    {"reverb", "500"},
+    {"8d audio", "500"},
+    {"bass boosted", "500"},
+    {"cover", "600"},
+    {"karaoke", "500"},
+    {"instrumental", "500"},
+    {"live", "350"},
+    {"compilation", "1200"},
+    {"full album", "1200"},
+    {"mashup", "700"},
+    {"edit", "500"},
+    {"amv", "500"},
+    {"clip", "400"},
+    {"scene", "500"},
+    {"fight", "600"},
+    {"gameplay", "800"},
+    {"montage", "600"},
+    {"tiktok", "300"}
+  };
+
   private final VibesInDevPlugin plugin;
   private final String executable;
   private final Duration timeout;
-  private final java.util.concurrent.ExecutorService resolutionExecutor;
-  private final java.util.concurrent.ExecutorService downloadExecutor;
+  private final ExecutorService resolutionExecutor;
+  private final ExecutorService downloadExecutor;
 
   public YtDlpManager(VibesInDevPlugin plugin) {
     this.plugin = plugin;
     this.executable = plugin.getConfig().getString("tools.yt-dlp", "yt-dlp");
-
     this.timeout =
         Duration.ofSeconds(plugin.getConfig().getLong("tools.process-timeout-seconds", 300));
     int maxDlp = plugin.getConfig().getInt("limits.max-concurrent-downloads", 2);
-    this.resolutionExecutor = java.util.concurrent.Executors.newFixedThreadPool(maxDlp);
-    this.downloadExecutor = java.util.concurrent.Executors.newFixedThreadPool(maxDlp);
+    this.resolutionExecutor = Executors.newFixedThreadPool(maxDlp);
+    this.downloadExecutor = Executors.newFixedThreadPool(maxDlp);
   }
 
   public void shutdown() {
@@ -37,7 +69,7 @@ public final class YtDlpManager {
   }
 
   /** Returns the yt-dlp base args common to all invocations (includes optional cookies). */
-  private List<String> baseArgs() {
+  private List<String> baseArgs(String... extra) {
     List<String> args = new ArrayList<>();
     args.add(executable);
     args.add("--no-update");
@@ -58,258 +90,125 @@ public final class YtDlpManager {
       args.add(cookiesFile.trim());
     }
 
+    Collections.addAll(args, extra);
     return args;
   }
 
-  @SuppressWarnings("null")
+  private ProcessRunner.Result executeYtDlp(
+      List<String> args, String errorPrefix, boolean countFailure)
+      throws IOException, InterruptedException {
+    ProcessRunner.Result result = ProcessRunner.run(args, timeout);
+    if (result.exitCode() != 0) {
+      if (countFailure) {
+        plugin.metrics().incrementYtDlpFailures();
+      }
+      throw new IllegalStateException(errorPrefix + ": " + ProcessRunner.cleanError(result));
+    }
+    return result;
+  }
+
   public CompletableFuture<Track> resolve(String input) {
-    return CompletableFuture.supplyAsync(
+    return ProcessRunner.supplyCancellable(
+        resolutionExecutor,
         () -> {
-          try {
-            String printFormat = "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s\t%(webpage_url)s";
+          ProcessRunner.Result result =
+              executeYtDlp(
+                  baseArgs("--no-playlist", "--print", PRINT_FORMAT, "--", input),
+                  "yt-dlp resolve failed",
+                  true);
 
-            List<String> args = baseArgs();
-            args.add("--no-playlist");
-            args.add("--print");
-            args.add(printFormat);
-            args.add("--");
-            args.add(input);
+          String line =
+              result
+                  .stdout()
+                  .lines()
+                  .filter(s -> !s.isBlank())
+                  .findFirst()
+                  .orElseThrow(
+                      () -> new IllegalStateException("yt-dlp returned no track information"));
 
-            ProcessRunner.Result result = ProcessRunner.run(args, timeout);
-
-            if (result.exitCode() != 0) {
-              plugin.metrics().incrementYtDlpFailures();
-              throw new IllegalStateException("yt-dlp resolve failed: " + cleanError(result));
-            }
-
-            String line =
-                result
-                    .stdout()
-                    .lines()
-                    .filter(s -> !s.isBlank())
-                    .findFirst()
-                    .orElseThrow(
-                        () -> new IllegalStateException("yt-dlp returned no track information"));
-
-            String[] parts = line.split("\t", 5);
-
-            if (parts.length < 5) {
-              throw new IllegalStateException("Unexpected yt-dlp output: " + line);
-            }
-
-            String id = parts[0].trim();
-            String title = parts[1].trim();
-            String uploader = parts[2].trim();
-            long duration = parseDuration(parts[3].trim());
-            String webpageUrl = parts[4].trim();
-
-            if (id.isBlank() || id.equalsIgnoreCase("NA") || id.equalsIgnoreCase("none")) {
-              throw new IllegalStateException("yt-dlp did not return a track id");
-            }
-
-            if (title.isBlank() || title.equalsIgnoreCase("NA") || title.equalsIgnoreCase("none")) {
-              title = id;
-            }
-
-            if (uploader.isBlank()
-                || uploader.equalsIgnoreCase("NA")
-                || uploader.equalsIgnoreCase("none")) {
-              uploader = "Unknown";
-            }
-
-            if (webpageUrl.isBlank()
-                || webpageUrl.equalsIgnoreCase("NA")
-                || webpageUrl.equalsIgnoreCase("none")) {
-              webpageUrl = input;
-            }
-
-            checkDuration(duration);
-
-            return new Track(id, title, uploader, duration, webpageUrl);
-          } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-              Thread.currentThread().interrupt();
-            }
-
-            throw new RuntimeException("Could not run yt-dlp", e);
+          if (line.split("\t", 5).length < 5) {
+            throw new IllegalStateException("Unexpected yt-dlp output: " + line);
           }
+
+          Track track = parseTrack(line, 5, true, input);
+          if (track == null) {
+            throw new IllegalStateException("yt-dlp did not return a track id");
+          }
+
+          checkDuration(track.durationSeconds());
+          return track;
         },
-        resolutionExecutor);
+        "Could not run yt-dlp");
   }
 
   public CompletableFuture<List<Track>> resolvePlaylist(String input) {
-    return CompletableFuture.supplyAsync(
+    return ProcessRunner.supplyCancellable(
+        resolutionExecutor,
         () -> {
-          try {
-            String printFormat = "%(id)s\t%(title)s\t%(duration)s\t%(webpage_url)s";
+          ProcessRunner.Result result =
+              executeYtDlp(
+                  baseArgs("--flat-playlist", "--print", PLAYLIST_PRINT_FORMAT, "--", input),
+                  "yt-dlp playlist resolve failed",
+                  true);
 
-            ProcessRunner.Result result =
-                ProcessRunner.run(
-                    List.of(
-                        executable,
-                        "--ignore-config",
-                        "--flat-playlist",
-                        "--no-warnings",
-                        "--print",
-                        printFormat,
-                        "--",
-                        input),
-                    timeout);
-
-            if (result.exitCode() != 0) {
-              plugin.metrics().incrementYtDlpFailures();
-              throw new IllegalStateException(
-                  "yt-dlp playlist resolve failed: " + cleanError(result));
-            }
-
-            List<Track> tracks = new ArrayList<>();
-
-            for (String line : result.stdout().split("\\R")) {
-              if (line.isBlank()) {
-                continue;
-              }
-
-              String[] parts = line.split("\t", 4);
-
-              if (parts.length < 4) {
-                continue;
-              }
-
-              String id = parts[0].trim();
-              String title = parts[1].trim();
-              String durationText = parts[2].trim();
-              String url = parts[3].trim();
-
-              if (id.isBlank() || id.equalsIgnoreCase("NA") || id.equalsIgnoreCase("none")) {
-                continue;
-              }
-
-              if (title.isBlank()
-                  || title.equalsIgnoreCase("NA")
-                  || title.equalsIgnoreCase("none")) {
-                title = id;
-              }
-
-              if (url.isBlank() || url.equalsIgnoreCase("NA") || url.equalsIgnoreCase("none")) {
-                url = "https://www.youtube.com/watch?v=" + id;
-              }
-
-              long duration = parseDuration(durationText);
-
-              checkDuration(duration);
-
-              tracks.add(new Track(id, title, "Unknown", duration, url));
-            }
-
-            if (tracks.isEmpty()) {
-              throw new IllegalStateException("No tracks were found in the playlist.");
-            }
-
-            return tracks;
-          } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-              Thread.currentThread().interrupt();
-            }
-
-            throw new RuntimeException("Could not read playlist with yt-dlp", e);
+          List<Track> tracks = new ArrayList<>();
+          for (String line : result.stdout().split("\\R")) {
+            if (line.isBlank()) continue;
+            Track track = parseTrack(line, 4, false, null);
+            if (track == null) continue;
+            checkDuration(track.durationSeconds());
+            tracks.add(track);
           }
+
+          if (tracks.isEmpty()) {
+            throw new IllegalStateException("No tracks were found in the playlist.");
+          }
+          return tracks;
         },
-        resolutionExecutor);
+        "Could not read playlist with yt-dlp");
   }
 
   /**
    * Resolves a YouTube Radio Mix playlist (RD{id}) to a list of candidate tracks.
    *
    * <p>Uses {@code --flat-playlist} so this is fast (~2 seconds) — it only fetches metadata, not
-   * audio. Returns tracks 2 through 8 (skips item 1 which is the seed itself). Items already in
-   * {@code recentIds} are included in the list so that the caller can decide how many to skip.
+   * audio. Returns tracks 2 through 8 (skips item 1 which is the seed itself).
    *
    * @param radioUrl full YouTube Radio Mix URL: {@code
    *     https://www.youtube.com/watch?v={id}&list=RD{id}}
-   * @param recentIds IDs of recently played tracks (used for ordering, not filtering here)
+   * @param recentIds IDs of recently played tracks (retained for signature compatibility)
    * @return future resolving to an ordered list of candidate {@link Track} objects
    */
   public CompletableFuture<List<Track>> resolveRadioMix(
       String radioUrl, java.util.Set<String> recentIds) {
-    return CompletableFuture.supplyAsync(
+    return ProcessRunner.supplyCancellable(
+        resolutionExecutor,
         () -> {
-          try {
-            String printFormat = "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s\t%(webpage_url)s";
+          ProcessRunner.Result result =
+              executeYtDlp(
+                  baseArgs(
+                      "--flat-playlist",
+                      "--playlist-items",
+                      "2-8",
+                      "--print",
+                      PRINT_FORMAT,
+                      "--",
+                      radioUrl),
+                  "yt-dlp radio mix failed",
+                  false);
 
-            List<String> args = baseArgs();
-            args.add("--flat-playlist");
-            args.add("--playlist-items");
-            args.add("2-8"); // skip item 1 (the seed track itself)
-            args.add("--print");
-            args.add(printFormat);
-            args.add("--");
-            args.add(radioUrl);
-
-            ProcessRunner.Result result = ProcessRunner.run(args, timeout);
-
-            if (result.exitCode() != 0) {
-              throw new IllegalStateException("yt-dlp radio mix failed: " + cleanError(result));
-            }
-
-            List<Track> tracks = new ArrayList<>();
-
-            for (String line : result.stdout().split("\\R")) {
-              if (line.isBlank()) continue;
-
-              String[] parts = line.split("\t", 5);
-              if (parts.length < 4) continue;
-
-              String id = parts[0].trim();
-              String title = parts[1].trim();
-              String uploader = parts[2].trim();
-              String durationStr = parts[3].trim();
-              String url = parts.length >= 5 ? parts[4].trim() : "";
-
-              if (id.isBlank() || id.equalsIgnoreCase("NA") || id.equalsIgnoreCase("none")) {
-                continue;
-              }
-              if (title.isBlank() || title.equalsIgnoreCase("NA")) title = id;
-              if (uploader.isBlank() || uploader.equalsIgnoreCase("NA")) uploader = "Unknown";
-              if (url.isBlank() || url.equalsIgnoreCase("NA")) {
-                url = "https://www.youtube.com/watch?v=" + id;
-              }
-
-              long duration = parseDuration(durationStr);
-
+          List<Track> tracks = new ArrayList<>();
+          for (String line : result.stdout().split("\\R")) {
+            if (line.isBlank()) continue;
+            Track track = parseTrack(line, 4, true, null);
+            if (track != null) {
               // Do NOT enforce duration check here; the scorer/filter will handle it
-              tracks.add(new Track(id, title, uploader, duration, url));
+              tracks.add(track);
             }
-
-            return tracks;
-          } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-              Thread.currentThread().interrupt();
-            }
-            throw new RuntimeException("Could not resolve YouTube radio mix", e);
           }
+          return tracks;
         },
-        resolutionExecutor);
-  }
-
-  public CompletableFuture<Track> searchAndResolve(String query) {
-    return searchAndResolve(query, -1);
-  }
-
-  public CompletableFuture<Track> searchAndResolve(String query, long targetDurationSeconds) {
-    if (query == null || query.isBlank()) {
-      return CompletableFuture.failedFuture(
-          new IllegalArgumentException("Search query cannot be empty."));
-    }
-
-    String title = query.trim();
-    String artist = null;
-    if (title.contains(" - ")) {
-      String[] parts = title.split(" - ", 2);
-      artist = parts[0].trim();
-      title = parts[1].trim();
-    }
-
-    return searchAndResolve(title, artist, targetDurationSeconds);
+        "Could not resolve YouTube radio mix");
   }
 
   public CompletableFuture<Track> searchAndResolve(
@@ -319,117 +218,78 @@ public final class YtDlpManager {
           new IllegalArgumentException("Search title/artist cannot be empty."));
     }
 
-    return CompletableFuture.supplyAsync(
+    return ProcessRunner.supplyCancellable(
+        resolutionExecutor,
         () -> {
-          try {
-            String cleanTitle = (title != null) ? title.trim() : "";
-            String cleanArtist = (artist != null) ? artist.trim() : "";
+          String cleanTitle = (title != null) ? title.trim() : "";
+          String cleanArtist = (artist != null) ? artist.trim() : "";
 
-            // Formulate the highest-accuracy search query
-            String query;
-            if (!cleanArtist.isBlank() && !cleanTitle.isBlank()) {
-              String primaryArtist = cleanArtist.split("[,&]|\\bfeat\\b|\\bft\\b")[0].trim();
-              query = primaryArtist + " " + cleanTitle + " Audio";
-            } else if (!cleanTitle.isBlank()) {
-              query = cleanTitle + " Audio";
-            } else {
-              query = cleanArtist;
-            }
-
-            String printFormat = "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s\t%(webpage_url)s";
-
-            List<String> args = baseArgs();
-            args.add("--no-playlist");
-            args.add("--flat-playlist");
-            args.add("--print");
-            args.add(printFormat);
-            args.add("--");
-            args.add("ytsearch8:" + query);
-
-            ProcessRunner.Result result = ProcessRunner.run(args, timeout);
-
-            if (result.exitCode() != 0) {
-              plugin.metrics().incrementYtDlpFailures();
-              throw new IllegalStateException("yt-dlp resolve failed: " + cleanError(result));
-            }
-
-            Track bestMatch = null;
-            int bestScore = Integer.MIN_VALUE;
-
-            for (String line : result.stdout().split("\\R")) {
-              if (line.isBlank()) continue;
-
-              String[] parts = line.split("\t", 5);
-              if (parts.length < 5) continue;
-
-              String id = parts[0].trim();
-              String candTitle = parts[1].trim();
-              String uploader = parts[2].trim();
-              long duration = parseDuration(parts[3].trim());
-              String webpageUrl = parts[4].trim();
-
-              if (id.isBlank() || id.equalsIgnoreCase("NA") || id.equalsIgnoreCase("none")) {
-                continue;
-              }
-              if (candTitle.isBlank()
-                  || candTitle.equalsIgnoreCase("NA")
-                  || candTitle.equalsIgnoreCase("none")) {
-                candTitle = id;
-              }
-              if (uploader.isBlank()
-                  || uploader.equalsIgnoreCase("NA")
-                  || uploader.equalsIgnoreCase("none")) {
-                uploader = "Unknown";
-              }
-              if (webpageUrl.isBlank()
-                  || webpageUrl.equalsIgnoreCase("NA")
-                  || webpageUrl.equalsIgnoreCase("none")) {
-                webpageUrl = "https://www.youtube.com/watch?v=" + id;
-              }
-
-              int score =
-                  scoreCandidate(
-                      candTitle,
-                      uploader,
-                      duration,
-                      cleanTitle,
-                      cleanArtist,
-                      targetDurationSeconds);
-
-              if (score > bestScore) {
-                bestScore = score;
-                bestMatch = new Track(id, candTitle, uploader, duration, webpageUrl);
-              }
-            }
-
-            if (bestMatch == null) {
-              throw new IllegalStateException("yt-dlp returned no track information for: " + query);
-            }
-
-            plugin
-                .getLogger()
-                .info(
-                    "[VibesInDev] Selected best audio match: "
-                        + bestMatch.title()
-                        + " ("
-                        + bestMatch.durationSeconds()
-                        + "s) [Score: "
-                        + bestScore
-                        + "] for "
-                        + cleanArtist
-                        + " - "
-                        + cleanTitle);
-
-            checkDuration(bestMatch.durationSeconds());
-            return bestMatch;
-          } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-              Thread.currentThread().interrupt();
-            }
-            throw new RuntimeException("Could not run yt-dlp", e);
+          String query;
+          if (!cleanArtist.isBlank() && !cleanTitle.isBlank()) {
+            String primaryArtist = cleanArtist.split("[,&]|\\bfeat\\b|\\bft\\b")[0].trim();
+            query = primaryArtist + " " + cleanTitle + " Audio";
+          } else if (!cleanTitle.isBlank()) {
+            query = cleanTitle + " Audio";
+          } else {
+            query = cleanArtist;
           }
+
+          ProcessRunner.Result result =
+              executeYtDlp(
+                  baseArgs(
+                      "--no-playlist",
+                      "--flat-playlist",
+                      "--print",
+                      PRINT_FORMAT,
+                      "--",
+                      "ytsearch8:" + query),
+                  "yt-dlp resolve failed",
+                  true);
+
+          Track bestMatch = null;
+          int bestScore = Integer.MIN_VALUE;
+
+          for (String line : result.stdout().split("\\R")) {
+            if (line.isBlank()) continue;
+            Track cand = parseTrack(line, 5, true, null);
+            if (cand == null) continue;
+
+            int score =
+                scoreCandidate(
+                    cand.title(),
+                    cand.artist(),
+                    cand.durationSeconds(),
+                    cleanTitle,
+                    cleanArtist,
+                    targetDurationSeconds);
+            if (score > bestScore) {
+              bestScore = score;
+              bestMatch = cand;
+            }
+          }
+
+          if (bestMatch == null) {
+            throw new IllegalStateException("yt-dlp returned no track information for: " + query);
+          }
+
+          plugin
+              .getLogger()
+              .info(
+                  "[VibesInDev] Selected best audio match: "
+                      + bestMatch.title()
+                      + " ("
+                      + bestMatch.durationSeconds()
+                      + "s) [Score: "
+                      + bestScore
+                      + "] for "
+                      + cleanArtist
+                      + " - "
+                      + cleanTitle);
+
+          checkDuration(bestMatch.durationSeconds());
+          return bestMatch;
         },
-        resolutionExecutor);
+        "Could not run yt-dlp");
   }
 
   private int scoreCandidate(
@@ -513,32 +373,7 @@ public final class YtDlpManager {
     }
 
     // 5. Negative keywords (unless asked for in target title)
-    String[][] penalties = {
-      {"translation", "700"},
-      {"translated", "700"},
-      {"terjemahan", "700"},
-      {"reaction", "1200"},
-      {"slowed", "500"},
-      {"reverb", "500"},
-      {"8d audio", "500"},
-      {"bass boosted", "500"},
-      {"cover", "600"},
-      {"karaoke", "500"},
-      {"instrumental", "500"},
-      {"live", "350"},
-      {"compilation", "1200"},
-      {"full album", "1200"},
-      {"mashup", "700"},
-      {"edit", "500"},
-      {"amv", "500"},
-      {"clip", "400"},
-      {"scene", "500"},
-      {"fight", "600"},
-      {"gameplay", "800"},
-      {"montage", "600"},
-      {"tiktok", "300"}
-    };
-    for (String[] p : penalties) {
+    for (String[] p : PENALTIES) {
       String word = p[0];
       int penalty = Integer.parseInt(p[1]);
       if (tLower.contains(word) && !targetTLower.contains(word)) {
@@ -578,80 +413,60 @@ public final class YtDlpManager {
   }
 
   public CompletableFuture<Path> downloadAudio(Track track, Path outputDirectory) {
-    CompletableFuture<Path> future = new CompletableFuture<>();
-    java.util.concurrent.Future<?> task =
-        downloadExecutor.submit(
-            () -> {
-              String safeId = null;
-              boolean completed = false;
-              try {
-                Files.createDirectories(outputDirectory);
+    return ProcessRunner.supplyCancellable(
+        downloadExecutor,
+        () -> {
+          String safeId = null;
+          boolean completed = false;
+          try {
+            Files.createDirectories(outputDirectory);
 
-                safeId = TrackCache.sanitizeFileId(track.id());
-                Path normalizedOutputDir = outputDirectory.normalize();
-                Path template = normalizedOutputDir.resolve(safeId + ".%(ext)s").normalize();
-                if (!template.startsWith(normalizedOutputDir)) {
-                  throw new IllegalArgumentException(
-                      "Track id escapes output directory: " + track.id());
-                }
+            safeId = TrackCache.sanitizeFileId(track.id());
+            Path normalizedOutputDir = outputDirectory.normalize();
+            Path template = normalizedOutputDir.resolve(safeId + ".%(ext)s").normalize();
+            if (!template.startsWith(normalizedOutputDir)) {
+              throw new IllegalArgumentException(
+                  "Track id escapes output directory: " + track.id());
+            }
 
-                List<String> dlArgs = baseArgs();
-                dlArgs.add("--no-playlist");
-                dlArgs.add("-f");
-                dlArgs.add("bestaudio/best");
-                dlArgs.add("--no-part");
-                dlArgs.add("-o");
-                dlArgs.add(template.toString());
-                dlArgs.add("--");
-                dlArgs.add(track.sourceUrl());
+            executeYtDlp(
+                baseArgs(
+                    "--no-playlist",
+                    "-f",
+                    "bestaudio/best",
+                    "--no-part",
+                    "-o",
+                    template.toString(),
+                    "--",
+                    track.sourceUrl()),
+                "yt-dlp download failed",
+                true);
 
-                ProcessRunner.Result result = ProcessRunner.run(dlArgs, timeout);
-
-                if (result.exitCode() != 0) {
-                  plugin.metrics().incrementYtDlpFailures();
-                  throw new IllegalStateException("yt-dlp download failed: " + cleanError(result));
-                }
-
-                String expectedPrefix = safeId + ".";
-                try (var files = Files.list(outputDirectory)) {
-                  Path path =
-                      files
-                          .filter(Files::isRegularFile)
-                          .filter(p -> p.getFileName().toString().startsWith(expectedPrefix))
-                          .filter(p -> !p.getFileName().toString().endsWith(".part"))
-                          .findFirst()
-                          .orElseThrow(
-                              () ->
-                                  new IllegalStateException(
-                                      "yt-dlp completed but no downloaded file was found."));
-                  if (Files.size(path) == 0) {
-                    throw new IllegalStateException("yt-dlp completed but downloaded file was empty.");
-                  }
-                  completed = true;
-                  future.complete(path);
-                }
-              } catch (IOException | InterruptedException e) {
-                if (e instanceof InterruptedException) {
-                  Thread.currentThread().interrupt();
-                }
-
-                future.completeExceptionally(
-                    new RuntimeException("Could not download audio with yt-dlp", e));
-              } catch (Throwable t) {
-                future.completeExceptionally(t);
-              } finally {
-                if (!completed) {
-                  cleanupPartialDownloads(outputDirectory, safeId);
-                }
+            String expectedPrefix = safeId + ".";
+            try (var files = Files.list(outputDirectory)) {
+              Path path =
+                  files
+                      .filter(Files::isRegularFile)
+                      .filter(p -> p.getFileName().toString().startsWith(expectedPrefix))
+                      .filter(p -> !p.getFileName().toString().endsWith(".part"))
+                      .findFirst()
+                      .orElseThrow(
+                          () ->
+                              new IllegalStateException(
+                                  "yt-dlp completed but no downloaded file was found."));
+              if (Files.size(path) == 0) {
+                throw new IllegalStateException("yt-dlp completed but downloaded file was empty.");
               }
-            });
-
-    return future.whenComplete(
-        (res, ex) -> {
-          if (ex instanceof java.util.concurrent.CancellationException || future.isCancelled()) {
-            task.cancel(true);
+              completed = true;
+              return path;
+            }
+          } finally {
+            if (!completed) {
+              cleanupPartialDownloads(outputDirectory, safeId);
+            }
           }
-        });
+        },
+        "Could not download audio with yt-dlp");
   }
 
   private static void cleanupPartialDownloads(Path outputDirectory, String safeId) {
@@ -693,11 +508,39 @@ public final class YtDlpManager {
     }
   }
 
-  private static long parseDuration(String value) {
-    if (value == null
+  private static Track parseTrack(
+      String line, int minParts, boolean hasUploader, String exactUrlFallback) {
+    String[] parts = line.split("\t", hasUploader ? 5 : 4);
+    if (parts.length < minParts) {
+      return null;
+    }
+    String id = orDefault(parts[0], null);
+    if (id == null) {
+      return null;
+    }
+    String title = orDefault(parts[1], id);
+    String uploader = hasUploader ? orDefault(parts[2], "Unknown") : "Unknown";
+    long duration = parseDuration(parts[hasUploader ? 3 : 2].trim());
+    String rawUrl = hasUploader ? (parts.length >= 5 ? parts[4] : "") : parts[3];
+    String fallbackUrl =
+        exactUrlFallback != null ? exactUrlFallback : "https://www.youtube.com/watch?v=" + id;
+    return new Track(id, title, uploader, duration, orDefault(rawUrl, fallbackUrl));
+  }
+
+  private static boolean isMissing(String value) {
+    return value == null
         || value.isBlank()
         || value.equalsIgnoreCase("NA")
-        || value.equalsIgnoreCase("none")) {
+        || value.equalsIgnoreCase("none");
+  }
+
+  private static String orDefault(String value, String fallback) {
+    String trimmed = (value == null) ? "" : value.trim();
+    return isMissing(trimmed) ? fallback : trimmed;
+  }
+
+  private static long parseDuration(String value) {
+    if (isMissing(value)) {
       return 0;
     }
 
@@ -706,19 +549,5 @@ public final class YtDlpManager {
     } catch (NumberFormatException ignored) {
       return 0;
     }
-  }
-
-  private static String cleanError(ProcessRunner.Result result) {
-    String error = result.stderr();
-
-    if (error == null || error.isBlank()) {
-      error = result.stdout();
-    }
-
-    if (error == null || error.isBlank()) {
-      return "unknown error";
-    }
-
-    return error.strip();
   }
 }

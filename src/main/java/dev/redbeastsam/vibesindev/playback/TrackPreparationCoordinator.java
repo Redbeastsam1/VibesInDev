@@ -83,11 +83,6 @@ public final class TrackPreparationCoordinator {
     return future;
   }
 
-  /** Triggers preparation only if the track is neither cached nor already being prepared. */
-  public void preloadIfNeeded(Track track) {
-    preloadIfNeeded(track, ANONYMOUS_PRELOAD_OWNER);
-  }
-
   /**
    * Triggers or joins background preload preparation on behalf of {@code ownerId}, protecting the
    * in-flight job from cancellation if another player/party stops.
@@ -143,14 +138,6 @@ public final class TrackPreparationCoordinator {
     if (owners != null && owners.remove(ownerId) && owners.isEmpty()) {
       preloadOwners.remove(trackId, owners);
     }
-  }
-
-  public boolean isPreparing(String trackId) {
-    return trackId != null && activePreparations.containsKey(trackId);
-  }
-
-  int activePreparationCount() {
-    return activePreparations.size();
   }
 
   /**

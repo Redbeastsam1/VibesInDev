@@ -12,9 +12,7 @@ public class MusicManagerMixin {
   @Inject(method = "tick", at = @At("HEAD"))
   private void vibesindev$preventVanillaMusic(CallbackInfo ci) {
     if (MusicAudioPlayer.isPlaying() && !MusicAudioPlayer.isPaused()) {
-      MusicManager musicManager = (MusicManager) (Object) this;
-
-      musicManager.stopPlaying();
+      ((MusicManager) (Object) this).stopPlaying();
     }
   }
 }

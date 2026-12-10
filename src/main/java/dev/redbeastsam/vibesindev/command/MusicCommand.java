@@ -4,6 +4,8 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.party.MusicParty;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
@@ -36,67 +38,61 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
         help(sender);
         return true;
       }
-      if (!player.hasPermission("vibesindev.use")) {
-        return CommandUtils.deny(player);
-      }
+      if (!CommandUtils.requirePerm(player, "vibesindev.use")) return true;
       plugin.musicMenu().open(player);
       return true;
     }
 
-    String sub = args[0].toLowerCase();
-
-    if (sub.equals("reload")) {
-      return adminHandler.reload(sender);
-    }
-    if (sub.equals("rec")) {
-      adminHandler.rec(sender, args);
-      return true;
-    }
-    if (sub.equals("recstats")) {
-      adminHandler.recStats(sender, args);
-      return true;
-    }
-    if (sub.equals("autoplay")) {
-      return playbackHandler.handleAutoplay(sender, args);
+    String sub = args[0].toLowerCase(Locale.ROOT);
+    switch (sub) {
+      case "reload" -> {
+        return adminHandler.reload(sender);
+      }
+      case "rec" -> {
+        adminHandler.rec(sender, args);
+        return true;
+      }
+      case "recstats" -> {
+        adminHandler.recStats(sender, args);
+        return true;
+      }
+      case "autoplay" -> {
+        return playbackHandler.handleAutoplay(sender, args);
+      }
+      case "like" -> {
+        return playbackHandler.handleLike(sender);
+      }
+      case "dislike" -> {
+        return playbackHandler.handleDislike(sender);
+      }
+      case "spotify" -> {
+        return spotifyHandler.handle(sender, args);
+      }
+      default -> {}
     }
     if (sub.equals("party") && args.length >= 3 && args[1].equalsIgnoreCase("autoplay")) {
       return partyHandler.handleAutoplay(sender, args);
     }
-    if (sub.equals("like")) {
-      return playbackHandler.handleLike(sender);
-    }
-    if (sub.equals("dislike")) {
-      return playbackHandler.handleDislike(sender);
-    }
-    if (sub.equals("spotify")) {
-      return spotifyHandler.handle(sender, args);
-    }
 
-    if (!(sender instanceof Player player)) {
-      sender.sendMessage(ChatColor.RED + "Only players can use this command.");
-      return true;
-    }
-    if (!player.hasPermission("vibesindev.use")) {
-      return CommandUtils.deny(player);
-    }
-    if (sub.equals("party")) {
-      partyHandler.handle(player, args);
+    Player player = CommandUtils.requirePlayer(sender);
+    if (player == null || !CommandUtils.requirePerm(player, "vibesindev.use")) {
       return true;
     }
 
     switch (sub) {
-      case "play" -> playbackHandler.handlePlay(player, args);
-      case "nowplaying" -> playbackHandler.handleNowPlaying(player);
-      case "queue" -> queuePlaylistHandler.handleQueue(player, args);
-      case "skip" -> playbackHandler.handleSkip(player);
-      case "seek" -> playbackHandler.handleSeek(player, args);
-      case "previous" -> playbackHandler.handlePrevious(player);
-      case "shuffle" -> playbackHandler.handleShuffle(player);
-      case "repeat" -> playbackHandler.handleRepeat(player, args);
-      case "pause" -> playbackHandler.handlePause(player);
-      case "resume" -> playbackHandler.handleResume(player);
-      case "stop" -> playbackHandler.handleStop(player);
-      case "volume", "vol" -> playbackHandler.handleVolume(player, args);
+      case "party" -> partyHandler.handle(player, args);
+      case "play" -> playbackHandler.play(player, args);
+      case "nowplaying" -> playbackHandler.nowPlaying(player);
+      case "queue" -> queuePlaylistHandler.queue(player, args);
+      case "skip" -> playbackHandler.skip(player);
+      case "seek" -> playbackHandler.seek(player, args);
+      case "previous" -> playbackHandler.previous(player);
+      case "shuffle" -> playbackHandler.shuffle(player);
+      case "repeat" -> playbackHandler.repeat(player, args);
+      case "pause" -> playbackHandler.pause(player);
+      case "resume" -> playbackHandler.resume(player);
+      case "stop" -> playbackHandler.stop(player);
+      case "volume", "vol" -> playbackHandler.volume(player, args);
       case "history" -> {
         if (!CommandUtils.has(player, "vibesindev.play")
             && !CommandUtils.has(player, "vibesindev.queue")) {
@@ -104,77 +100,51 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
         }
         plugin.historyMenu().open(player);
       }
-      case "playlist", "playlists" -> queuePlaylistHandler.handlePlaylist(player, args);
-      case "status", "diagnostics", "metrics" -> adminHandler.statusCmd(player);
-      case "why" -> playbackHandler.handleWhy(player);
-      case "debug" -> adminHandler.debugCmd(player, args);
+      case "playlist", "playlists" -> queuePlaylistHandler.playlist(player, args);
+      case "status", "diagnostics", "metrics" -> adminHandler.status(player);
+      case "why" -> playbackHandler.why(player);
+      case "debug" -> adminHandler.debug(player, args);
       default -> help(player);
     }
-
     return true;
   }
 
   private void help(CommandSender sender) {
-    sender.sendMessage(ChatColor.AQUA + "VibesInDev Music");
-
-    sender.sendMessage(ChatColor.GRAY + "/music" + ChatColor.WHITE + " - Open music menu");
-
-    sender.sendMessage(
-        ChatColor.GRAY
-            + "/music volume <0-100>"
-            + ChatColor.WHITE
-            + " - Set and save listening volume");
-
-    sender.sendMessage(
-        ChatColor.GRAY
-            + "/music playlist [save|play|list|delete]"
-            + ChatColor.WHITE
-            + " - Manage custom playlists and open GUI");
-
-    sender.sendMessage(ChatColor.GRAY + "/music play <song name or URL>");
-
-    sender.sendMessage(ChatColor.GRAY + "/music nowplaying");
-
-    sender.sendMessage(ChatColor.GRAY + "/music queue");
-
-    sender.sendMessage(ChatColor.GRAY + "/music history");
-
-    sender.sendMessage(ChatColor.GRAY + "/music previous");
-
-    sender.sendMessage(ChatColor.GRAY + "/music skip");
-
-    sender.sendMessage(ChatColor.GRAY + "/music seek <time>");
-
-    sender.sendMessage(ChatColor.GRAY + "/music pause");
-
-    sender.sendMessage(ChatColor.GRAY + "/music resume");
-
-    sender.sendMessage(ChatColor.GRAY + "/music stop");
-
-    sender.sendMessage(ChatColor.GRAY + "/music shuffle");
-
-    sender.sendMessage(ChatColor.GRAY + "/music repeat <off|track|queue>");
-
-    sender.sendMessage(ChatColor.GRAY + "/music autoplay [on|off]");
-
-    sender.sendMessage(ChatColor.GRAY + "/music like");
-
-    sender.sendMessage(ChatColor.GRAY + "/music dislike");
-
-    sender.sendMessage(ChatColor.GRAY + "/music why");
-
-    sender.sendMessage(
-        ChatColor.GRAY + "/music party" + ChatColor.WHITE + " - Music party commands");
-
-    sender.sendMessage(ChatColor.GRAY + "/music spotify login");
+    List.of(
+            ChatColor.AQUA + "VibesInDev Music",
+            ChatColor.GRAY + "/music" + ChatColor.WHITE + " - Open music menu",
+            ChatColor.GRAY
+                + "/music volume <0-100>"
+                + ChatColor.WHITE
+                + " - Set and save listening volume",
+            ChatColor.GRAY
+                + "/music playlist [save|play|list|delete]"
+                + ChatColor.WHITE
+                + " - Manage custom playlists and open GUI",
+            ChatColor.GRAY + "/music play <song name or URL>",
+            ChatColor.GRAY + "/music nowplaying",
+            ChatColor.GRAY + "/music queue",
+            ChatColor.GRAY + "/music history",
+            ChatColor.GRAY + "/music previous",
+            ChatColor.GRAY + "/music skip",
+            ChatColor.GRAY + "/music seek <time>",
+            ChatColor.GRAY + "/music pause",
+            ChatColor.GRAY + "/music resume",
+            ChatColor.GRAY + "/music stop",
+            ChatColor.GRAY + "/music shuffle",
+            ChatColor.GRAY + "/music repeat <off|track|queue>",
+            ChatColor.GRAY + "/music autoplay [on|off]",
+            ChatColor.GRAY + "/music like",
+            ChatColor.GRAY + "/music dislike",
+            ChatColor.GRAY + "/music why",
+            ChatColor.GRAY + "/music party" + ChatColor.WHITE + " - Music party commands",
+            ChatColor.GRAY + "/music spotify login")
+        .forEach(sender::sendMessage);
   }
-
-
 
   @Override
   public List<String> onTabComplete(
       CommandSender sender, Command command, String alias, String[] args) {
-    
     if (args.length == 1) {
       List<String> subcommands =
           new ArrayList<>(
@@ -206,169 +176,98 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
       return CommandUtils.fuzzyComplete(subcommands, args[0]);
     }
 
-    if ((args[0].equalsIgnoreCase("playlist") || args[0].equalsIgnoreCase("playlists"))
-        && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("save", "play", "load", "list", "delete"), args[1]);
+    String sub = args[0].toLowerCase(Locale.ROOT);
+    if (args.length == 2) {
+      return switch (sub) {
+        case "playlist", "playlists" ->
+            CommandUtils.fuzzyComplete(
+                List.of("save", "play", "load", "list", "delete"), args[1]);
+        case "volume", "vol" ->
+            CommandUtils.fuzzyComplete(List.of("0", "25", "50", "75", "100"), args[1]);
+        case "spotify" ->
+            CommandUtils.fuzzyComplete(
+                List.of("login", "book", "code", "sync", "status", "logout"), args[1]);
+        case "rec" ->
+            CommandUtils.has(sender, "vibesindev.admin")
+                ? CommandUtils.fuzzyComplete(List.of("stats"), args[1])
+                : List.of();
+        case "recstats" ->
+            CommandUtils.has(sender, "vibesindev.admin")
+                ? CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[1])
+                : List.of();
+        case "autoplay" -> CommandUtils.fuzzyComplete(List.of("on", "off"), args[1]);
+        case "queue" -> CommandUtils.fuzzyComplete(List.of("add", "remove", "move", "clear"), args[1]);
+        case "repeat" -> CommandUtils.fuzzyComplete(List.of("off", "track", "queue"), args[1]);
+        case "party" ->
+            CommandUtils.fuzzyComplete(
+                List.of(
+                    "create",
+                    "invite",
+                    "accept",
+                    "leave",
+                    "disband",
+                    "members",
+                    "info",
+                    "kick",
+                    "transfer",
+                    "play",
+                    "pause",
+                    "resume",
+                    "skip",
+                    "seek",
+                    "stop",
+                    "queue",
+                    "shuffle",
+                    "repeat",
+                    "autoplay"),
+                args[1]);
+        default -> List.of();
+      };
     }
 
-    if ((args[0].equalsIgnoreCase("playlist") || args[0].equalsIgnoreCase("playlists"))
-        && args.length == 3) {
-      if (args[1].equalsIgnoreCase("play")
-          || args[1].equalsIgnoreCase("load")
-          || args[1].equalsIgnoreCase("delete")) {
-        if (sender instanceof Player p) {
-          return CommandUtils.fuzzyComplete(plugin.playlists().getPlaylistNames(p.getUniqueId()), args[2]);
-        }
-      }
-    }
-
-    if ((args[0].equalsIgnoreCase("volume") || args[0].equalsIgnoreCase("vol"))
-        && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("0", "25", "50", "75", "100"), args[1]);
-    }
-
-    /*
-     * /music spotify <command>
-     */
-    if (args[0].equalsIgnoreCase("spotify") && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("login", "book", "code", "sync", "status", "logout"), args[1]);
-    }
-
-    if (args[0].equalsIgnoreCase("rec") && args.length == 2) {
-      if (!CommandUtils.has(sender, "vibesindev.admin")) {
-        return List.of();
-      }
-      return CommandUtils.fuzzyComplete(List.of("stats"), args[1]);
-    }
-
-    if (args[0].equalsIgnoreCase("rec") && args.length == 3 && args[1].equalsIgnoreCase("stats")) {
-      if (!CommandUtils.has(sender, "vibesindev.admin")) {
-        return List.of();
-      }
-      return CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[2]);
-    }
-
-    if (args[0].equalsIgnoreCase("recstats") && args.length == 2) {
-      if (!CommandUtils.has(sender, "vibesindev.admin")) {
-        return List.of();
-      }
-      return CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[1]);
-    }
-
-    /*
-     * /music autoplay <on|off>
-     */
-    if (args[0].equalsIgnoreCase("autoplay") && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("on", "off"), args[1]);
-    }
-
-    /*
-     * /music queue <command>
-     */
-    if (args[0].equalsIgnoreCase("queue") && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("add", "remove", "move", "clear"), args[1]);
-    }
-
-    /*
-     * /music repeat <mode>
-     */
-    if (args[0].equalsIgnoreCase("repeat") && args.length == 2) {
-      return CommandUtils.fuzzyComplete(List.of("off", "track", "queue"), args[1]);
-    }
-
-    /*
-     * /music party <command>
-     */
-    if (args[0].equalsIgnoreCase("party") && args.length == 2) {
-      return CommandUtils.fuzzyComplete(
-          List.of(
-              "create",
-              "invite",
-              "accept",
-              "leave",
-              "disband",
-              "members",
-              "info",
-              "kick",
-              "transfer",
-              "play",
-              "pause",
-              "resume",
-              "skip",
-              "seek",
-              "stop",
-              "queue",
-              "shuffle",
-              "repeat",
-              "autoplay"),
-          args[1]);
-    }
-
-    /*
-     * /music party autoplay <on|off>
-     */
-    if (args[0].equalsIgnoreCase("party")
-        && args.length == 3
-        && args[1].equalsIgnoreCase("autoplay")) {
-      return CommandUtils.fuzzyComplete(List.of("on", "off"), args[2]);
-    }
-
-    /*
-     * /music party invite <player>
-     */
-    if (args[0].equalsIgnoreCase("party")
-        && args[1].equalsIgnoreCase("invite")
-        && args.length == 3) {
-      List<String> playerNames = new ArrayList<>();
-      for (Player p : Bukkit.getOnlinePlayers()) {
-        if (p != null) {
-          playerNames.add(p.getName());
-        }
-      }
-      playerNames.sort(String.CASE_INSENSITIVE_ORDER);
-      return CommandUtils.fuzzyComplete(playerNames, args[2]);
-    }
-
-    /*
-     * /music party kick <player>
-     * /music party transfer <player>
-     */
-    if (args[0].equalsIgnoreCase("party")
-        && args.length == 3
-        && (args[1].equalsIgnoreCase("kick") || args[1].equalsIgnoreCase("transfer"))) {
-      if (!(sender instanceof Player player)) {
-        return List.of();
-      }
-
-      MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
-
-      if (party == null) {
-        return List.of();
-      }
-
-      String query = args[2] == null ? "" : args[2].trim().toLowerCase();
-
-      return party.getMembers().stream()
-          .filter(member -> !member.equals(party.getOwner()))
-          .map(Bukkit::getPlayer)
-          .filter(java.util.Objects::nonNull)
-          .map(Player::getName)
-          .filter(name -> query.isBlank() || name.toLowerCase().contains(query))
-          .sorted(String.CASE_INSENSITIVE_ORDER)
-          .toList();
-    }
-
-    /*
-     * /music party repeat <mode>
-     */
-    if (args[0].equalsIgnoreCase("party")
-        && args[1].equalsIgnoreCase("repeat")
-        && args.length == 3) {
-      return CommandUtils.fuzzyComplete(List.of("off", "one", "all"), args[2]);
+    if (args.length == 3) {
+      String arg1 = args[1].toLowerCase(Locale.ROOT);
+      return switch (sub) {
+        case "playlist", "playlists" ->
+            (sender instanceof Player p
+                    && (arg1.equals("play") || arg1.equals("load") || arg1.equals("delete")))
+                ? CommandUtils.fuzzyComplete(
+                    plugin.playlists().getPlaylistNames(p.getUniqueId()), args[2])
+                : List.of();
+        case "rec" ->
+            (arg1.equals("stats") && CommandUtils.has(sender, "vibesindev.admin"))
+                ? CommandUtils.fuzzyComplete(List.of("1", "7", "14", "30"), args[2])
+                : List.of();
+        case "party" ->
+            switch (arg1) {
+              case "autoplay" -> CommandUtils.fuzzyComplete(List.of("on", "off"), args[2]);
+              case "repeat" -> CommandUtils.fuzzyComplete(List.of("off", "one", "all"), args[2]);
+              case "invite" ->
+                  CommandUtils.fuzzyComplete(
+                      Bukkit.getOnlinePlayers().stream()
+                          .filter(Objects::nonNull)
+                          .map(Player::getName)
+                          .toList(),
+                      args[2]);
+              case "kick", "transfer" -> {
+                if (!(sender instanceof Player player)) yield List.of();
+                MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+                if (party == null) yield List.of();
+                yield CommandUtils.fuzzyComplete(
+                    party.getMembers().stream()
+                        .filter(m -> !m.equals(party.getOwner()))
+                        .map(Bukkit::getPlayer)
+                        .filter(Objects::nonNull)
+                        .map(Player::getName)
+                        .toList(),
+                    args[2]);
+              }
+              default -> List.of();
+            };
+        default -> List.of();
+      };
     }
 
     return List.of();
   }
-
-
 }

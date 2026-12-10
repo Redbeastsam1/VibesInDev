@@ -6,9 +6,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -42,15 +40,9 @@ public final class SessionContext {
   public synchronized void recordCompletedTrack(
       Track track, List<String> genres, int releaseYear, String language) {
     if (track == null) return;
-    List<String> cleanGenres = new ArrayList<>();
-    if (genres != null) {
-      for (String g : genres) {
-        if (g != null && !g.isBlank()) {
-          cleanGenres.add(g.toLowerCase(Locale.ROOT).trim());
-        }
-      }
-    }
-    completedTracks.addFirst(new CompletedTrack(track, cleanGenres, releaseYear, language));
+    completedTracks.addFirst(
+        new CompletedTrack(
+            track, PlayerTasteProfile.cleanGenreList(genres), releaseYear, language));
     while (completedTracks.size() > 8) {
       completedTracks.removeLast();
     }
@@ -94,37 +86,12 @@ public final class SessionContext {
     return Collections.unmodifiableMap(new HashMap<>(genreCentroid));
   }
 
-  public synchronized List<CompletedTrack> getCompletedTracks() {
-    return new ArrayList<>(completedTracks);
-  }
-
   /**
    * Computes cosine similarity between candidate genres and the session centroid unit vector.
    * Returns -1.0 if candidate has no genres or session centroid is empty (missing feature).
    */
   public synchronized double cosineSimilarity(List<String> candidateGenres) {
-    if (candidateGenres == null || candidateGenres.isEmpty() || genreCentroid.isEmpty()) {
-      return -1.0;
-    }
-    Set<String> clean = new HashSet<>();
-    for (String g : candidateGenres) {
-      if (g != null && !g.isBlank()) {
-        clean.add(g.toLowerCase(Locale.ROOT).trim());
-      }
-    }
-    if (clean.isEmpty()) return -1.0;
-
-    double dot = 0.0;
-    for (String g : clean) {
-      Double c = genreCentroid.get(g);
-      if (c != null) {
-        dot += c;
-      }
-    }
-    if (dot <= 0.0) return 0.0;
-
-    double candNorm = Math.sqrt(clean.size());
-    return Math.max(0.0, Math.min(1.0, dot / candNorm));
+    return PlayerTasteProfile.genreCosineSimilarity(candidateGenres, genreCentroid, true);
   }
 
   /**
@@ -205,7 +172,7 @@ public final class SessionContext {
     availableWeight += 0.15;
 
     // 4. Era proximity (weight 0.10)
-    int seedYear = getSeedOrSessionAverageYear(seed);
+    int seedYear = getSeedOrSessionAverageYear();
     if (candidateYear > 1900 && seedYear > 1900) {
       int diff = Math.abs(candidateYear - seedYear);
       double eraScore = Math.max(0.0, 1.0 - (diff / 20.0));
@@ -220,7 +187,7 @@ public final class SessionContext {
     return Math.max(0.0, Math.min(1.0, weightedSum / availableWeight));
   }
 
-  private int getSeedOrSessionAverageYear(Track seed) {
+  private int getSeedOrSessionAverageYear() {
     for (CompletedTrack ct : completedTracks) {
       if (ct.releaseYear() > 1900) {
         return ct.releaseYear();

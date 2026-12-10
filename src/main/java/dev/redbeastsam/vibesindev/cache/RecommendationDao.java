@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,11 +20,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.logging.Logger;
 
 /**
@@ -49,62 +43,61 @@ public final class RecommendationDao {
 
   private final SqliteConnectionPool pool;
   private final Logger logger;
-  private final Set<CompletableFuture<?>> pendingAsyncTasks = ConcurrentHashMap.newKeySet();
+  private final AsyncTaskTracker asyncTasks;
 
   public RecommendationDao(SqliteConnectionPool pool, Logger logger) {
     this.pool = Objects.requireNonNull(pool, "pool");
     this.logger = logger;
-  }
-
-  private void trackAsyncTask(Runnable task) {
-    if (pool.isClosed()) {
-      return;
-    }
-    CompletableFuture<Void> future =
-        CompletableFuture.runAsync(
-            () -> {
-              if (pool.isClosed()) {
-                return;
-              }
-              task.run();
-            });
-    pendingAsyncTasks.add(future);
-    future.whenComplete((ignored, error) -> pendingAsyncTasks.remove(future));
+    this.asyncTasks = new AsyncTaskTracker(pool::isClosed);
   }
 
   void awaitPendingTasks(long timeoutMs) {
-    if (pendingAsyncTasks.isEmpty() || timeoutMs <= 0) {
-      return;
-    }
-    CompletableFuture<?>[] snapshot = pendingAsyncTasks.toArray(new CompletableFuture<?>[0]);
-    if (snapshot.length == 0) {
-      return;
-    }
-    try {
-      CompletableFuture.allOf(snapshot).get(timeoutMs, TimeUnit.MILLISECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    } catch (ExecutionException | TimeoutException ignored) {
-    }
+    asyncTasks.await(timeoutMs);
   }
 
   private void logWarning(String message) {
-    if (logger != null) {
-      logger.warning(message);
-    }
+    SqliteConnectionPool.logWarning(logger, message);
   }
 
-  private static Track readTrack(ResultSet rs) throws SQLException {
-    return new Track(
-        rs.getString("id"),
-        rs.getString("title"),
-        rs.getString("artist"),
-        rs.getLong("duration"),
-        rs.getString("source"));
+  private static String normalizeArtist(String artist) {
+    return artist.toLowerCase(Locale.ROOT).trim();
   }
 
   private static boolean isKnownArtist(String artist) {
     return artist != null && !artist.isBlank() && !artist.equalsIgnoreCase("unknown");
+  }
+
+  private static void setNullableDouble(PreparedStatement ps, int index, Double value)
+      throws SQLException {
+    if (value != null) {
+      ps.setDouble(index, value);
+    } else {
+      ps.setNull(index, Types.REAL);
+    }
+  }
+
+  private static Double getNullableDouble(ResultSet rs, String column) throws SQLException {
+    return rs.getObject(column) != null ? rs.getDouble(column) : null;
+  }
+
+  private static String getStringQuietly(ResultSet rs, String column) {
+    try {
+      return rs.getString(column);
+    } catch (SQLException ignored) {
+      return null;
+    }
+  }
+
+  private static <K, V> Map<K, V> fromJsonMap(String json, Type type) {
+    if (json == null || json.isBlank()) {
+      return Collections.emptyMap();
+    }
+    Map<K, V> parsed = GSON.fromJson(json, type);
+    return parsed != null ? parsed : Collections.emptyMap();
+  }
+
+  private static String nonNull(String value, String fallback) {
+    return value != null ? value : fallback;
   }
 
   private static void bindArtistRelation(
@@ -116,11 +109,11 @@ public final class RecommendationDao {
       String source,
       long fetchedAt)
       throws SQLException {
-    ps.setString(1, aNorm.toLowerCase(Locale.ROOT).trim());
-    ps.setString(2, bNorm.toLowerCase(Locale.ROOT).trim());
-    ps.setString(3, kind != null ? kind : "similar");
+    ps.setString(1, normalizeArtist(aNorm));
+    ps.setString(2, normalizeArtist(bNorm));
+    ps.setString(3, nonNull(kind, "similar"));
     ps.setDouble(4, Math.max(0.0, Math.min(1.0, weight)));
-    ps.setString(5, source != null ? source : "UNKNOWN");
+    ps.setString(5, nonNull(source, "UNKNOWN"));
     ps.setLong(6, fetchedAt);
   }
 
@@ -130,7 +123,6 @@ public final class RecommendationDao {
 
   /** Returns the player's most listened artists with play counts from SQLite history. */
   public Map<String, Integer> getTopArtistsForPlayer(UUID playerUuid, int limit) {
-    Map<String, Integer> result = new LinkedHashMap<>();
     String sql =
         "SELECT t.artist, COUNT(*) as play_count "
             + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
@@ -138,83 +130,73 @@ public final class RecommendationDao {
             + "GROUP BY t.artist "
             + "ORDER BY play_count DESC "
             + "LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String artist = rs.getString("artist");
-          if (isKnownArtist(artist)) {
-            result.put(artist, rs.getInt("play_count"));
+    return pool.query(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setInt(2, limit);
+        },
+        rs -> {
+          Map<String, Integer> result = new LinkedHashMap<>();
+          while (rs.next()) {
+            String artist = rs.getString("artist");
+            if (isKnownArtist(artist)) {
+              result.put(artist, rs.getInt("play_count"));
+            }
           }
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error querying top artists: " + e.getMessage());
-    }
-    return result;
+          return result;
+        },
+        new LinkedHashMap<>(),
+        logger,
+        "[VibesInDev] Error querying top artists");
   }
 
   /** Collaborative filtering query: "Players who played Artist X also played Artist Y". */
   public List<String> getCoPlayedArtists(String seedArtist, int limit) {
-    List<String> result = new ArrayList<>();
-    if (seedArtist == null || seedArtist.isBlank()) return result;
-
+    if (seedArtist == null || seedArtist.isBlank()) return new ArrayList<>();
     String sql =
         "SELECT t2.artist, COUNT(*) as coplay_count FROM player_history ph1 JOIN player_history ph2"
             + " ON ph1.player_uuid = ph2.player_uuid JOIN tracks t1 ON ph1.track_id = t1.id JOIN"
             + " tracks t2 ON ph2.track_id = t2.id WHERE LOWER(TRIM(t1.artist)) = LOWER(TRIM(?)) AND"
             + " LOWER(TRIM(t2.artist)) != LOWER(TRIM(?)) GROUP BY t2.artist ORDER BY coplay_count"
             + " DESC LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, seedArtist);
-      ps.setString(2, seedArtist);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, seedArtist);
+          ps.setString(2, seedArtist);
+          ps.setInt(3, limit);
+        },
+        rs -> {
           String artist = rs.getString("artist");
-          if (isKnownArtist(artist)) {
-            result.add(artist);
-          }
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error querying co-played artists: " + e.getMessage());
-    }
-    return result;
+          return isKnownArtist(artist) ? artist : null;
+        },
+        logger,
+        "[VibesInDev] Error querying co-played artists");
   }
 
   /** Surfaces cached tracks by a given artist. */
   public List<Track> getTracksByArtist(String artist, int limit) {
-    List<Track> result = new ArrayList<>();
-    if (artist == null || artist.isBlank()) return result;
-
+    if (artist == null || artist.isBlank()) return new ArrayList<>();
     String sql =
         "SELECT id, title, artist, duration, source "
             + "FROM tracks "
             + "WHERE LOWER(TRIM(artist)) = LOWER(TRIM(?)) "
             + "ORDER BY last_used DESC "
             + "LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artist);
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          result.add(readTrack(rs));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error querying tracks by artist: " + e.getMessage());
-    }
-    return result;
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, artist);
+          ps.setInt(2, limit);
+        },
+        SqliteConnectionPool::readTrack,
+        logger,
+        "[VibesInDev] Error querying tracks by artist");
   }
 
   /** Surfaces the most popular tracks across the entire server. */
   public List<Track> getTrendingTracks(int limit) {
-    List<Track> result = new ArrayList<>();
     String sql =
         "SELECT t.id, t.title, t.artist, t.duration, t.source, COUNT(ph.row_id) as total_plays "
             + "FROM tracks t "
@@ -222,18 +204,12 @@ public final class RecommendationDao {
             + "GROUP BY t.id "
             + "ORDER BY total_plays DESC, t.last_used DESC "
             + "LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          result.add(readTrack(rs));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error querying trending tracks: " + e.getMessage());
-    }
-    return result;
+    return pool.queryList(
+        sql,
+        ps -> ps.setInt(1, limit),
+        SqliteConnectionPool::readTrack,
+        logger,
+        "[VibesInDev] Error querying trending tracks");
   }
 
   // =======================================================
@@ -253,22 +229,18 @@ public final class RecommendationDao {
             + "bpm = excluded.bpm, "
             + "energy = excluded.energy, "
             + "computed_at = excluded.computed_at;";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, trackId);
-      if (loudness != null) ps.setDouble(2, loudness);
-      else ps.setNull(2, Types.REAL);
-      if (dynamicRange != null) ps.setDouble(3, dynamicRange);
-      else ps.setNull(3, Types.REAL);
-      if (bpm != null) ps.setDouble(4, bpm);
-      else ps.setNull(4, Types.REAL);
-      if (energy != null) ps.setDouble(5, energy);
-      else ps.setNull(5, Types.REAL);
-      ps.setLong(6, now);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error saving track features: " + e.getMessage());
-    }
+    pool.update(
+        sql,
+        ps -> {
+          ps.setString(1, trackId);
+          setNullableDouble(ps, 2, loudness);
+          setNullableDouble(ps, 3, dynamicRange);
+          setNullableDouble(ps, 4, bpm);
+          setNullableDouble(ps, 5, energy);
+          ps.setLong(6, now);
+        },
+        logger,
+        "[VibesInDev] Error saving track features");
   }
 
   public TrackCache.TrackFeatures getTrackFeatures(String trackId) {
@@ -276,24 +248,21 @@ public final class RecommendationDao {
     String sql =
         "SELECT loudness, dynamic_range, bpm, energy, computed_at FROM track_features WHERE"
             + " track_id = ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, trackId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          Double loudness = rs.getObject("loudness") != null ? rs.getDouble("loudness") : null;
-          Double dynamicRange =
-              rs.getObject("dynamic_range") != null ? rs.getDouble("dynamic_range") : null;
-          Double bpm = rs.getObject("bpm") != null ? rs.getDouble("bpm") : null;
-          Double energy = rs.getObject("energy") != null ? rs.getDouble("energy") : null;
-          long computedAt = rs.getLong("computed_at");
-          return new TrackCache.TrackFeatures(loudness, dynamicRange, bpm, energy, computedAt);
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error querying track features: " + e.getMessage());
-    }
-    return null;
+    return pool.query(
+        sql,
+        ps -> ps.setString(1, trackId),
+        rs ->
+            rs.next()
+                ? new TrackCache.TrackFeatures(
+                    getNullableDouble(rs, "loudness"),
+                    getNullableDouble(rs, "dynamic_range"),
+                    getNullableDouble(rs, "bpm"),
+                    getNullableDouble(rs, "energy"),
+                    rs.getLong("computed_at"))
+                : null,
+        null,
+        logger,
+        "[VibesInDev] Error querying track features");
   }
 
   // =======================================================
@@ -320,73 +289,21 @@ public final class RecommendationDao {
             + " excluded.lineage_json, last_sync = excluded.last_sync, genre_mass_json ="
             + " excluded.genre_mass_json, affinity_ts_json = excluded.affinity_ts_json,"
             + " explore_ratio = excluded.explore_ratio;";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setString(2, affinitiesJson != null ? affinitiesJson : "{}");
-      ps.setString(3, genresJson != null ? genresJson : "{}");
-      ps.setString(4, dislikesJson != null ? dislikesJson : "{}");
-      ps.setString(5, lineageJson != null ? lineageJson : "{}");
-      ps.setLong(6, lastSync);
-      ps.setString(7, genreMassJson != null ? genreMassJson : "{}");
-      ps.setString(8, affinityTsJson != null ? affinityTsJson : "{}");
-      ps.setDouble(9, exploreRatio);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error saving player taste profile to SQLite: " + e.getMessage());
-    }
-  }
-
-  public void saveTasteProfile(
-      UUID playerUuid,
-      String affinitiesJson,
-      String genresJson,
-      String dislikesJson,
-      String lineageJson,
-      long lastSync,
-      String genreMassJson,
-      String affinityTsJson) {
-    saveTasteProfile(
-        playerUuid,
-        affinitiesJson,
-        genresJson,
-        dislikesJson,
-        lineageJson,
-        lastSync,
-        genreMassJson,
-        affinityTsJson,
-        0.20);
-  }
-
-  public void saveTasteProfile(
-      UUID playerUuid,
-      String affinitiesJson,
-      String genresJson,
-      String dislikesJson,
-      String lineageJson,
-      long lastSync,
-      String genreMassJson) {
-    saveTasteProfile(
-        playerUuid,
-        affinitiesJson,
-        genresJson,
-        dislikesJson,
-        lineageJson,
-        lastSync,
-        genreMassJson,
-        "{}");
-  }
-
-  @Deprecated
-  public void saveTasteProfile(
-      UUID playerUuid,
-      String affinitiesJson,
-      String genresJson,
-      String dislikesJson,
-      String lineageJson,
-      long lastSync) {
-    saveTasteProfile(
-        playerUuid, affinitiesJson, genresJson, dislikesJson, lineageJson, lastSync, "{}", "{}");
+    pool.update(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setString(2, nonNull(affinitiesJson, "{}"));
+          ps.setString(3, nonNull(genresJson, "{}"));
+          ps.setString(4, nonNull(dislikesJson, "{}"));
+          ps.setString(5, nonNull(lineageJson, "{}"));
+          ps.setLong(6, lastSync);
+          ps.setString(7, nonNull(genreMassJson, "{}"));
+          ps.setString(8, nonNull(affinityTsJson, "{}"));
+          ps.setDouble(9, exploreRatio);
+        },
+        logger,
+        "[VibesInDev] Error saving player taste profile to SQLite");
   }
 
   public TrackCache.TasteProfileSnapshot loadTasteProfile(UUID playerUuid) {
@@ -395,26 +312,15 @@ public final class RecommendationDao {
         "SELECT affinities_json, genres_json, dislikes_json, lineage_json, last_sync,"
             + " genre_mass_json, affinity_ts_json, explore_ratio FROM player_taste_profiles WHERE"
             + " player_uuid = ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          String affJson = rs.getString("affinities_json");
-          String genJson = rs.getString("genres_json");
-          String disJson = rs.getString("dislikes_json");
-          String linJson = rs.getString("lineage_json");
-          long lastSync = rs.getLong("last_sync");
-          String massJson = null;
-          try {
-            massJson = rs.getString("genre_mass_json");
-          } catch (SQLException ignored) {
+    return pool.query(
+        sql,
+        ps -> ps.setString(1, playerUuid.toString()),
+        rs -> {
+          if (!rs.next()) {
+            return null;
           }
-          String tsJson = null;
-          try {
-            tsJson = rs.getString("affinity_ts_json");
-          } catch (SQLException ignored) {
-          }
+          String massJson = getStringQuietly(rs, "genre_mass_json");
+          String tsJson = getStringQuietly(rs, "affinity_ts_json");
 
           double exploreRatio = 0.20;
           try {
@@ -425,30 +331,8 @@ public final class RecommendationDao {
           } catch (SQLException ignored) {
           }
 
-          Map<String, Double> affinities =
-              affJson != null && !affJson.isBlank()
-                  ? GSON.fromJson(affJson, MAP_DOUBLE_TYPE)
-                  : Collections.emptyMap();
-          Map<String, Double> genres =
-              genJson != null && !genJson.isBlank()
-                  ? GSON.fromJson(genJson, MAP_DOUBLE_TYPE)
-                  : Collections.emptyMap();
-          Map<String, Long> dislikes =
-              disJson != null && !disJson.isBlank()
-                  ? GSON.fromJson(disJson, MAP_LONG_TYPE)
-                  : Collections.emptyMap();
-          Map<String, Set<String>> lineage =
-              linJson != null && !linJson.isBlank()
-                  ? GSON.fromJson(linJson, MAP_SET_TYPE)
-                  : Collections.emptyMap();
-          Map<String, Long> affinityTimestamps =
-              tsJson != null && !tsJson.isBlank()
-                  ? GSON.fromJson(tsJson, MAP_LONG_TYPE)
-                  : Collections.emptyMap();
-
           Map<String, Double> playMass = null;
           Map<String, Double> spotifyMass = null;
-
           if (massJson != null && !massJson.isBlank() && !massJson.equals("{}")) {
             try {
               Map<String, Map<String, Double>> parsedMasses =
@@ -466,56 +350,45 @@ public final class RecommendationDao {
           }
 
           return new TrackCache.TasteProfileSnapshot(
-              affinities != null ? affinities : Collections.emptyMap(),
-              genres != null ? genres : Collections.emptyMap(),
-              dislikes != null ? dislikes : Collections.emptyMap(),
-              lineage != null ? lineage : Collections.emptyMap(),
-              lastSync,
+              fromJsonMap(rs.getString("affinities_json"), MAP_DOUBLE_TYPE),
+              fromJsonMap(rs.getString("genres_json"), MAP_DOUBLE_TYPE),
+              fromJsonMap(rs.getString("dislikes_json"), MAP_LONG_TYPE),
+              fromJsonMap(rs.getString("lineage_json"), MAP_SET_TYPE),
+              rs.getLong("last_sync"),
               playMass,
               spotifyMass,
-              affinityTimestamps != null ? affinityTimestamps : Collections.emptyMap(),
+              fromJsonMap(tsJson, MAP_LONG_TYPE),
               exploreRatio);
-        }
-      }
-    } catch (Exception e) {
-      logWarning("[VibesInDev] Error loading player taste profile from SQLite: " + e.getMessage());
-    }
-    return null;
+        },
+        null,
+        logger,
+        "[VibesInDev] Error loading player taste profile from SQLite");
   }
 
   public List<PlayerTasteProfile.FatigueEntry> getRecentFatigueHistory(
       UUID playerUuid, int limit, long maxAgeMs) {
-    List<PlayerTasteProfile.FatigueEntry> list = new ArrayList<>();
-    if (playerUuid == null) return list;
+    if (playerUuid == null) return new ArrayList<>();
     long cutoff = System.currentTimeMillis() - maxAgeMs;
     String sql =
         "SELECT ph.track_id, COALESCE(t.artist, 'unknown') AS artist, COALESCE(t.title, '') AS"
             + " title, ph.played_at FROM player_history ph LEFT JOIN tracks t ON ph.track_id ="
             + " t.id WHERE ph.player_uuid = ? AND ph.played_at > ? ORDER BY ph.played_at ASC"
             + " LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setLong(2, cutoff);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String trackId = rs.getString("track_id");
-          String artist = rs.getString("artist");
-          String title = rs.getString("title");
-          long playedAt = rs.getLong("played_at");
-          list.add(
-              new PlayerTasteProfile.FatigueEntry(
-                  trackId != null ? trackId : "",
-                  artist != null ? artist : "unknown",
-                  title != null ? title : "",
-                  playedAt));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error loading fatigue history: " + e.getMessage());
-    }
-    return list;
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setLong(2, cutoff);
+          ps.setInt(3, limit);
+        },
+        rs ->
+            new PlayerTasteProfile.FatigueEntry(
+                nonNull(rs.getString("track_id"), ""),
+                nonNull(rs.getString("artist"), "unknown"),
+                nonNull(rs.getString("title"), ""),
+                rs.getLong("played_at")),
+        logger,
+        "[VibesInDev] Error loading fatigue history");
   }
 
   // =======================================================
@@ -525,26 +398,26 @@ public final class RecommendationDao {
   public TrackCache.CachedArtistGenres getCachedArtistGenres(String artistNorm) {
     if (artistNorm == null || artistNorm.isBlank()) return null;
     String sql = "SELECT genres_json, source, fetched_at FROM artist_genres WHERE artist_norm = ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
+    return pool.query(
+        sql,
+        ps -> ps.setString(1, normalizeArtist(artistNorm)),
+        rs -> {
+          if (!rs.next()) {
+            return null;
+          }
           String json = rs.getString("genres_json");
-          String src = rs.getString("source");
-          long ts = rs.getLong("fetched_at");
           List<String> list =
               (json != null && !json.isBlank())
                   ? GSON.fromJson(json, LIST_STRING_TYPE)
                   : Collections.emptyList();
           return new TrackCache.CachedArtistGenres(
-              list != null ? list : Collections.emptyList(), src, ts);
-        }
-      }
-    } catch (Exception e) {
-      logWarning("[VibesInDev] Error reading artist_genres: " + e.getMessage());
-    }
-    return null;
+              list != null ? list : Collections.emptyList(),
+              rs.getString("source"),
+              rs.getLong("fetched_at"));
+        },
+        null,
+        logger,
+        "[VibesInDev] Error reading artist_genres");
   }
 
   public void saveArtistGenres(String artistNorm, List<String> genres, String source) {
@@ -553,16 +426,16 @@ public final class RecommendationDao {
         "INSERT INTO artist_genres (artist_norm, genres_json, source, fetched_at) VALUES (?, ?, ?,"
             + " ?) ON CONFLICT(artist_norm) DO UPDATE SET genres_json = excluded.genres_json,"
             + " source = excluded.source, fetched_at = excluded.fetched_at";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      ps.setString(2, GSON.toJson(genres != null ? genres : Collections.emptyList()));
-      ps.setString(3, source != null ? source : "UNKNOWN");
-      ps.setLong(4, System.currentTimeMillis());
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error saving artist_genres: " + e.getMessage());
-    }
+    pool.update(
+        sql,
+        ps -> {
+          ps.setString(1, normalizeArtist(artistNorm));
+          ps.setString(2, GSON.toJson(genres != null ? genres : Collections.emptyList()));
+          ps.setString(3, nonNull(source, "UNKNOWN"));
+          ps.setLong(4, System.currentTimeMillis());
+        },
+        logger,
+        "[VibesInDev] Error saving artist_genres");
   }
 
   // =======================================================
@@ -573,13 +446,11 @@ public final class RecommendationDao {
       String aNorm, String bNorm, String kind, double weight, String source) {
     if (aNorm == null || bNorm == null || aNorm.isBlank() || bNorm.isBlank()) return;
     long now = System.currentTimeMillis();
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(UPSERT_ARTIST_RELATION_SQL)) {
-      bindArtistRelation(ps, aNorm, bNorm, kind, weight, source, now);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error saving artist_relation: " + e.getMessage());
-    }
+    pool.update(
+        UPSERT_ARTIST_RELATION_SQL,
+        ps -> bindArtistRelation(ps, aNorm, bNorm, kind, weight, source, now),
+        logger,
+        "[VibesInDev] Error saving artist_relation");
   }
 
   public void saveArtistRelations(List<TrackCache.ArtistRelation> relations) {
@@ -607,41 +478,36 @@ public final class RecommendationDao {
   public Map<String, Double> getArtistRelations(String artistNorm) {
     if (artistNorm == null || artistNorm.isBlank()) return Collections.emptyMap();
     String sql = "SELECT b_norm, weight FROM artist_relations WHERE a_norm = ?";
-    Map<String, Double> map = new HashMap<>();
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, artistNorm.toLowerCase(Locale.ROOT).trim());
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          map.put(rs.getString("b_norm"), rs.getDouble("weight"));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error reading artist_relations: " + e.getMessage());
-    }
-    return map;
+    return pool.query(
+        sql,
+        ps -> ps.setString(1, normalizeArtist(artistNorm)),
+        rs -> {
+          Map<String, Double> map = new HashMap<>();
+          while (rs.next()) {
+            map.put(rs.getString("b_norm"), rs.getDouble("weight"));
+          }
+          return map;
+        },
+        new HashMap<>(),
+        logger,
+        "[VibesInDev] Error reading artist_relations");
   }
 
   public List<TrackCache.ArtistRelation> getAllArtistRelations() {
     String sql = "SELECT a_norm, b_norm, kind, weight, source, fetched_at FROM artist_relations";
-    List<TrackCache.ArtistRelation> list = new ArrayList<>();
-    try (Connection conn = pool.getConnection();
-        Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery(sql)) {
-      while (rs.next()) {
-        list.add(
+    return pool.queryList(
+        sql,
+        null,
+        rs ->
             new TrackCache.ArtistRelation(
                 rs.getString("a_norm"),
                 rs.getString("b_norm"),
                 rs.getString("kind"),
                 rs.getDouble("weight"),
                 rs.getString("source"),
-                rs.getLong("fetched_at")));
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Error reading all artist_relations: " + e.getMessage());
-    }
-    return list;
+                rs.getLong("fetched_at")),
+        logger,
+        "[VibesInDev] Error reading all artist_relations");
   }
 
   // =======================================================
@@ -668,14 +534,8 @@ public final class RecommendationDao {
       long latencyMs,
       String selectedTrackId,
       List<TrackCache.CandidateTelemetry> candidates) {
-    if (pool.isClosed()) {
-      return;
-    }
-    trackAsyncTask(
+    asyncTasks.submit(
         () -> {
-          if (pool.isClosed()) {
-            return;
-          }
           String insertImpression =
               "INSERT INTO rec_impressions (impression_id, ts, player_uuid, party_uuid,"
                   + " seed_track_id, engine_version, model_version, requested_mode, effective_mode,"
@@ -688,68 +548,50 @@ public final class RecommendationDao {
                   + " heuristic_score, learned_score, selection_probability, selected,"
                   + " features_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-          try (Connection conn = pool.getConnection()) {
-            boolean oldAutoCommit = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-              try (PreparedStatement ps = conn.prepareStatement(insertImpression)) {
-                ps.setString(1, impressionId);
-                ps.setLong(2, ts);
-                ps.setString(3, playerUuid != null ? playerUuid.toString() : "");
-                ps.setString(4, partyUuid != null ? partyUuid.toString() : null);
-                ps.setString(5, seedTrackId);
-                ps.setString(6, engineVersion != null ? engineVersion : "v1");
-                ps.setString(7, modelVersion);
-                ps.setString(8, requestedMode);
-                ps.setString(9, effectiveMode);
-                ps.setDouble(10, modeProbability);
-                ps.setString(11, modeFallbacksJson);
-                ps.setInt(12, relaxationLevel);
-                ps.setInt(13, rawCandidates);
-                ps.setInt(14, eligibleCandidates);
-                ps.setString(15, rejectionCountsJson);
-                ps.setString(16, providerStatusJson);
-                ps.setLong(17, latencyMs);
-                ps.setString(18, selectedTrackId);
-                ps.executeUpdate();
-              }
-
-              if (candidates != null && !candidates.isEmpty()) {
-                try (PreparedStatement ps = conn.prepareStatement(insertCandidate)) {
-                  for (TrackCache.CandidateTelemetry c : candidates) {
+          try {
+            pool.inTransaction(
+                conn -> {
+                  try (PreparedStatement ps = conn.prepareStatement(insertImpression)) {
                     ps.setString(1, impressionId);
-                    ps.setString(2, c.trackId());
-                    ps.setInt(3, c.rank());
-                    ps.setString(4, c.source());
-                    ps.setDouble(5, c.score());
-                    ps.setDouble(6, c.heuristicScore());
-                    if (c.learnedScore() != null) {
-                      ps.setDouble(7, c.learnedScore());
-                    } else {
-                      ps.setNull(7, Types.REAL);
-                    }
-                    ps.setDouble(8, c.selectionProbability());
-                    ps.setInt(9, c.selected() ? 1 : 0);
-                    ps.setString(10, c.featuresJson());
-                    ps.addBatch();
+                    ps.setLong(2, ts);
+                    ps.setString(3, playerUuid != null ? playerUuid.toString() : "");
+                    ps.setString(4, partyUuid != null ? partyUuid.toString() : null);
+                    ps.setString(5, seedTrackId);
+                    ps.setString(6, nonNull(engineVersion, "v1"));
+                    ps.setString(7, modelVersion);
+                    ps.setString(8, requestedMode);
+                    ps.setString(9, effectiveMode);
+                    ps.setDouble(10, modeProbability);
+                    ps.setString(11, modeFallbacksJson);
+                    ps.setInt(12, relaxationLevel);
+                    ps.setInt(13, rawCandidates);
+                    ps.setInt(14, eligibleCandidates);
+                    ps.setString(15, rejectionCountsJson);
+                    ps.setString(16, providerStatusJson);
+                    ps.setLong(17, latencyMs);
+                    ps.setString(18, selectedTrackId);
+                    ps.executeUpdate();
                   }
-                  ps.executeBatch();
-                }
-              }
-              conn.commit();
-            } catch (SQLException e) {
-              try {
-                conn.rollback();
-              } catch (SQLException rollbackEx) {
-                e.addSuppressed(rollbackEx);
-              }
-              throw e;
-            } finally {
-              try {
-                conn.setAutoCommit(oldAutoCommit);
-              } catch (SQLException ignored) {
-              }
-            }
+
+                  if (candidates != null && !candidates.isEmpty()) {
+                    try (PreparedStatement ps = conn.prepareStatement(insertCandidate)) {
+                      for (TrackCache.CandidateTelemetry c : candidates) {
+                        ps.setString(1, impressionId);
+                        ps.setString(2, c.trackId());
+                        ps.setInt(3, c.rank());
+                        ps.setString(4, c.source());
+                        ps.setDouble(5, c.score());
+                        ps.setDouble(6, c.heuristicScore());
+                        setNullableDouble(ps, 7, c.learnedScore());
+                        ps.setDouble(8, c.selectionProbability());
+                        ps.setInt(9, c.selected() ? 1 : 0);
+                        ps.setString(10, c.featuresJson());
+                        ps.addBatch();
+                      }
+                      ps.executeBatch();
+                    }
+                  }
+                });
           } catch (SQLException e) {
             if (!pool.isClosed()) {
               logWarning("[VibesInDev] Error logging recommendation telemetry: " + e.getMessage());
@@ -760,34 +602,23 @@ public final class RecommendationDao {
 
   public void updateRecImpressionOutcome(String impressionId, double completion, String outcome) {
     if (impressionId == null || impressionId.isBlank() || pool.isClosed()) return;
-    trackAsyncTask(
-        () -> {
-          if (pool.isClosed()) {
-            return;
-          }
-          String sql =
-              "UPDATE rec_impressions SET completion = ?, outcome = ? WHERE impression_id = ?";
-          try (Connection conn = pool.getConnection();
-              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setDouble(1, completion);
-            ps.setString(2, outcome);
-            ps.setString(3, impressionId);
-            ps.executeUpdate();
-          } catch (SQLException e) {
-            if (!pool.isClosed()) {
-              logWarning("[VibesInDev] Error updating recommendation outcome: " + e.getMessage());
-            }
-          }
-        });
+    asyncTasks.submit(
+        () ->
+            pool.update(
+                "UPDATE rec_impressions SET completion = ?, outcome = ? WHERE impression_id = ?",
+                ps -> {
+                  ps.setDouble(1, completion);
+                  ps.setString(2, outcome);
+                  ps.setString(3, impressionId);
+                },
+                logger,
+                "[VibesInDev] Error updating recommendation outcome"));
   }
 
   public void pruneRecTelemetry(int retentionDays) {
     if (retentionDays <= 0 || pool.isClosed()) return;
-    trackAsyncTask(
+    asyncTasks.submit(
         () -> {
-          if (pool.isClosed()) {
-            return;
-          }
           long cutoff = System.currentTimeMillis() - (retentionDays * 86_400_000L);
           String deleteImpr = "DELETE FROM rec_impressions WHERE ts < ?";
           String deleteCand =
@@ -798,8 +629,8 @@ public final class RecommendationDao {
               ps.setLong(1, cutoff);
               ps.executeUpdate();
             }
-            try (Statement stmt = conn.createStatement()) {
-              stmt.execute(deleteCand);
+            try (PreparedStatement ps = conn.prepareStatement(deleteCand)) {
+              ps.executeUpdate();
             }
           } catch (SQLException e) {
             if (!pool.isClosed()) {
@@ -827,8 +658,7 @@ public final class RecommendationDao {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           total++;
-          String eng = rs.getString("engine_version");
-          if ("v2".equalsIgnoreCase(eng)) v2++;
+          if ("v2".equalsIgnoreCase(rs.getString("engine_version"))) v2++;
           else v1++;
           String partyUuid = rs.getString("party_uuid");
           if (partyUuid != null && !partyUuid.isBlank()) party++;
@@ -837,17 +667,13 @@ public final class RecommendationDao {
           String mode = rs.getString("effective_mode");
           if (mode != null) modeCounts.merge(mode, 1, Integer::sum);
 
-          int lvl = rs.getInt("relaxation_level");
-          relaxationLevels.merge("L" + lvl, 1, Integer::sum);
-
+          relaxationLevels.merge("L" + rs.getInt("relaxation_level"), 1, Integer::sum);
           latencies.add(rs.getLong("latency_ms"));
 
           String outcome = rs.getString("outcome");
-          if (outcome != null) {
-            if ("COMPLETED".equalsIgnoreCase(outcome)) completed++;
-            else if ("SKIPPED_EARLY".equalsIgnoreCase(outcome)) earlySkip++;
-            else if ("SKIPPED_LATE".equalsIgnoreCase(outcome)) lateSkip++;
-          }
+          if ("COMPLETED".equalsIgnoreCase(outcome)) completed++;
+          else if ("SKIPPED_EARLY".equalsIgnoreCase(outcome)) earlySkip++;
+          else if ("SKIPPED_LATE".equalsIgnoreCase(outcome)) lateSkip++;
         }
       }
 
@@ -917,8 +743,8 @@ public final class RecommendationDao {
         ps.setString(1, playerUuid.toString());
         ps.setString(2, t.id());
         ps.setString(3, source);
-        ps.setString(4, t.title() != null ? t.title() : "");
-        ps.setString(5, t.artist() != null ? t.artist() : "");
+        ps.setString(4, nonNull(t.title(), ""));
+        ps.setString(5, nonNull(t.artist(), ""));
         ps.setLong(6, t.durationSeconds());
         ps.setLong(7, now);
         ps.setLong(8, now);
@@ -931,34 +757,33 @@ public final class RecommendationDao {
   }
 
   public List<Track> getPlayerSpotifyTracks(UUID playerUuid, int limit) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
+    if (playerUuid == null) return new ArrayList<>();
     String sql =
         "SELECT track_id, title, artist, duration_s, source FROM player_spotify_tracks "
             + "WHERE player_uuid = ? ORDER BY synced_at DESC LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String trackId = rs.getString("track_id");
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setInt(2, limit);
+        },
+        rs -> {
           String title = rs.getString("title");
           String artist = rs.getString("artist");
           long dur = rs.getLong("duration_s");
-          String lazyUrl = "spotify-lazy:" + artist + " - " + title + "::" + dur;
-          list.add(new Track(trackId, title, artist, dur, lazyUrl));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Failed to get player Spotify tracks: " + e.getMessage());
-    }
-    return list;
+          return new Track(
+              rs.getString("track_id"),
+              title,
+              artist,
+              dur,
+              "spotify-lazy:" + artist + " - " + title + "::" + dur);
+        },
+        logger,
+        "[VibesInDev] Failed to get player Spotify tracks");
   }
 
   public List<Track> getLikedTracksForPlayer(UUID playerUuid, int limit) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
+    if (playerUuid == null) return new ArrayList<>();
     String sql =
         "SELECT ph.track_id AS id, COALESCE(t.title, ph.track_id) AS title, COALESCE(t.artist,"
             + " 'Unknown') AS artist, COALESCE(t.duration, 0) AS duration, COALESCE(t.source,"
@@ -966,24 +791,19 @@ public final class RecommendationDao {
             + "WHERE ph.player_uuid = ? AND ph.liked = 1 "
             + "GROUP BY ph.track_id "
             + "ORDER BY MAX(ph.played_at) DESC LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setInt(2, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          list.add(readTrack(rs));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Failed to get liked tracks for player: " + e.getMessage());
-    }
-    return list;
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setInt(2, limit);
+        },
+        SqliteConnectionPool::readTrack,
+        logger,
+        "[VibesInDev] Failed to get liked tracks for player");
   }
 
   public List<Track> getTopPlayedTracksForPlayer(UUID playerUuid, int limit, long maxAgeMs) {
-    List<Track> list = new ArrayList<>();
-    if (playerUuid == null) return list;
+    if (playerUuid == null) return new ArrayList<>();
     long cutoff = System.currentTimeMillis() - maxAgeMs;
     String sql =
         "SELECT ph.track_id AS id, COALESCE(t.title, ph.track_id) AS title, COALESCE(t.artist,"
@@ -992,19 +812,15 @@ public final class RecommendationDao {
             + " ph.track_id = t.id WHERE ph.player_uuid = ? AND ph.played_at > ? "
             + "GROUP BY ph.track_id "
             + "ORDER BY play_count DESC, MAX(ph.played_at) DESC LIMIT ?";
-    try (Connection conn = pool.getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setLong(2, cutoff);
-      ps.setInt(3, limit);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          list.add(readTrack(rs));
-        }
-      }
-    } catch (SQLException e) {
-      logWarning("[VibesInDev] Failed to get top played tracks for player: " + e.getMessage());
-    }
-    return list;
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setLong(2, cutoff);
+          ps.setInt(3, limit);
+        },
+        SqliteConnectionPool::readTrack,
+        logger,
+        "[VibesInDev] Failed to get top played tracks for player");
   }
 }

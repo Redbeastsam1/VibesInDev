@@ -35,13 +35,13 @@ public final class CandidateSelector {
       if (gA != null && !gA.isEmpty() && gB != null && !gB.isEmpty()) {
         Set<String> setA = new HashSet<>(gA);
         Set<String> setB = new HashSet<>(gB);
-        Set<String> intersection = new HashSet<>(setA);
-        intersection.retainAll(setB);
-        Set<String> union = new HashSet<>(setA);
-        union.addAll(setB);
-        if (!union.isEmpty()) {
-          double jaccard = (double) intersection.size() / union.size();
-          return jaccard * 0.6;
+        int intersection = 0;
+        for (String g : setA) {
+          if (setB.contains(g)) intersection++;
+        }
+        int union = setA.size() + setB.size() - intersection;
+        if (union > 0) {
+          return ((double) intersection / union) * 0.6;
         }
       }
     }

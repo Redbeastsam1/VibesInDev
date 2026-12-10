@@ -34,28 +34,17 @@ public final class CandidateFilter {
       RecommendationCandidate.Source source,
       long minDurationSeconds,
       long maxDurationSeconds) {
-    if (title == null || title.isBlank()) {
-      return true;
-    }
-
-    if (matchesBlacklist(title)) {
+    if (title == null || title.isBlank() || matchesBlacklist(title)) {
       return true;
     }
 
     // Duration guardrails: allow 0 / unknown ONLY for Stream E (FAMILIAR) and Stream A
     // (SPOTIFY_ARTIST_TOP)
     if (durationSeconds <= 0) {
-      if (source != RecommendationCandidate.Source.FAMILIAR
-          && source != RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP) {
-        return true;
-      }
-    } else {
-      if (durationSeconds < minDurationSeconds || durationSeconds > maxDurationSeconds) {
-        return true;
-      }
+      return source != RecommendationCandidate.Source.FAMILIAR
+          && source != RecommendationCandidate.Source.SPOTIFY_ARTIST_TOP;
     }
-
-    return false;
+    return durationSeconds < minDurationSeconds || durationSeconds > maxDurationSeconds;
   }
 
   public static double evaluateQuality(

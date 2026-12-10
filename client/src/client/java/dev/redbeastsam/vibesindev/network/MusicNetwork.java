@@ -5,10 +5,10 @@ import dev.redbeastsam.vibesindev.VibesInDev;
 import dev.redbeastsam.vibesindev.audio.MusicAudioPlayer;
 import dev.redbeastsam.vibesindev.audio.MusicStreamBuffer;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import net.fabricmc.fabric.api.client.networking.v1.ClientConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -76,20 +76,9 @@ public final class MusicNetwork {
   }
 
   public static void sendHello() {
-    try {
-      ByteArrayOutputStream bytes = new ByteArrayOutputStream(5);
-
-      try (DataOutputStream out = new DataOutputStream(bytes)) {
-        out.writeByte(OP_HELLO);
-        out.writeInt(PROTOCOL_VERSION);
-      }
-
-      ClientPlayNetworking.send(new MusicPayload(bytes.toByteArray()));
-
-      VibesInDev.LOGGER.info("Sent Fabric client HELLO.");
-    } catch (IOException e) {
-      throw new RuntimeException("Could not create VibesInDev HELLO payload.", e);
-    }
+    byte[] packet = ByteBuffer.allocate(5).put(OP_HELLO).putInt(PROTOCOL_VERSION).array();
+    ClientPlayNetworking.send(new MusicPayload(packet));
+    VibesInDev.LOGGER.info("Sent Fabric client HELLO.");
   }
 
   private static void handleServerMessage(byte[] data) {
@@ -106,8 +95,8 @@ public final class MusicNetwork {
         case OP_DATA -> handleData(data);
         case OP_END -> handleEnd(data);
         case OP_STOP -> handleStop(data);
-        case OP_PAUSE -> handlePause(data);
-        case OP_RESUME -> handleResume(data);
+        case OP_PAUSE -> handlePlaybackToggle(data, MusicAudioPlayer::pause, "PAUSE");
+        case OP_RESUME -> handlePlaybackToggle(data, MusicAudioPlayer::resume, "RESUME");
         case OP_VOLUME -> handleVolume(data);
         case OP_SEEK -> handleSeek(data);
         case OP_SYNC -> handleSync(data);
@@ -120,17 +109,12 @@ public final class MusicNetwork {
     }
   }
 
-  private static void handleHelloAck(byte[] data) throws IOException {
+  private static void handleHelloAck(byte[] data) {
     if (data.length < 5) {
       return;
     }
 
-    int version =
-        ((data[1] & 0xFF) << 24)
-            | ((data[2] & 0xFF) << 16)
-            | ((data[3] & 0xFF) << 8)
-            | (data[4] & 0xFF);
-
+    int version = ByteBuffer.wrap(data, 1, 4).getInt();
     VibesInDev.LOGGER.info("Server HELLO_ACK received. Protocol " + version);
 
     // Ask the server if any music is currently playing in our party
@@ -152,90 +136,62 @@ public final class MusicNetwork {
     long durationSeconds = in.readLong();
 
     // Server sends title/artist as: int(length) + raw UTF-8 bytes
-    int titleLen = in.readInt();
-    if (titleLen < 0 || titleLen > MAX_METADATA_BYTES || in.available() < titleLen + 4) {
+    String title = readUtfString(in, 4);
+    String artist = (title != null) ? readUtfString(in, 0) : null;
+    if (artist == null) {
       return;
     }
-    byte[] titleBytes = new byte[titleLen];
-    in.readFully(titleBytes);
-    String title = new String(titleBytes, java.nio.charset.StandardCharsets.UTF_8);
-
-    int artistLen = in.readInt();
-    if (artistLen < 0 || artistLen > MAX_METADATA_BYTES || in.available() < artistLen) {
-      return;
-    }
-    byte[] artistBytes = new byte[artistLen];
-    in.readFully(artistBytes);
-    String artist = new String(artistBytes, java.nio.charset.StandardCharsets.UTF_8);
 
     VibesInDev.LOGGER.info("MUSIC START: " + title + " - " + artist + " (" + durationSeconds + "s)");
-
     VibesInDev.LOGGER.info("Stream size: " + totalBytes + " bytes, " + totalChunks + " chunks.");
-
     VibesInDev.LOGGER.info("Server chunk size: " + chunkSize);
 
     MusicStreamBuffer.begin(streamId, totalBytes, title, artist);
   }
 
+  private static String readUtfString(DataInputStream in, int minRemainingAfter)
+      throws IOException {
+    if (in.available() < 4) {
+      return null;
+    }
+    int len = in.readInt();
+    if (len < 0 || len > MAX_METADATA_BYTES || in.available() < len + minRemainingAfter) {
+      return null;
+    }
+    byte[] bytes = new byte[len];
+    in.readFully(bytes);
+    return new String(bytes, StandardCharsets.UTF_8);
+  }
+
   private static UUID readUuid(byte[] data, int offset) {
-    long msb =
-        (((long) data[offset] & 0xFF) << 56)
-            | (((long) data[offset + 1] & 0xFF) << 48)
-            | (((long) data[offset + 2] & 0xFF) << 40)
-            | (((long) data[offset + 3] & 0xFF) << 32)
-            | (((long) data[offset + 4] & 0xFF) << 24)
-            | (((long) data[offset + 5] & 0xFF) << 16)
-            | (((long) data[offset + 6] & 0xFF) << 8)
-            | ((long) data[offset + 7] & 0xFF);
-
-    long lsb =
-        (((long) data[offset + 8] & 0xFF) << 56)
-            | (((long) data[offset + 9] & 0xFF) << 48)
-            | (((long) data[offset + 10] & 0xFF) << 40)
-            | (((long) data[offset + 11] & 0xFF) << 32)
-            | (((long) data[offset + 12] & 0xFF) << 24)
-            | (((long) data[offset + 13] & 0xFF) << 16)
-            | (((long) data[offset + 14] & 0xFF) << 8)
-            | ((long) data[offset + 15] & 0xFF);
-
-    return new UUID(msb, lsb);
+    ByteBuffer buf = ByteBuffer.wrap(data, offset, 16);
+    return new UUID(buf.getLong(), buf.getLong());
   }
 
-  private static int readInt(byte[] data, int offset) {
-    return ((data[offset] & 0xFF) << 24)
-        | ((data[offset + 1] & 0xFF) << 16)
-        | ((data[offset + 2] & 0xFF) << 8)
-        | (data[offset + 3] & 0xFF);
+  private static void triggerPlaybackIfReady(UUID streamId) {
+    if (MusicStreamBuffer.hasReadyAudio(256 * 1024)) {
+      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
+      if (!MusicAudioPlayer.isPlaying() || !streamId.equals(activeStreamId)) {
+        Minecraft.getInstance().execute(MusicAudioPlayer::play);
+      }
+    }
   }
 
-  private static long readLong(byte[] data, int offset) {
-    return (((long) data[offset] & 0xFF) << 56)
-        | (((long) data[offset + 1] & 0xFF) << 48)
-        | (((long) data[offset + 2] & 0xFF) << 40)
-        | (((long) data[offset + 3] & 0xFF) << 32)
-        | (((long) data[offset + 4] & 0xFF) << 24)
-        | (((long) data[offset + 5] & 0xFF) << 16)
-        | (((long) data[offset + 6] & 0xFF) << 8)
-        | ((long) data[offset + 7] & 0xFF);
-  }
-
-  private static void handleData(byte[] data) throws IOException {
+  private static void handleData(byte[] data) {
     if (data.length <= DATA_HEADER_BYTES) {
       return;
     }
 
-    UUID streamId = readUuid(data, 1);
-    int sequence = readInt(data, 17);
+    ByteBuffer buf = ByteBuffer.wrap(data, 1, 20);
+    UUID streamId = new UUID(buf.getLong(), buf.getLong());
+    int sequence = buf.getInt();
     if (sequence < 0) {
       return;
     }
 
     int audioLength = data.length - DATA_HEADER_BYTES;
-    if (audioLength <= 0) {
-      return;
-    }
-
-    if (!MusicStreamBuffer.append(streamId, sequence, data, DATA_HEADER_BYTES, audioLength)) {
+    if (audioLength <= 0
+        || !MusicStreamBuffer.append(streamId, sequence, data, DATA_HEADER_BYTES, audioLength)) {
       return;
     }
 
@@ -244,15 +200,10 @@ public final class MusicNetwork {
      * SoundManager directly. Schedule playback on the
      * client thread.
      */
-    if (MusicStreamBuffer.hasReadyAudio(256 * 1024)) {
-      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
-      if (!MusicAudioPlayer.isPlaying() || !streamId.equals(activeStreamId)) {
-        Minecraft.getInstance().execute(MusicAudioPlayer::play);
-      }
-    }
+    triggerPlaybackIfReady(streamId);
   }
 
-  private static void handleEnd(byte[] data) throws IOException {
+  private static void handleEnd(byte[] data) {
     if (data.length < 17) {
       return;
     }
@@ -260,18 +211,12 @@ public final class MusicNetwork {
     UUID streamId = readUuid(data, 1);
 
     MusicStreamBuffer.end(streamId);
-
-    if (MusicStreamBuffer.hasReadyAudio(256 * 1024)) {
-      UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
-      if (!MusicAudioPlayer.isPlaying() || !streamId.equals(activeStreamId)) {
-        Minecraft.getInstance().execute(MusicAudioPlayer::play);
-      }
-    }
+    triggerPlaybackIfReady(streamId);
 
     VibesInDev.LOGGER.info("MUSIC END packet received.");
   }
 
-  private static void handleStop(byte[] data) throws IOException {
+  private static void handleStop(byte[] data) {
     if (data.length < 17) {
       return;
     }
@@ -292,49 +237,27 @@ public final class MusicNetwork {
     VibesInDev.LOGGER.info("MUSIC STOP packet received.");
   }
 
-  private static void handlePause(byte[] data) throws IOException {
+  private static void handlePlaybackToggle(byte[] data, Runnable action, String label) {
     if (data.length < 17) {
       return;
     }
 
     UUID streamId = readUuid(data, 1);
-
     MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-
     if (session == null || !session.streamId().equals(streamId)) {
       return;
     }
 
-    Minecraft.getInstance().execute(MusicAudioPlayer::pause);
-
-    VibesInDev.LOGGER.info("MUSIC PAUSE packet received.");
+    Minecraft.getInstance().execute(action);
+    VibesInDev.LOGGER.info("MUSIC " + label + " packet received.");
   }
 
-  private static void handleResume(byte[] data) throws IOException {
-    if (data.length < 17) {
-      return;
-    }
-
-    UUID streamId = readUuid(data, 1);
-
-    MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-
-    if (session == null || !session.streamId().equals(streamId)) {
-      return;
-    }
-
-    Minecraft.getInstance().execute(MusicAudioPlayer::resume);
-
-    VibesInDev.LOGGER.info("MUSIC RESUME packet received.");
-  }
-
-  private static void handleVolume(byte[] data) throws IOException {
+  private static void handleVolume(byte[] data) {
     if (data.length < 5) {
       return;
     }
 
-    int bits = readInt(data, 1);
-    float rawVolume = Float.intBitsToFloat(bits);
+    float rawVolume = Float.intBitsToFloat(ByteBuffer.wrap(data, 1, 4).getInt());
     if (!Float.isFinite(rawVolume)) {
       return;
     }
@@ -345,17 +268,17 @@ public final class MusicNetwork {
     VibesInDev.LOGGER.info("Volume changed to " + Math.round(volume * 100.0F) + "%");
   }
 
-  private static void handleSeek(byte[] data) throws IOException {
+  private static void handleSeek(byte[] data) {
     // OP_SEEK: UUID(16) + positionMs(8)
     if (data.length < 25) {
       return;
     }
 
-    UUID streamId = readUuid(data, 1);
-    long positionMs = readLong(data, 17);
+    ByteBuffer buf = ByteBuffer.wrap(data, 1, 24);
+    UUID streamId = new UUID(buf.getLong(), buf.getLong());
+    long positionMs = buf.getLong();
 
     MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
-
     if (session == null || !session.streamId().equals(streamId)) {
       return;
     }
@@ -372,7 +295,7 @@ public final class MusicNetwork {
       return;
     }
 
-    int utfLen = ((data[17] & 0xFF) << 8) | (data[18] & 0xFF);
+    int utfLen = Short.toUnsignedInt(ByteBuffer.wrap(data, 17, 2).getShort());
     if (data.length < MIN_SYNC_PACKET_BYTES + utfLen) {
       return;
     }
@@ -388,7 +311,8 @@ public final class MusicNetwork {
     byte state = in.readByte();
     long positionMs = in.readLong();
 
-    VibesInDev.LOGGER.info("SYNC: session="
+    VibesInDev.LOGGER.info(
+        "SYNC: session="
             + sessionId
             + " track="
             + trackId
@@ -403,19 +327,11 @@ public final class MusicNetwork {
       UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
       if (session != null
           && session.streamId().equals(activeStreamId)
-          && MusicAudioPlayer.isPlaying()
-          && !MusicAudioPlayer.isPaused()
-          && !MusicAudioPlayer.isRecovering()
-          && MusicAudioPlayer.getLastBytesPerSecond() > 0
-          && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L) {
+          && shouldResync(activeStreamId, positionMs)) {
         Minecraft.getInstance()
             .execute(
                 () -> {
-                  if (MusicAudioPlayer.isPlaying()
-                      && !MusicAudioPlayer.isPaused()
-                      && !MusicAudioPlayer.isRecovering()
-                      && activeStreamId.equals(MusicAudioPlayer.getCurrentStreamId())
-                      && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L) {
+                  if (shouldResync(activeStreamId, positionMs)) {
                     VibesInDev.LOGGER.info(
                         "Resyncing playback drift: local="
                             + MusicAudioPlayer.getPositionMs()
@@ -429,6 +345,16 @@ public final class MusicNetwork {
     }
   }
 
+  private static boolean shouldResync(UUID activeStreamId, long positionMs) {
+    return activeStreamId != null
+        && activeStreamId.equals(MusicAudioPlayer.getCurrentStreamId())
+        && MusicAudioPlayer.isPlaying()
+        && !MusicAudioPlayer.isPaused()
+        && !MusicAudioPlayer.isRecovering()
+        && MusicAudioPlayer.getLastBytesPerSecond() > 0
+        && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L;
+  }
+
   /**
    * Sends OP_END to the server, signalling that local playback has finished so the server can
    * advance the queue to the next track.
@@ -438,27 +364,12 @@ public final class MusicNetwork {
       return;
     }
 
-    byte[] packet = new byte[17];
-    packet[0] = OP_END;
-    long msb = streamId.getMostSignificantBits();
-    packet[1] = (byte) (msb >>> 56);
-    packet[2] = (byte) (msb >>> 48);
-    packet[3] = (byte) (msb >>> 40);
-    packet[4] = (byte) (msb >>> 32);
-    packet[5] = (byte) (msb >>> 24);
-    packet[6] = (byte) (msb >>> 16);
-    packet[7] = (byte) (msb >>> 8);
-    packet[8] = (byte) msb;
-
-    long lsb = streamId.getLeastSignificantBits();
-    packet[9] = (byte) (lsb >>> 56);
-    packet[10] = (byte) (lsb >>> 48);
-    packet[11] = (byte) (lsb >>> 40);
-    packet[12] = (byte) (lsb >>> 32);
-    packet[13] = (byte) (lsb >>> 24);
-    packet[14] = (byte) (lsb >>> 16);
-    packet[15] = (byte) (lsb >>> 8);
-    packet[16] = (byte) lsb;
+    byte[] packet =
+        ByteBuffer.allocate(17)
+            .put(OP_END)
+            .putLong(streamId.getMostSignificantBits())
+            .putLong(streamId.getLeastSignificantBits())
+            .array();
 
     Minecraft minecraft = Minecraft.getInstance();
     if (minecraft.getConnection() != null) {
@@ -487,34 +398,15 @@ public final class MusicNetwork {
     long durationSeconds = in.readLong();
 
     if (status == 1 || status == 2) {
-      if (in.available() < 4) {
+      String title = readUtfString(in, 4);
+      String artist = (title != null) ? readUtfString(in, 4) : null;
+      String owner = (artist != null) ? readUtfString(in, 0) : null;
+      if (owner == null) {
         return;
       }
-      int titleLen = in.readInt();
-      if (titleLen < 0 || titleLen > MAX_METADATA_BYTES || in.available() < titleLen + 4) {
-        return;
-      }
-      byte[] titleBytes = new byte[titleLen];
-      in.readFully(titleBytes);
-      String title = new String(titleBytes, java.nio.charset.StandardCharsets.UTF_8);
 
-      int artistLen = in.readInt();
-      if (artistLen < 0 || artistLen > MAX_METADATA_BYTES || in.available() < artistLen + 4) {
-        return;
-      }
-      byte[] artistBytes = new byte[artistLen];
-      in.readFully(artistBytes);
-      String artist = new String(artistBytes, java.nio.charset.StandardCharsets.UTF_8);
-
-      int ownerLen = in.readInt();
-      if (ownerLen < 0 || ownerLen > MAX_METADATA_BYTES || in.available() < ownerLen) {
-        return;
-      }
-      byte[] ownerBytes = new byte[ownerLen];
-      in.readFully(ownerBytes);
-      String owner = new String(ownerBytes, java.nio.charset.StandardCharsets.UTF_8);
-
-      VibesInDev.LOGGER.info("Active party music found on reconnect! Resuming: "
+      VibesInDev.LOGGER.info(
+          "Active party music found on reconnect! Resuming: "
               + title
               + " - "
               + artist

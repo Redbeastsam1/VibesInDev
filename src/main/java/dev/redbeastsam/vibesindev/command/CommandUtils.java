@@ -1,8 +1,12 @@
 package dev.redbeastsam.vibesindev.command;
 
+import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.model.Track;
+import java.util.Comparator;
 import java.util.List;
 import org.bukkit.ChatColor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 
 public final class CommandUtils {
   private CommandUtils() {}
@@ -21,6 +25,72 @@ public final class CommandUtils {
     return true;
   }
 
+  public static boolean requirePerm(CommandSender sender, String permission) {
+    if (has(sender, permission)) {
+      return true;
+    }
+    deny(sender);
+    return false;
+  }
+
+  public static Player requirePlayer(CommandSender sender) {
+    return requirePlayer(sender, "Only players can use this command.");
+  }
+
+  public static Player requirePlayer(CommandSender sender, String nonPlayerMessage) {
+    if (sender instanceof Player player) {
+      return player;
+    }
+    if (sender != null) {
+      sender.sendMessage(ChatColor.RED + nonPlayerMessage);
+    }
+    return null;
+  }
+
+  public static void runSync(VibesInDevPlugin plugin, CommandSender sender, Runnable task) {
+    Runnable guarded =
+        () -> {
+          if (!(sender instanceof Player p) || p.isOnline()) {
+            task.run();
+          }
+        };
+    if (plugin.getServer() == null || plugin.getServer().isPrimaryThread()) {
+      guarded.run();
+      return;
+    }
+    var scheduler = plugin.getServer().getScheduler();
+    if (scheduler == null) {
+      guarded.run();
+      return;
+    }
+    scheduler.runTask(plugin, guarded);
+  }
+
+  public static void sendQueueList(
+      Player player, String header, Track current, List<Track> queue, String emptyMessage) {
+    player.sendMessage(header);
+    if (current != null) {
+      player.sendMessage(ChatColor.GREEN + "Now: " + ChatColor.WHITE + current.title());
+    }
+    if (queue.isEmpty()) {
+      player.sendMessage(ChatColor.GRAY + emptyMessage);
+      return;
+    }
+    for (int i = 0; i < queue.size(); i++) {
+      Track track = queue.get(i);
+      player.sendMessage(
+          ChatColor.GRAY
+              + String.valueOf(i + 1)
+              + ". "
+              + ChatColor.WHITE
+              + track.title()
+              + ChatColor.DARK_GRAY
+              + " — "
+              + ChatColor.GRAY
+              + track.artist());
+    }
+  }
+
   public static long parseTime(String time) {
     if (time == null) {
       return -1;
@@ -32,21 +102,11 @@ public final class CommandUtils {
 
     if (trimmed.contains(":")) {
       String[] parts = trimmed.split(":", -1);
-      if (parts.length == 2) {
+      if (parts.length == 2 || parts.length == 3) {
         try {
-          long m = Long.parseLong(parts[0]);
-          long s = Long.parseLong(parts[1]);
-          if (m < 0 || s < 0) {
-            return -1;
-          }
-          return Math.multiplyExact(Math.addExact(Math.multiplyExact(m, 60L), s), 1000L);
-        } catch (NumberFormatException | ArithmeticException ignored) {
-        }
-      } else if (parts.length == 3) {
-        try {
-          long h = Long.parseLong(parts[0]);
-          long m = Long.parseLong(parts[1]);
-          long s = Long.parseLong(parts[2]);
+          long h = parts.length == 3 ? Long.parseLong(parts[0]) : 0L;
+          long m = Long.parseLong(parts[parts.length - 2]);
+          long s = Long.parseLong(parts[parts.length - 1]);
           if (h < 0 || m < 0 || s < 0) {
             return -1;
           }
@@ -63,10 +123,7 @@ public final class CommandUtils {
               : trimmed;
       try {
         long s = Long.parseLong(numeric);
-        if (s < 0) {
-          return -1;
-        }
-        return Math.multiplyExact(s, 1000L);
+        return s < 0 ? -1 : Math.multiplyExact(s, 1000L);
       } catch (NumberFormatException | ArithmeticException ignored) {
       }
     }
@@ -80,48 +137,21 @@ public final class CommandUtils {
     String query = input == null ? "" : input.trim().toLowerCase();
 
     return options.stream()
-        .filter(
-            option -> {
-              if (query.isBlank()) {
-                return true;
-              }
-
-              return option.toLowerCase().contains(query);
-            })
+        .filter(option -> query.isBlank() || option.toLowerCase().contains(query))
         .sorted(
-            (a, b) -> {
-              String lowerA = a.toLowerCase();
-
-              String lowerB = b.toLowerCase();
-
-              if (!query.isBlank()) {
-                boolean exactA = lowerA.equals(query);
-
-                boolean exactB = lowerB.equals(query);
-
-                if (exactA != exactB) {
-                  return exactA ? -1 : 1;
-                }
-
-                boolean startsA = lowerA.startsWith(query);
-
-                boolean startsB = lowerB.startsWith(query);
-
-                if (startsA != startsB) {
-                  return startsA ? -1 : 1;
-                }
-
-                int positionA = lowerA.indexOf(query);
-
-                int positionB = lowerB.indexOf(query);
-
-                if (positionA != positionB) {
-                  return Integer.compare(positionA, positionB);
-                }
-              }
-
-              return String.CASE_INSENSITIVE_ORDER.compare(a, b);
-            })
+            Comparator.comparing(
+                String::toLowerCase,
+                (a, b) -> {
+                  if (!query.isBlank()) {
+                    int cmp = Boolean.compare(b.equals(query), a.equals(query));
+                    if (cmp != 0) return cmp;
+                    cmp = Boolean.compare(b.startsWith(query), a.startsWith(query));
+                    if (cmp != 0) return cmp;
+                    cmp = Integer.compare(a.indexOf(query), b.indexOf(query));
+                    if (cmp != 0) return cmp;
+                  }
+                  return String.CASE_INSENSITIVE_ORDER.compare(a, b);
+                }))
         .toList();
   }
 }

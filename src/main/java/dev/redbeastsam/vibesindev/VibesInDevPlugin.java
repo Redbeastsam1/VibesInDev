@@ -21,6 +21,7 @@ import dev.redbeastsam.vibesindev.recommendation.RecommendationManager;
 import dev.redbeastsam.vibesindev.source.MusicSourceManager;
 import dev.redbeastsam.vibesindev.spotify.SpotifyAuthBookListener;
 import dev.redbeastsam.vibesindev.spotify.SpotifyClient;
+import org.bukkit.event.Listener;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class VibesInDevPlugin extends JavaPlugin {
@@ -71,19 +72,18 @@ public final class VibesInDevPlugin extends JavaPlugin {
     queueMenu = new QueueMenu(this);
     playlistsMenu = new PlaylistsMenu(this);
     historyMenu = new HistoryMenu(this);
-    getServer().getPluginManager().registerEvents(historyMenu, this);
-    getServer().getPluginManager().registerEvents(partyInfoMenu, this);
-    getServer().getPluginManager().registerEvents(musicMenu, this);
-    getServer().getPluginManager().registerEvents(nowPlayingMenu, this);
-    getServer().getPluginManager().registerEvents(queueMenu, this);
-    getServer().getPluginManager().registerEvents(playlistsMenu, this);
-    getServer().getPluginManager().registerEvents(new MusicPartyListener(this), this);
+    registerListeners(
+        historyMenu,
+        partyInfoMenu,
+        musicMenu,
+        nowPlayingMenu,
+        queueMenu,
+        playlistsMenu,
+        new MusicPartyListener(this));
 
-    boolean spotifyEnabled = getConfig().getBoolean("spotify.enabled", true);
-
-    if (spotifyEnabled) {
+    if (getConfig().getBoolean("spotify.enabled", true)) {
       spotify = new SpotifyClient(this, ytDlp);
-      getServer().getPluginManager().registerEvents(new SpotifyAuthBookListener(this), this);
+      registerListeners(new SpotifyAuthBookListener(this));
     }
 
     sources = new MusicSourceManager(ytDlp, spotify);
@@ -95,24 +95,19 @@ public final class VibesInDevPlugin extends JavaPlugin {
      */
     playback = new MusicPlaybackManager(this);
     recommendations = new RecommendationManager(this);
-    getServer().getPluginManager().registerEvents(recommendations, this);
+    registerListeners(recommendations);
 
     network.setPlaybackManager(playback);
-
     network.enable();
 
     MusicCommand command = new MusicCommand(this);
-
     if (getCommand("music") != null) {
       getCommand("music").setExecutor(command);
-
       getCommand("music").setTabCompleter(command);
     }
 
     getLogger().info("VibesInDev Music enabled.");
-
     getLogger().info("Audio pipeline: sources -> yt-dlp -> FFmpeg -> cache -> Fabric client.");
-
     if (spotify != null) {
       getLogger()
           .info(
@@ -124,48 +119,26 @@ public final class VibesInDevPlugin extends JavaPlugin {
 
   @Override
   public void onDisable() {
-    if (network != null) {
-      network.disable();
-    }
+    shutdownAll();
+  }
 
-    if (playback != null) {
-      /*
-       * Playback manager has no external executor
-       * to shut down; network handles active streams.
-       */
+  private void registerListeners(Listener... listeners) {
+    var pm = getServer().getPluginManager();
+    for (Listener listener : listeners) {
+      pm.registerEvents(listener, this);
     }
+  }
 
-    if (parties != null) {
-      parties.shutdown();
-    }
-
-    if (queues != null) {
-      queues.shutdown();
-    }
-
-    if (ytDlp != null) {
-      ytDlp.shutdown();
-    }
-
-    if (ffmpeg != null) {
-      ffmpeg.shutdown();
-    }
-
-    if (spotify != null) {
-      spotify.shutdown();
-    }
-
-    if (recommendations != null) {
-      recommendations.shutdown();
-    }
-
-    if (playlists != null) {
-      playlists.shutdown();
-    }
-
-    if (cache != null) {
-      cache.shutdown();
-    }
+  private void shutdownAll() {
+    if (network != null) network.disable();
+    if (parties != null) parties.shutdown();
+    if (queues != null) queues.shutdown();
+    if (ytDlp != null) ytDlp.shutdown();
+    if (ffmpeg != null) ffmpeg.shutdown();
+    if (spotify != null) spotify.shutdown();
+    if (recommendations != null) recommendations.shutdown();
+    if (playlists != null) playlists.shutdown();
+    if (cache != null) cache.shutdown();
   }
 
   public YtDlpManager ytDlp() {

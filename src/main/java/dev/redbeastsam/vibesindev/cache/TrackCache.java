@@ -21,10 +21,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
+import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 public final class TrackCache implements AutoCloseable {
@@ -37,57 +37,111 @@ public final class TrackCache implements AutoCloseable {
       Map<String, Double> playGenreMass,
       Map<String, Double> spotifyGenreMass,
       Map<String, Long> affinityTimestamps,
-      Double exploreRatio) {
-    public TasteProfileSnapshot(
-        Map<String, Double> affinities,
-        Map<String, Double> genres,
-        Map<String, Long> dislikes,
-        Map<String, Set<String>> lineage,
-        long lastSync,
-        Map<String, Double> playGenreMass,
-        Map<String, Double> spotifyGenreMass,
-        Map<String, Long> affinityTimestamps) {
-      this(
-          affinities,
-          genres,
-          dislikes,
-          lineage,
-          lastSync,
-          playGenreMass,
-          spotifyGenreMass,
-          affinityTimestamps,
-          0.20);
-    }
+      Double exploreRatio) {}
 
-    public TasteProfileSnapshot(
-        Map<String, Double> affinities,
-        Map<String, Double> genres,
-        Map<String, Long> dislikes,
-        Map<String, Set<String>> lineage,
-        long lastSync,
-        Map<String, Double> playGenreMass,
-        Map<String, Double> spotifyGenreMass) {
-      this(
-          affinities,
-          genres,
-          dislikes,
-          lineage,
-          lastSync,
-          playGenreMass,
-          spotifyGenreMass,
-          null,
-          0.20);
-    }
+  private static final String[] SCHEMA_DDL = {
+    "PRAGMA journal_mode = WAL;",
+    "PRAGMA synchronous = NORMAL;",
+    "CREATE TABLE IF NOT EXISTS tracks ("
+        + "id TEXT PRIMARY KEY, "
+        + "title TEXT, "
+        + "artist TEXT, "
+        + "duration INTEGER, "
+        + "source TEXT, "
+        + "last_used INTEGER)",
+    "CREATE TABLE IF NOT EXISTS player_history ("
+        + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        + "player_uuid TEXT NOT NULL, "
+        + "track_id TEXT NOT NULL, "
+        + "played_at INTEGER NOT NULL, "
+        + "liked INTEGER DEFAULT 0, "
+        + "skipped INTEGER DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid, played_at DESC)",
+    "CREATE TABLE IF NOT EXISTS player_taste_profiles ("
+        + "player_uuid TEXT PRIMARY KEY, "
+        + "affinities_json TEXT, "
+        + "genres_json TEXT, "
+        + "dislikes_json TEXT, "
+        + "lineage_json TEXT, "
+        + "last_sync INTEGER, "
+        + "genre_mass_json TEXT, "
+        + "affinity_ts_json TEXT)",
+    "CREATE TABLE IF NOT EXISTS artist_genres ("
+        + "artist_norm TEXT PRIMARY KEY, "
+        + "genres_json TEXT NOT NULL, "
+        + "source TEXT NOT NULL, "
+        + "fetched_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS track_features ("
+        + "track_id TEXT PRIMARY KEY, "
+        + "loudness REAL, "
+        + "dynamic_range REAL, "
+        + "bpm REAL, "
+        + "energy REAL, "
+        + "computed_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS rec_impressions ("
+        + "impression_id TEXT PRIMARY KEY, "
+        + "ts INTEGER NOT NULL, "
+        + "player_uuid TEXT NOT NULL, "
+        + "party_uuid TEXT, "
+        + "seed_track_id TEXT, "
+        + "engine_version TEXT NOT NULL, "
+        + "model_version TEXT, "
+        + "requested_mode TEXT, "
+        + "effective_mode TEXT, "
+        + "mode_probability REAL, "
+        + "mode_fallbacks_json TEXT, "
+        + "relaxation_level INTEGER DEFAULT 0, "
+        + "raw_candidates INTEGER, "
+        + "eligible_candidates INTEGER, "
+        + "rejection_counts_json TEXT, "
+        + "provider_status_json TEXT, "
+        + "latency_ms INTEGER, "
+        + "selected_track_id TEXT, "
+        + "completion REAL, "
+        + "outcome TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_rec_impr_player_ts ON rec_impressions(player_uuid, ts);",
+    "CREATE TABLE IF NOT EXISTS rec_candidates ("
+        + "impression_id TEXT NOT NULL, "
+        + "track_id TEXT NOT NULL, "
+        + "rank INTEGER, "
+        + "source TEXT, "
+        + "score REAL, "
+        + "heuristic_score REAL, "
+        + "learned_score REAL, "
+        + "selection_probability REAL, "
+        + "selected INTEGER NOT NULL DEFAULT 0, "
+        + "features_json TEXT, "
+        + "PRIMARY KEY (impression_id, track_id))",
+    "CREATE TABLE IF NOT EXISTS player_spotify_tracks ("
+        + "player_uuid TEXT NOT NULL, "
+        + "track_id TEXT NOT NULL, "
+        + "source TEXT NOT NULL, "
+        + "title TEXT NOT NULL, "
+        + "artist TEXT NOT NULL, "
+        + "duration_s INTEGER NOT NULL, "
+        + "added_at INTEGER, "
+        + "synced_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (player_uuid, track_id, source))",
+    "CREATE INDEX IF NOT EXISTS idx_pst_player_uuid ON player_spotify_tracks(player_uuid);",
+    "CREATE TABLE IF NOT EXISTS artist_relations ("
+        + "a_norm TEXT NOT NULL, "
+        + "b_norm TEXT NOT NULL, "
+        + "kind TEXT NOT NULL, "
+        + "weight REAL NOT NULL, "
+        + "source TEXT NOT NULL, "
+        + "fetched_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (a_norm, b_norm))",
+    "CREATE INDEX IF NOT EXISTS idx_artist_relations_a ON artist_relations(a_norm);",
+    "CREATE INDEX IF NOT EXISTS idx_artist_relations_b ON artist_relations(b_norm);"
+  };
 
-    public TasteProfileSnapshot(
-        Map<String, Double> affinities,
-        Map<String, Double> genres,
-        Map<String, Long> dislikes,
-        Map<String, Set<String>> lineage,
-        long lastSync) {
-      this(affinities, genres, dislikes, lineage, lastSync, null, null, null, 0.20);
-    }
-  }
+  private static final String[] MIGRATION_ALTERS = {
+    "ALTER TABLE player_history ADD COLUMN liked INTEGER DEFAULT 0;",
+    "ALTER TABLE player_history ADD COLUMN skipped INTEGER DEFAULT 0;",
+    "ALTER TABLE player_taste_profiles ADD COLUMN genre_mass_json TEXT",
+    "ALTER TABLE player_taste_profiles ADD COLUMN affinity_ts_json TEXT",
+    "ALTER TABLE player_taste_profiles ADD COLUMN explore_ratio REAL DEFAULT 0.20"
+  };
 
   private final Path root;
   private final Path audio;
@@ -99,7 +153,7 @@ public final class TrackCache implements AutoCloseable {
   private static final long TOUCH_THROTTLE_MS = 60_000L;
   private final Object cleanupLock = new Object();
   private final ConcurrentHashMap<String, Long> lastTouchAt = new ConcurrentHashMap<>();
-  private final Set<CompletableFuture<?>> pendingAsyncTasks = ConcurrentHashMap.newKeySet();
+  private final AsyncTaskTracker asyncTasks;
   private volatile boolean shuttingDown = false;
   private long lastCleanupCheck = 0;
 
@@ -125,6 +179,7 @@ public final class TrackCache implements AutoCloseable {
     String dbUrl = "jdbc:sqlite:" + root.resolve("metadata.db").toAbsolutePath().toString();
     this.pool = new SqliteConnectionPool(dbUrl);
     this.recommendationDao = new RecommendationDao(pool, plugin.getLogger());
+    this.asyncTasks = new AsyncTaskTracker(() -> shuttingDown || pool.isClosed());
     initDatabase();
     validateCache();
   }
@@ -133,153 +188,15 @@ public final class TrackCache implements AutoCloseable {
     try {
       Class.forName("org.sqlite.JDBC");
     } catch (ClassNotFoundException e) {
-      plugin.getLogger().warning("SQLite JDBC driver not found! Metadata cache might fail.");
+      logWarning("SQLite JDBC driver not found! Metadata cache might fail.");
     }
 
     try (Connection conn = getConnection();
         Statement stmt = conn.createStatement()) {
-      stmt.execute("PRAGMA journal_mode = WAL;");
-      stmt.execute("PRAGMA synchronous = NORMAL;");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS tracks ("
-              + "id TEXT PRIMARY KEY, "
-              + "title TEXT, "
-              + "artist TEXT, "
-              + "duration INTEGER, "
-              + "source TEXT, "
-              + "last_used INTEGER"
-              + ")");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS player_history ("
-              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-              + "player_uuid TEXT NOT NULL, "
-              + "track_id TEXT NOT NULL, "
-              + "played_at INTEGER NOT NULL, "
-              + "liked INTEGER DEFAULT 0, "
-              + "skipped INTEGER DEFAULT 0"
-              + ")");
-      // Schema migrations for pre-existing tables
-      try {
-        stmt.execute("ALTER TABLE player_history ADD COLUMN liked INTEGER DEFAULT 0;");
-      } catch (SQLException ignored) {
+      for (String sql : SCHEMA_DDL) {
+        stmt.execute(sql);
       }
-      try {
-        stmt.execute("ALTER TABLE player_history ADD COLUMN skipped INTEGER DEFAULT 0;");
-      } catch (SQLException ignored) {
-      }
-      stmt.execute(
-          "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid,"
-              + " played_at DESC)");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS player_taste_profiles ("
-              + "player_uuid TEXT PRIMARY KEY, "
-              + "affinities_json TEXT, "
-              + "genres_json TEXT, "
-              + "dislikes_json TEXT, "
-              + "lineage_json TEXT, "
-              + "last_sync INTEGER, "
-              + "genre_mass_json TEXT, "
-              + "affinity_ts_json TEXT"
-              + ")");
-      try {
-        stmt.execute("ALTER TABLE player_taste_profiles ADD COLUMN genre_mass_json TEXT");
-      } catch (SQLException ignored) {
-        // Column already exists
-      }
-      try {
-        stmt.execute("ALTER TABLE player_taste_profiles ADD COLUMN affinity_ts_json TEXT");
-      } catch (SQLException ignored) {
-        // Column already exists
-      }
-      try {
-        stmt.execute(
-            "ALTER TABLE player_taste_profiles ADD COLUMN explore_ratio REAL DEFAULT 0.20");
-      } catch (SQLException ignored) {
-        // Column already exists
-      }
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS artist_genres ("
-              + "artist_norm TEXT PRIMARY KEY, "
-              + "genres_json TEXT NOT NULL, "
-              + "source TEXT NOT NULL, "
-              + "fetched_at INTEGER NOT NULL"
-              + ")");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS track_features ("
-              + "track_id TEXT PRIMARY KEY, "
-              + "loudness REAL, "
-              + "dynamic_range REAL, "
-              + "bpm REAL, "
-              + "energy REAL, "
-              + "computed_at INTEGER"
-              + ")");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS rec_impressions ("
-              + "impression_id TEXT PRIMARY KEY, "
-              + "ts INTEGER NOT NULL, "
-              + "player_uuid TEXT NOT NULL, "
-              + "party_uuid TEXT, "
-              + "seed_track_id TEXT, "
-              + "engine_version TEXT NOT NULL, "
-              + "model_version TEXT, "
-              + "requested_mode TEXT, "
-              + "effective_mode TEXT, "
-              + "mode_probability REAL, "
-              + "mode_fallbacks_json TEXT, "
-              + "relaxation_level INTEGER DEFAULT 0, "
-              + "raw_candidates INTEGER, "
-              + "eligible_candidates INTEGER, "
-              + "rejection_counts_json TEXT, "
-              + "provider_status_json TEXT, "
-              + "latency_ms INTEGER, "
-              + "selected_track_id TEXT, "
-              + "completion REAL, "
-              + "outcome TEXT"
-              + ")");
-      stmt.execute(
-          "CREATE INDEX IF NOT EXISTS idx_rec_impr_player_ts ON rec_impressions(player_uuid, ts);");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS rec_candidates ("
-              + "impression_id TEXT NOT NULL, "
-              + "track_id TEXT NOT NULL, "
-              + "rank INTEGER, "
-              + "source TEXT, "
-              + "score REAL, "
-              + "heuristic_score REAL, "
-              + "learned_score REAL, "
-              + "selection_probability REAL, "
-              + "selected INTEGER NOT NULL DEFAULT 0, "
-              + "features_json TEXT, "
-              + "PRIMARY KEY (impression_id, track_id)"
-              + ")");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS player_spotify_tracks ("
-              + "player_uuid TEXT NOT NULL, "
-              + "track_id TEXT NOT NULL, "
-              + "source TEXT NOT NULL, "
-              + "title TEXT NOT NULL, "
-              + "artist TEXT NOT NULL, "
-              + "duration_s INTEGER NOT NULL, "
-              + "added_at INTEGER, "
-              + "synced_at INTEGER NOT NULL, "
-              + "PRIMARY KEY (player_uuid, track_id, source)"
-              + ")");
-      stmt.execute(
-          "CREATE INDEX IF NOT EXISTS idx_pst_player_uuid ON player_spotify_tracks(player_uuid);");
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS artist_relations ("
-              + "a_norm TEXT NOT NULL, "
-              + "b_norm TEXT NOT NULL, "
-              + "kind TEXT NOT NULL, "
-              + "weight REAL NOT NULL, "
-              + "source TEXT NOT NULL, "
-              + "fetched_at INTEGER NOT NULL, "
-              + "PRIMARY KEY (a_norm, b_norm)"
-              + ")");
-      stmt.execute(
-          "CREATE INDEX IF NOT EXISTS idx_artist_relations_a ON artist_relations(a_norm);");
-      stmt.execute(
-          "CREATE INDEX IF NOT EXISTS idx_artist_relations_b ON artist_relations(b_norm);");
+      addColumnsIfMissing(stmt);
     } catch (SQLException e) {
       plugin.getLogger().severe("Could not initialize TrackCache database: " + e.getMessage());
       return;
@@ -289,6 +206,15 @@ public final class TrackCache implements AutoCloseable {
       migratePlayerHistoryDropCascade(conn);
     } catch (SQLException e) {
       plugin.getLogger().severe("Could not migrate TrackCache database: " + e.getMessage());
+    }
+  }
+
+  private static void addColumnsIfMissing(Statement stmt) {
+    for (String sql : MIGRATION_ALTERS) {
+      try {
+        stmt.execute(sql);
+      } catch (SQLException ignored) {
+      }
     }
   }
 
@@ -312,33 +238,32 @@ public final class TrackCache implements AutoCloseable {
       pragmaStmt.execute("PRAGMA foreign_keys = OFF;");
     }
 
-    conn.setAutoCommit(false);
-    try (Statement s = conn.createStatement()) {
-      s.execute(
-          "CREATE TABLE player_history_new ("
-              + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-              + "player_uuid TEXT NOT NULL, "
-              + "track_id TEXT NOT NULL, "
-              + "played_at INTEGER NOT NULL, "
-              + "liked INTEGER DEFAULT 0, "
-              + "skipped INTEGER DEFAULT 0"
-              + ")");
-      s.execute(
-          "INSERT INTO player_history_new (row_id, player_uuid, track_id, played_at, liked,"
-              + " skipped) SELECT row_id, player_uuid, track_id, played_at, COALESCE(liked, 0),"
-              + " COALESCE(skipped, 0) FROM player_history");
-      s.execute("DROP TABLE player_history");
-      s.execute("ALTER TABLE player_history_new RENAME TO player_history");
-      s.execute(
-          "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid,"
-              + " played_at DESC)");
-      conn.commit();
+    try {
+      SqliteConnectionPool.inTransaction(
+          conn,
+          c -> {
+            try (Statement s = c.createStatement()) {
+              s.execute(
+                  "CREATE TABLE player_history_new ("
+                      + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                      + "player_uuid TEXT NOT NULL, "
+                      + "track_id TEXT NOT NULL, "
+                      + "played_at INTEGER NOT NULL, "
+                      + "liked INTEGER DEFAULT 0, "
+                      + "skipped INTEGER DEFAULT 0)");
+              s.execute(
+                  "INSERT INTO player_history_new (row_id, player_uuid, track_id, played_at,"
+                      + " liked, skipped) SELECT row_id, player_uuid, track_id, played_at,"
+                      + " COALESCE(liked, 0), COALESCE(skipped, 0) FROM player_history");
+              s.execute("DROP TABLE player_history");
+              s.execute("ALTER TABLE player_history_new RENAME TO player_history");
+              s.execute(
+                  "CREATE INDEX IF NOT EXISTS idx_player_history_uuid ON player_history(player_uuid,"
+                      + " played_at DESC)");
+            }
+          });
       logInfo("Migrated player_history table to remove ON DELETE CASCADE.");
-    } catch (SQLException e) {
-      conn.rollback();
-      throw e;
     } finally {
-      conn.setAutoCommit(true);
       try (Statement pragmaStmt = conn.createStatement()) {
         pragmaStmt.execute("PRAGMA foreign_keys = ON;");
       }
@@ -357,56 +282,42 @@ public final class TrackCache implements AutoCloseable {
   public void shutdown() {
     shuttingDown = true;
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-    awaitFutures(pendingAsyncTasks, 2_000L);
+    asyncTasks.await(2_000L);
     long remainingMs =
         Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
     recommendationDao.awaitPendingTasks(remainingMs);
     pool.shutdown();
   }
 
-  private CompletableFuture<Void> trackAsyncTask(Runnable task) {
-    if (shuttingDown || pool.isClosed()) {
-      return CompletableFuture.completedFuture(null);
-    }
-    CompletableFuture<Void> future =
-        CompletableFuture.runAsync(
-            () -> {
-              if (shuttingDown || pool.isClosed()) {
-                return;
-              }
-              task.run();
-            });
-    pendingAsyncTasks.add(future);
-    future.whenComplete((ignored, error) -> pendingAsyncTasks.remove(future));
-    return future;
-  }
-
-  private static void awaitFutures(Set<CompletableFuture<?>> futures, long timeoutMs) {
-    if (futures.isEmpty() || timeoutMs <= 0) {
-      return;
-    }
-    CompletableFuture<?>[] snapshot = futures.toArray(new CompletableFuture<?>[0]);
-    if (snapshot.length == 0) {
-      return;
-    }
-    try {
-      CompletableFuture.allOf(snapshot).get(timeoutMs, TimeUnit.MILLISECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    } catch (ExecutionException | TimeoutException ignored) {
-    }
+  private Logger logger() {
+    return plugin != null ? plugin.getLogger() : null;
   }
 
   private void logInfo(String message) {
-    if (plugin != null && plugin.getLogger() != null) {
-      plugin.getLogger().info(message);
+    Logger log = logger();
+    if (log != null) {
+      log.info(message);
     }
   }
 
   private void logWarning(String message) {
-    if (plugin != null && plugin.getLogger() != null) {
-      plugin.getLogger().warning(message);
+    SqliteConnectionPool.logWarning(logger(), message);
+  }
+
+  private int deleteMatchingFiles(Path dir, Predicate<Path> filter) throws IOException {
+    if (!Files.isDirectory(dir)) {
+      return 0;
     }
+    int count = 0;
+    try (Stream<Path> files = Files.list(dir)) {
+      for (Path file : files.toList()) {
+        if (Files.isRegularFile(file) && filter.test(file)) {
+          Files.deleteIfExists(file);
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   void validateCache() {
@@ -415,16 +326,7 @@ public final class TrackCache implements AutoCloseable {
 
     // 1. Clear raw directory (failed/partial downloads)
     try {
-      if (Files.isDirectory(raw)) {
-        try (Stream<Path> rawFiles = Files.list(raw)) {
-          for (Path rawFile : rawFiles.toList()) {
-            if (Files.isRegularFile(rawFile)) {
-              Files.deleteIfExists(rawFile);
-              cleaned++;
-            }
-          }
-        }
-      }
+      cleaned += deleteMatchingFiles(raw, p -> true);
     } catch (IOException e) {
       logWarning("Failed to clear raw directory: " + e.getMessage());
     }
@@ -517,17 +419,8 @@ public final class TrackCache implements AutoCloseable {
       }
 
       // Clean up old .properties files if migrating
-      if (Files.isDirectory(root)) {
-        try (Stream<Path> oldFiles = Files.list(root)) {
-          for (Path oldFile : oldFiles.toList()) {
-            if (Files.isRegularFile(oldFile)
-                && oldFile.getFileName().toString().endsWith(".properties")) {
-              Files.deleteIfExists(oldFile);
-              cleaned++;
-            }
-          }
-        }
-      }
+      cleaned +=
+          deleteMatchingFiles(root, p -> p.getFileName().toString().endsWith(".properties"));
     } catch (IOException | SQLException e) {
       logWarning("Failed to validate audio cache: " + e.getMessage());
     }
@@ -602,7 +495,7 @@ public final class TrackCache implements AutoCloseable {
   }
 
   private void scheduleZeroByteMetadataEviction(String id) {
-    trackAsyncTask(
+    asyncTasks.submit(
         () -> {
           try (Connection conn = getConnection()) {
             evictTrackMetadata(conn, id);
@@ -635,7 +528,7 @@ public final class TrackCache implements AutoCloseable {
       return CompletableFuture.completedFuture(null);
     }
 
-    return trackAsyncTask(
+    return asyncTasks.submit(
         () -> {
           try {
             Path file = audio(id);
@@ -648,14 +541,14 @@ public final class TrackCache implements AutoCloseable {
           if (shuttingDown || pool.isClosed()) {
             return;
           }
-          try (Connection conn = getConnection();
-              PreparedStatement ps =
-                  conn.prepareStatement("UPDATE tracks SET last_used = ? WHERE id = ?")) {
-            ps.setLong(1, now);
-            ps.setString(2, id);
-            ps.executeUpdate();
-          } catch (SQLException ignored) {
-          }
+          pool.update(
+              "UPDATE tracks SET last_used = ? WHERE id = ?",
+              ps -> {
+                ps.setLong(1, now);
+                ps.setString(2, id);
+              },
+              null,
+              null);
         });
   }
 
@@ -690,7 +583,7 @@ public final class TrackCache implements AutoCloseable {
       }
     }
 
-    trackAsyncTask(() -> cleanupOldTracks(track.id()));
+    asyncTasks.submit(() -> cleanupOldTracks(track.id()));
   }
 
   public void cleanupOldTracks(String protectedId) {
@@ -804,41 +697,35 @@ public final class TrackCache implements AutoCloseable {
 
     int historyLimit = plugin.getConfig().getInt("playback.history-limit", 50);
 
-    try (Connection conn = getConnection()) {
-      conn.setAutoCommit(false);
-      try {
-        // Insert the new row
-        try (PreparedStatement ps =
-            conn.prepareStatement(
-                "INSERT INTO player_history (player_uuid, track_id, played_at) VALUES (?, ?, ?)")) {
-          ps.setString(1, playerUuid.toString());
-          ps.setString(2, track.id());
-          ps.setLong(3, System.currentTimeMillis());
-          ps.executeUpdate();
-        }
+    try {
+      pool.inTransaction(
+          conn -> {
+            // Insert the new row
+            try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "INSERT INTO player_history (player_uuid, track_id, played_at) VALUES (?, ?,"
+                        + " ?)")) {
+              ps.setString(1, playerUuid.toString());
+              ps.setString(2, track.id());
+              ps.setLong(3, System.currentTimeMillis());
+              ps.executeUpdate();
+            }
 
-        // Trim to historyLimit (delete oldest beyond the cap)
-        try (PreparedStatement ps =
-            conn.prepareStatement(
-                "DELETE FROM player_history WHERE player_uuid = ? AND row_id NOT IN ("
-                    + "  SELECT row_id FROM player_history WHERE player_uuid = ?"
-                    + "  ORDER BY played_at DESC LIMIT ?"
-                    + ")")) {
-          ps.setString(1, playerUuid.toString());
-          ps.setString(2, playerUuid.toString());
-          ps.setInt(3, historyLimit);
-          ps.executeUpdate();
-        }
-
-        conn.commit();
-      } catch (SQLException e) {
-        conn.rollback();
-        throw e;
-      } finally {
-        conn.setAutoCommit(true);
-      }
+            // Trim to historyLimit (delete oldest beyond the cap)
+            try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "DELETE FROM player_history WHERE player_uuid = ? AND row_id NOT IN ("
+                        + "  SELECT row_id FROM player_history WHERE player_uuid = ?"
+                        + "  ORDER BY played_at DESC LIMIT ?"
+                        + ")")) {
+              ps.setString(1, playerUuid.toString());
+              ps.setString(2, playerUuid.toString());
+              ps.setInt(3, historyLimit);
+              ps.executeUpdate();
+            }
+          });
     } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Could not persist history: " + e.getMessage());
+      logWarning("[VibesInDev] Could not persist history: " + e.getMessage());
     }
   }
 
@@ -867,7 +754,7 @@ public final class TrackCache implements AutoCloseable {
         }
       }
     } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Could not record track like: " + e.getMessage());
+      logWarning("[VibesInDev] Could not record track like: " + e.getMessage());
     }
   }
 
@@ -877,14 +764,14 @@ public final class TrackCache implements AutoCloseable {
     String sql =
         "UPDATE player_history SET skipped = 1 WHERE row_id = (  SELECT row_id FROM player_history"
             + " WHERE player_uuid = ? AND track_id = ? ORDER BY played_at DESC LIMIT 1)";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setString(2, trackId);
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Could not record track skip: " + e.getMessage());
-    }
+    pool.update(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setString(2, trackId);
+        },
+        logger(),
+        "[VibesInDev] Could not record track skip");
   }
 
   /** Checks if a player has marked this track as liked. */
@@ -893,55 +780,39 @@ public final class TrackCache implements AutoCloseable {
     String sql =
         "SELECT liked FROM player_history WHERE player_uuid = ? AND track_id = ? AND liked = 1"
             + " LIMIT 1";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      ps.setString(2, trackId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    } catch (SQLException e) {
-      return false;
-    }
+    return pool.query(
+        sql,
+        ps -> {
+          ps.setString(1, playerUuid.toString());
+          ps.setString(2, trackId);
+        },
+        ResultSet::next,
+        false,
+        null,
+        null);
   }
 
   public java.util.List<Track> loadHistory(java.util.UUID playerUuid) {
-    java.util.List<Track> result = new java.util.ArrayList<>();
     String sql =
         "SELECT ph.track_id AS id, COALESCE(t.title, ph.track_id) AS title, COALESCE(t.artist,"
             + " 'Unknown') AS artist, COALESCE(t.duration, 0) AS duration, COALESCE(t.source,"
             + " '') AS source FROM player_history ph LEFT JOIN tracks t ON ph.track_id = t.id "
             + "WHERE ph.player_uuid = ? ORDER BY ph.played_at DESC";
-    try (Connection conn = getConnection();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, playerUuid.toString());
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          result.add(
-              new Track(
-                  rs.getString("id"),
-                  rs.getString("title"),
-                  rs.getString("artist"),
-                  rs.getLong("duration"),
-                  rs.getString("source")));
-        }
-      }
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Could not load history: " + e.getMessage());
-    }
-    return result;
+    return pool.queryList(
+        sql,
+        ps -> ps.setString(1, playerUuid.toString()),
+        SqliteConnectionPool::readTrack,
+        logger(),
+        "[VibesInDev] Could not load history");
   }
 
   /** Clears all persisted history for a player. */
   public void clearPlayerHistory(java.util.UUID playerUuid) {
-    try (Connection conn = getConnection();
-        PreparedStatement ps =
-            conn.prepareStatement("DELETE FROM player_history WHERE player_uuid = ?")) {
-      ps.setString(1, playerUuid.toString());
-      ps.executeUpdate();
-    } catch (SQLException e) {
-      plugin.getLogger().warning("[VibesInDev] Could not clear history: " + e.getMessage());
-    }
+    pool.update(
+        "DELETE FROM player_history WHERE player_uuid = ?",
+        ps -> ps.setString(1, playerUuid.toString()),
+        logger(),
+        "[VibesInDev] Could not clear history");
   }
 
   /** Write metadata without throwing - used when ensuring history track exists. */
@@ -1000,12 +871,7 @@ public final class TrackCache implements AutoCloseable {
       ps.setString(1, id);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          return new Track(
-              rs.getString("id"),
-              rs.getString("title"),
-              rs.getString("artist"),
-              rs.getLong("duration"),
-              rs.getString("source"));
+          return SqliteConnectionPool.readTrack(rs);
         }
       }
     } catch (SQLException e) {
@@ -1093,37 +959,8 @@ public final class TrackCache implements AutoCloseable {
         lineageJson,
         lastSync,
         genreMassJson,
-        affinityTsJson);
-  }
-
-  public void saveTasteProfile(
-      UUID playerUuid,
-      String affinitiesJson,
-      String genresJson,
-      String dislikesJson,
-      String lineageJson,
-      long lastSync,
-      String genreMassJson) {
-    recommendationDao.saveTasteProfile(
-        playerUuid,
-        affinitiesJson,
-        genresJson,
-        dislikesJson,
-        lineageJson,
-        lastSync,
-        genreMassJson);
-  }
-
-  @Deprecated
-  public void saveTasteProfile(
-      UUID playerUuid,
-      String affinitiesJson,
-      String genresJson,
-      String dislikesJson,
-      String lineageJson,
-      long lastSync) {
-    recommendationDao.saveTasteProfile(
-        playerUuid, affinitiesJson, genresJson, dislikesJson, lineageJson, lastSync, "{}", "{}");
+        affinityTsJson,
+        0.20);
   }
 
   public TasteProfileSnapshot loadTasteProfile(UUID playerUuid) {

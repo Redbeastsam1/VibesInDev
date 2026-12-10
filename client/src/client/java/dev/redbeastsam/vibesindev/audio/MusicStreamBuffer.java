@@ -19,7 +19,7 @@ public final class MusicStreamBuffer {
   public static synchronized void begin(
       UUID streamId, long totalBytes, String title, String artist) {
     if (current != null) {
-      current.close();
+      current.close(false);
     }
 
     current = new StreamSession(streamId, totalBytes, title, artist);
@@ -49,7 +49,7 @@ public final class MusicStreamBuffer {
               + ", received "
               + sequence);
 
-      session.abort();
+      session.close(true);
       return false;
     }
 
@@ -64,7 +64,7 @@ public final class MusicStreamBuffer {
                 + MAX_STREAM_BYTES
                 + " bytes); closing stream.");
 
-        session.abort();
+        session.close(true);
         return false;
       }
 
@@ -100,16 +100,7 @@ public final class MusicStreamBuffer {
   }
 
   public static synchronized void stop(UUID streamId) {
-    StreamSession session = current;
-
-    if (session == null || !session.streamId.equals(streamId)) {
-      return;
-    }
-
-    session.close();
-    current = null;
-
-    VibesInDev.LOGGER.info("Audio stream stopped.");
+    closeCurrent(streamId, "Audio stream stopped.");
   }
 
   /**
@@ -120,16 +111,19 @@ public final class MusicStreamBuffer {
    * shared stream itself and wake any decoder thread blocked in StreamInputStream.read().
    */
   public static synchronized void stopCurrent() {
-    StreamSession session = current;
+    closeCurrent(null, "Active audio stream cleared.");
+  }
 
-    if (session == null) {
+  private static void closeCurrent(UUID expectedStreamId, String logMessage) {
+    StreamSession session = current;
+    if (session == null
+        || (expectedStreamId != null && !session.streamId.equals(expectedStreamId))) {
       return;
     }
 
-    session.close();
+    session.close(false);
     current = null;
-
-    VibesInDev.LOGGER.info("Active audio stream cleared.");
+    VibesInDev.LOGGER.info(logMessage);
   }
 
   public static synchronized StreamInputStream openInputStream() {
@@ -242,19 +236,11 @@ public final class MusicStreamBuffer {
       }
     }
 
-    private void close() {
+    private void close(boolean forceAbort) {
       synchronized (lock) {
-        if (!ended) {
+        if (forceAbort || !ended) {
           aborted = true;
         }
-        closed = true;
-        lock.notifyAll();
-      }
-    }
-
-    private void abort() {
-      synchronized (lock) {
-        aborted = true;
         closed = true;
         lock.notifyAll();
       }

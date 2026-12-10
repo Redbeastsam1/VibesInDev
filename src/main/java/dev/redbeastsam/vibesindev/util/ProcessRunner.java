@@ -6,6 +6,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 public final class ProcessRunner {
@@ -119,6 +124,41 @@ public final class ProcessRunner {
     } catch (InterruptedException ignored) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  public static String cleanError(Result result) {
+    String error = result.stderr();
+    if (error == null || error.isBlank()) {
+      error = result.stdout();
+    }
+    return (error == null || error.isBlank()) ? "unknown error" : error.strip();
+  }
+
+  public static <T> CompletableFuture<T> supplyCancellable(
+      ExecutorService executor, Callable<T> action, String ioErrorMessage) {
+    CompletableFuture<T> future = new CompletableFuture<>();
+    Future<?> task =
+        executor.submit(
+            () -> {
+              try {
+                future.complete(action.call());
+              } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
+                future.completeExceptionally(new RuntimeException(ioErrorMessage, e));
+              } catch (Throwable t) {
+                future.completeExceptionally(t);
+              }
+            });
+
+    future.whenComplete(
+        (res, ex) -> {
+          if (ex instanceof CancellationException || future.isCancelled()) {
+            task.cancel(true);
+          }
+        });
+    return future;
   }
 
   public static void cancelProcessesContaining(String term) {

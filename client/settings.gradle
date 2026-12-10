@@ -5,6 +5,10 @@ pluginManagement {
 			url = 'https://maven.fabricmc.net/'
 		}
 		maven {
+			name = 'Kikugie'
+			url = 'https://maven.kikugie.dev/releases'
+		}
+		maven {
 			name = 'MavenCentralMirror'
 			url = 'https://maven-central.storage-download.googleapis.com/maven2/'
 		}
@@ -13,5 +17,16 @@ pluginManagement {
 	}
 }
 
+plugins {
+	id 'dev.kikugie.stonecutter' version '0.10.1'
+}
+
 // Should match your modid
 rootProject.name = 'vibesindev'
+
+stonecutter {
+	create(rootProject) {
+		versions '26.3', '26.4'
+		vcsVersion = '26.4'
+	}
+}

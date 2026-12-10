@@ -49,7 +49,7 @@ jobs:
         run: |
           chmod +x ./gradlew
           for attempt in 1 2 3; do
-            if ./gradlew build --max-workers=2 --no-parallel -Dorg.gradle.internal.http.maxConnections=2; then
+            if ./gradlew chiseledBuild --max-workers=2 --no-parallel -Dorg.gradle.internal.http.maxConnections=2; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -58,9 +58,11 @@ jobs:
             echo "Gradle build failed (attempt $attempt), retrying in 15s..."
             sleep 15
           done
-          for f in build/libs/vibesindev-*.jar; do
+          mkdir -p build/libs
+          for f in versions/*/build/libs/vibesindev-*.jar; do
             if [[ "$f" != *-sources.jar ]]; then
-              cp "$f" "${f/vibesindev-/VibesInDev-Client-Fabric-}"
+              base=$(basename "$f")
+              cp "$f" "build/libs/${base/vibesindev-/VibesInDev-Client-Fabric-}"
             fi
           done
 

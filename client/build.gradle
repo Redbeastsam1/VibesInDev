@@ -3,6 +3,12 @@ plugins {
 	id 'maven-publish'
 }
 
+version = "${project.version}+${stonecutter.current.version}"
+
+base {
+	archivesName = rootProject.name
+}
+
 repositories {
 	maven {
 		name = 'MavenCentralMirror'
@@ -46,11 +52,19 @@ test {
 }
 
 processResources {
-	def version = project.version
-	inputs.property "version", version
+	def modVersion = project.version
+	def loaderVersion = project.property("loader_version")
+	def minecraftDependency = project.property("minecraft_dependency")
+	inputs.property "version", modVersion
+	inputs.property "loader_version", loaderVersion
+	inputs.property "minecraft_dependency", minecraftDependency
 
 	filesMatching("fabric.mod.json") {
-		expand "version": version
+		expand(
+			"version": modVersion,
+			"loader_version": loaderVersion,
+			"minecraft_dependency": minecraftDependency
+		)
 	}
 }
 
@@ -69,10 +83,10 @@ java {
 }
 
 jar {
-	def projectName = project.name
+	def projectName = rootProject.name
 	inputs.property "projectName", projectName
 
-	from("LICENSE") {
+	from(rootProject.file("LICENSE")) {
 		rename { "${it}_$projectName"}
 	}
 }

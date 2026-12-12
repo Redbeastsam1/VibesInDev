@@ -117,4 +117,105 @@ public class SessionContextTest {
     assertNotEquals(current, rotated, "Must select prior track when p >= 0.70");
     assertTrue(rotated.equals(t1) || rotated.equals(t2));
   }
+
+  @Test
+  @DisplayName("Early skip steers continuity away from skipped artist and genres")
+  void testEarlySkipSteersContinuityAwayFromSkippedArtistAndGenres() {
+    SessionContext context = new SessionContext();
+    Track seed = new Track("seed_1", "Seed Song", "Seed Artist", 200, "http://seed");
+    context.recordCompletedTrack(seed, List.of("pop", "synthpop"), 2020, "en");
+
+    Track skippedArtistCandidate =
+        new Track("cand_a", "Follow Up", "Skipped Artist", 200, "http://a");
+    Track skippedGenreCandidate =
+        new Track("cand_g", "Heavy Riff", "Other Artist", 200, "http://g");
+    Track unrelatedCandidate =
+        new Track("cand_u", "Chill Wave", "Fresh Artist", 200, "http://u");
+
+    double beforeArtist =
+        context.calculateContinuity(
+            skippedArtistCandidate, List.of("pop", "synthpop"), 2020, seed, null, false);
+    double beforeLowBase =
+        context.calculateContinuity(
+            skippedArtistCandidate, List.of("ambient"), 2020, seed, null, false);
+    double beforeGenre =
+        context.calculateContinuity(
+            skippedGenreCandidate, List.of("pop", "metal", "hard rock"), 2020, seed, null, true);
+    double beforeUnrelated =
+        context.calculateContinuity(
+            unrelatedCandidate, List.of("pop", "synthpop"), 2020, seed, null, false);
+
+    // Record early skip for Skipped Artist + metal/hard rock
+    Track skipped = new Track("skip_1", "Noisy Track", "Skipped Artist - Topic", 200, "http://s");
+    context.recordEarlySkip(skipped, List.of("metal", "hard rock"));
+
+    double afterArtist =
+        context.calculateContinuity(
+            skippedArtistCandidate, List.of("pop", "synthpop"), 2020, seed, null, false);
+    double afterLowBase =
+        context.calculateContinuity(
+            skippedArtistCandidate, List.of("ambient"), 2020, seed, null, false);
+    double afterGenre =
+        context.calculateContinuity(
+            skippedGenreCandidate, List.of("pop", "metal", "hard rock"), 2020, seed, null, true);
+    double afterUnrelated =
+        context.calculateContinuity(
+            unrelatedCandidate, List.of("pop", "synthpop"), 2020, seed, null, false);
+
+    assertTrue(
+        afterArtist < beforeArtist - 0.15,
+        "Continuity should drop noticeably for an early-skipped artist");
+    assertTrue(beforeLowBase > 0.0);
+    assertEquals(0.0, afterLowBase, 1e-6, "Penalized continuity must clamp at 0.0");
+    assertTrue(
+        afterGenre < beforeGenre - 0.15,
+        "Continuity should drop noticeably for genres overlapping early-skipped tracks");
+    assertEquals(
+        beforeUnrelated,
+        afterUnrelated,
+        1e-6,
+        "Unrelated artist and genres should not be penalized");
+    assertTrue(afterArtist >= 0.0 && afterArtist <= 1.0);
+    assertTrue(afterGenre >= 0.0 && afterGenre <= 1.0);
+  }
+
+  @Test
+  @DisplayName("Early skip history is bounded so old skips eventually expire")
+  void testEarlySkipHistoryIsBounded() {
+    SessionContext context = new SessionContext();
+    Track seed = new Track("seed_1", "Seed", "Seed Artist", 200, "http://seed");
+    context.recordCompletedTrack(seed, List.of("indie"), 2021, "en");
+
+    Track oldSkipped = new Track("skip_0", "Old Skip", "Old Skipped Artist", 200, "http://0");
+    context.recordEarlySkip(oldSkipped, List.of("dubstep"));
+
+    double penalized =
+        context.calculateContinuity(
+            new Track("c0", "Other", "Old Skipped Artist", 200, "http://c0"),
+            List.of("indie"),
+            2021,
+            seed,
+            null,
+            false);
+
+    // Push 6 newer early skips so the oldest entry evicts
+    for (int i = 1; i <= 6; i++) {
+      context.recordEarlySkip(
+          new Track("skip_" + i, "Skip " + i, "Artist " + i, 200, "http://" + i),
+          List.of("jazz"));
+    }
+
+    double afterEviction =
+        context.calculateContinuity(
+            new Track("c0", "Other", "Old Skipped Artist", 200, "http://c0"),
+            List.of("indie"),
+            2021,
+            seed,
+            null,
+            false);
+
+    assertTrue(
+        afterEviction > penalized,
+        "Old early skip beyond the bounded window should no longer penalize continuity");
+  }
 }

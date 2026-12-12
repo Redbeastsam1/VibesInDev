@@ -20,8 +20,16 @@ public final class SessionContext {
   public record CompletedTrack(
       Track track, List<String> genres, int releaseYear, String language) {}
 
+  private record SkippedEntry(String artistNorm, List<String> genres) {}
+
+  private static final int MAX_COMPLETED_TRACKS = 8;
+  private static final int MAX_EARLY_SKIPS = 6;
+  private static final double GENRE_DECAY_FACTOR = 0.70;
+
   private final Deque<CompletedTrack> completedTracks = new ArrayDeque<>();
   private final Map<String, Double> genreCentroid = new HashMap<>();
+  private final Deque<SkippedEntry> earlySkips = new ArrayDeque<>();
+  private final Map<String, Double> skippedGenreCentroid = new HashMap<>();
   private Random random = new Random();
   private MinecraftContextSampler.ContextSnapshot minecraftContext;
 
@@ -43,23 +51,53 @@ public final class SessionContext {
     completedTracks.addFirst(
         new CompletedTrack(
             track, PlayerTasteProfile.cleanGenreList(genres), releaseYear, language));
-    while (completedTracks.size() > 8) {
+    while (completedTracks.size() > MAX_COMPLETED_TRACKS) {
       completedTracks.removeLast();
     }
     recalculateGenreCentroid();
   }
 
+  public synchronized void recordEarlySkip(Track track, List<String> genres) {
+    String artistNorm =
+        (track != null && track.artist() != null) ? ArtistNames.normalize(track.artist()) : "";
+    List<String> cleanGenres = PlayerTasteProfile.cleanGenreList(genres);
+    if (artistNorm.isEmpty() && cleanGenres.isEmpty()) {
+      return;
+    }
+
+    earlySkips.addFirst(new SkippedEntry(artistNorm, cleanGenres));
+    while (earlySkips.size() > MAX_EARLY_SKIPS) {
+      earlySkips.removeLast();
+    }
+    recalculateSkippedGenreCentroid();
+  }
+
   private void recalculateGenreCentroid() {
-    genreCentroid.clear();
-    if (completedTracks.isEmpty()) return;
+    List<List<String>> history = new ArrayList<>(completedTracks.size());
+    for (CompletedTrack ct : completedTracks) {
+      history.add(ct.genres());
+    }
+    populateDecayedCentroid(history, genreCentroid);
+  }
+
+  private void recalculateSkippedGenreCentroid() {
+    List<List<String>> history = new ArrayList<>(earlySkips.size());
+    for (SkippedEntry se : earlySkips) {
+      history.add(se.genres());
+    }
+    populateDecayedCentroid(history, skippedGenreCentroid);
+  }
+
+  private static void populateDecayedCentroid(
+      List<List<String>> genreHistory, Map<String, Double> target) {
+    target.clear();
+    if (genreHistory.isEmpty()) return;
 
     Map<String, Double> rawMass = new HashMap<>();
-    double decayFactor = 0.70;
     int index = 0;
 
-    for (CompletedTrack ct : completedTracks) {
-      double trackWeight = Math.pow(decayFactor, index);
-      List<String> gList = ct.genres();
+    for (List<String> gList : genreHistory) {
+      double trackWeight = Math.pow(GENRE_DECAY_FACTOR, index);
       if (gList != null && !gList.isEmpty()) {
         double perTagWeight = trackWeight / gList.size();
         for (String g : gList) {
@@ -77,7 +115,7 @@ public final class SessionContext {
     if (normSq > 0.0) {
       double norm = Math.sqrt(normSq);
       for (Map.Entry<String, Double> e : rawMass.entrySet()) {
-        genreCentroid.put(e.getKey(), e.getValue() / norm);
+        target.put(e.getKey(), e.getValue() / norm);
       }
     }
   }
@@ -180,11 +218,45 @@ public final class SessionContext {
       availableWeight += 0.10;
     }
 
-    if (availableWeight <= 0.0) {
-      return 0.40;
+    double baseContinuity =
+        (availableWeight <= 0.0)
+            ? 0.40
+            : Math.max(0.0, Math.min(1.0, weightedSum / availableWeight));
+
+    double skipPenalty = calculateEarlySkipPenalty(candidate, candidateGenres);
+    return Math.max(0.0, Math.min(1.0, baseContinuity - skipPenalty));
+  }
+
+  private double calculateEarlySkipPenalty(Track candidate, List<String> candidateGenres) {
+    if (earlySkips.isEmpty()) {
+      return 0.0;
     }
 
-    return Math.max(0.0, Math.min(1.0, weightedSum / availableWeight));
+    double artistPenalty = 0.0;
+    String candArtist = candidate.artist();
+    if (candArtist != null && !candArtist.isBlank()) {
+      int idx = 0;
+      for (SkippedEntry skipped : earlySkips) {
+        if (!skipped.artistNorm().isEmpty()
+            && ArtistNames.sameArtist(candArtist, skipped.artistNorm())) {
+          double decay = Math.pow(0.75, idx);
+          artistPenalty = Math.max(artistPenalty, 0.35 * decay);
+          break;
+        }
+        idx++;
+      }
+    }
+
+    double genrePenalty = 0.0;
+    if (!skippedGenreCentroid.isEmpty()) {
+      double skipGenreCos =
+          PlayerTasteProfile.genreCosineSimilarity(candidateGenres, skippedGenreCentroid, true);
+      if (skipGenreCos >= 0.25) {
+        genrePenalty = 0.30 * skipGenreCos;
+      }
+    }
+
+    return Math.min(0.60, artistPenalty + genrePenalty);
   }
 
   private int getSeedOrSessionAverageYear() {

@@ -7,7 +7,7 @@
 
     <groupId>dev.redbeastsam</groupId>
     <artifactId>vibesindev-music</artifactId>
-    <version>1.0.4</version>
+    <version>1.0.5</version>
     <packaging>jar</packaging>
 
     <properties>

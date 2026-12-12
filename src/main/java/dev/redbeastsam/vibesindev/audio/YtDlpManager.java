@@ -495,6 +495,58 @@ public final class YtDlpManager {
     return resolve("ytsearch1:" + trimmed);
   }
 
+  public CompletableFuture<List<Track>> searchTracks(String query, int limit) {
+    if (query == null || query.isBlank()) {
+      return CompletableFuture.completedFuture(Collections.emptyList());
+    }
+
+    String trimmedQuery = query.trim();
+    int clampedLimit = Math.max(1, Math.min(20, limit));
+
+    return ProcessRunner.supplyCancellable(
+        resolutionExecutor,
+        () -> {
+          try {
+            ProcessRunner.Result result =
+                executeYtDlp(
+                    baseArgs(
+                        "--no-playlist",
+                        "--flat-playlist",
+                        "--print",
+                        PRINT_FORMAT,
+                        "--",
+                        "ytsearch" + clampedLimit + ":" + trimmedQuery),
+                    "yt-dlp search failed",
+                    false);
+
+            List<Track> tracks = new ArrayList<>();
+            for (String line : result.stdout().split("\\R")) {
+              if (line.isBlank()) continue;
+              Track track = parseTrack(line, 5, true, null);
+              if (track != null) {
+                tracks.add(track);
+              }
+            }
+            return tracks;
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+          } catch (Exception e) {
+            if (plugin != null && plugin.getLogger() != null) {
+              plugin
+                  .getLogger()
+                  .warning(
+                      "[VibesInDev] yt-dlp searchTracks failed for '"
+                          + trimmedQuery
+                          + "': "
+                          + e.getMessage());
+            }
+            return Collections.emptyList();
+          }
+        },
+        "Could not search tracks with yt-dlp");
+  }
+
   private void checkDuration(long duration) {
     long maxDuration = plugin.getConfig().getLong("limits.max-track-duration-seconds", 3600);
 

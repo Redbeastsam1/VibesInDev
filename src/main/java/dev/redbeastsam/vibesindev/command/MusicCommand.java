@@ -189,7 +189,7 @@ public final class MusicCommand implements CommandExecutor, TabCompleter {
                 List.of("login", "book", "code", "sync", "status", "logout"), args[1]);
         case "rec" ->
             CommandUtils.has(sender, "vibesindev.admin")
-                ? CommandUtils.fuzzyComplete(List.of("stats"), args[1])
+                ? CommandUtils.fuzzyComplete(List.of("stats", "train"), args[1])
                 : List.of();
         case "recstats" ->
             CommandUtils.has(sender, "vibesindev.admin")

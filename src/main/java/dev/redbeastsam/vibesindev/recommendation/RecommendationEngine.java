@@ -5,6 +5,7 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.spotify.SpotifyHttp;
+import java.time.Year;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -21,9 +22,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.bukkit.configuration.file.FileConfiguration;
 
@@ -111,9 +114,17 @@ public final class RecommendationEngine {
       RecommendationCandidate chosen,
       double softmaxTemp) {}
 
+  private record CachedSearch(List<Track> tracks, long expiresAtMs) {}
+
+  private static final long YT_DISCOVERY_CACHE_TTL_MS = 30L * 60_000L;
+  private static final int YT_DISCOVERY_CACHE_MAX = 200;
+
   private final VibesInDevPlugin plugin;
   private final GenreResolver genreResolver;
   private final ExecutorService providerExecutor;
+  private final Semaphore youtubePermit;
+  private final Semaphore spotifyPermit;
+  private final Map<String, CachedSearch> ytDiscoveryCache = new ConcurrentHashMap<>();
 
   public RecommendationEngine(VibesInDevPlugin plugin) {
     this(plugin, null);
@@ -127,6 +138,12 @@ public final class RecommendationEngine {
         Math.max(1, configInt(cfg, "recommendations.provider-executors.threads", 4));
     int executorQueueCapacity =
         Math.max(1, configInt(cfg, "recommendations.provider-executors.queue-capacity", 32));
+    int maxPerProvider =
+        Math.max(
+            1,
+            configInt(cfg, "recommendations.provider-executors.max-concurrent-per-provider", 2));
+    this.youtubePermit = new Semaphore(maxPerProvider);
+    this.spotifyPermit = new Semaphore(maxPerProvider);
     this.providerExecutor =
         new ThreadPoolExecutor(
             executorThreads,
@@ -152,7 +169,9 @@ public final class RecommendationEngine {
         if (!wFile.isAbsolute() && plugin.getDataFolder() != null) {
           wFile = new java.io.File(plugin.getDataFolder(), weightsPath);
         }
-        this.learnedRanker.loadFromFile(wFile);
+        if (wFile.exists() && wFile.isFile()) {
+          this.learnedRanker.loadFromFile(wFile);
+        }
       }
     }
   }
@@ -371,17 +390,49 @@ public final class RecommendationEngine {
     return genreResolver;
   }
 
-  public boolean isEngineV2Enabled(UUID playerUuid) {
-    if (plugin == null || plugin.getConfig() == null) return false;
-    if (plugin.getConfig().getBoolean("recommendations.engine-v2", false)) {
-      return true;
+  private <T> CompletableFuture<List<T>> runWithPermit(
+      Semaphore permit, Supplier<CompletableFuture<List<T>>> supplier) {
+    if (permit == null || supplier == null) {
+      return CompletableFuture.completedFuture(Collections.emptyList());
     }
-    int rollout = plugin.getConfig().getInt("recommendations.engine-v2-rollout-percent", 0);
-    if (rollout <= 0) return false;
-    if (rollout >= 100) return true;
-    if (playerUuid == null) return false;
-    int bucket = Math.floorMod(playerUuid.hashCode(), 100);
-    return bucket < rollout;
+    if (!permit.tryAcquire()) {
+      return CompletableFuture.supplyAsync(
+              () -> {
+                try {
+                  if (!permit.tryAcquire(2500L, TimeUnit.MILLISECONDS)) {
+                    return null;
+                  }
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  return null;
+                }
+                return Boolean.TRUE;
+              },
+              providerExecutor)
+          .thenCompose(
+              acquired -> {
+                if (acquired == null) {
+                  return CompletableFuture.completedFuture(Collections.<T>emptyList());
+                }
+                return invokeAndRelease(permit, supplier);
+              });
+    }
+    return invokeAndRelease(permit, supplier);
+  }
+
+  private static <T> CompletableFuture<List<T>> invokeAndRelease(
+      Semaphore permit, Supplier<CompletableFuture<List<T>>> supplier) {
+    try {
+      CompletableFuture<List<T>> f = supplier.get();
+      if (f == null) {
+        permit.release();
+        return CompletableFuture.completedFuture(Collections.emptyList());
+      }
+      return f.whenComplete((res, ex) -> permit.release());
+    } catch (Throwable t) {
+      permit.release();
+      return CompletableFuture.completedFuture(Collections.emptyList());
+    }
   }
 
   public void shutdown() {
@@ -608,7 +659,9 @@ public final class RecommendationEngine {
                 return CompletableFuture.completedFuture(Collections.<Track>emptyList());
               }
               String radioUrl = "https://www.youtube.com/watch?v=" + id + "&list=RD" + id;
-              return plugin.ytDlp().resolveRadioMix(radioUrl, Collections.emptySet());
+              return runWithPermit(
+                  youtubePermit,
+                  () -> plugin.ytDlp().resolveRadioMix(radioUrl, Collections.emptySet()));
             })
         .thenApply(
             tracks -> {
@@ -744,13 +797,37 @@ public final class RecommendationEngine {
                 }
               }
 
-              // Shuffle and cap at configured familiar-cap (default 15)
-              Collections.shuffle(eligible);
+              // Pre-score eligible familiar tracks by seed/profile relevance + jitter before capping
+              List<String> seedGenres =
+                  (seed != null && seed.artist() != null)
+                      ? getCachedGenresForArtist(seed.artist(), null)
+                      : Collections.emptyList();
+              record FamiliarPreScore(Track track, double score) {}
+              List<FamiliarPreScore> rankedFamiliar = new ArrayList<>(eligible.size());
+              for (Track t : eligible) {
+                double s = RANDOM.nextDouble() * 0.15;
+                if (seed != null && ArtistNames.sameArtist(seed.artist(), t.artist())) {
+                  s += 0.35;
+                }
+                s += 0.35 * profile.getArtistAffinity(t.artist());
+                if (!seedGenres.isEmpty() && t.artist() != null) {
+                  List<String> tGenres = getCachedGenresForArtist(t.artist(), null);
+                  if (!tGenres.isEmpty()) {
+                    double sim =
+                        PlayerTasteProfile.genreCosineSimilarity(
+                            tGenres, profile.getGenreDistribution(), false);
+                    if (sim > 0.0) s += 0.30 * sim;
+                  }
+                }
+                rankedFamiliar.add(new FamiliarPreScore(t, s));
+              }
+              rankedFamiliar.sort((a, b) -> Double.compare(b.score(), a.score()));
+
               int familiarCap =
                   Math.max(0, configInt(config(), "recommendations.candidate-pool.familiar-cap", 15));
-              int limit = Math.min(familiarCap, eligible.size());
+              int limit = Math.min(familiarCap, rankedFamiliar.size());
               for (int i = 0; i < limit; i++) {
-                Track t = eligible.get(i);
+                Track t = rankedFamiliar.get(i).track();
                 candidates.add(
                     new RecommendationCandidate(
                         t,
@@ -777,17 +854,40 @@ public final class RecommendationEngine {
         CompletableFuture.completedFuture(Collections.emptyList());
     List<CompletableFuture<List<RecommendationCandidate>>> genreFutures = new ArrayList<>();
 
-    // Stream A (1): Local catalog same-artist tracks (off caller thread)
+    // Stream A (1): Local catalog same-artist + artist_relations tracks (off caller thread)
     if (plugin != null && plugin.cache() != null && seed != null && seed.artist() != null) {
       localFuture =
           CompletableFuture.supplyAsync(
-                  () -> mapStreamATracks(plugin.cache().getTracksByArtist(seed.artist(), 3), seed),
+                  () -> {
+                    List<Track> combined = new ArrayList<>();
+                    List<Track> sameArtist = plugin.cache().getTracksByArtist(seed.artist(), 3);
+                    if (sameArtist != null) combined.addAll(sameArtist);
+                    Set<String> related = new HashSet<>();
+                    if (profile != null) {
+                      related.addAll(profile.getConnectedArtists(seed.artist()));
+                    }
+                    Map<String, Double> dbRel =
+                        plugin.cache().getArtistRelations(ArtistNames.normalize(seed.artist()));
+                    if (dbRel != null) {
+                      related.addAll(dbRel.keySet());
+                    }
+                    int relAdded = 0;
+                    for (String relArtist : related) {
+                      if (relArtist == null || relArtist.isBlank()) continue;
+                      List<Track> relTracks = plugin.cache().getTracksByArtist(relArtist, 2);
+                      if (relTracks != null && !relTracks.isEmpty()) {
+                        combined.addAll(relTracks);
+                        if (++relAdded >= 3) break;
+                      }
+                    }
+                    return mapStreamATracks(combined, seed);
+                  },
                   providerExecutor)
               .exceptionally(err -> Collections.emptyList());
     }
 
-    // Stream A (2): Spotify artist top tracks if seed artist Spotify ID is known and feature is
-    // available
+    // Stream A (2): Spotify artist top tracks (or YouTube related-artist discovery fallback)
+    boolean spotifyArtistTopUsed = false;
     if (seed != null
         && seed.artist() != null
         && plugin != null
@@ -796,41 +896,53 @@ public final class RecommendationEngine {
       String artistId = plugin.spotify().getKnownArtistId(seed.artist());
       if (artistId != null
           && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.ARTIST_TOP_TRACKS)) {
+        spotifyArtistTopUsed = true;
         spotifyTopFuture =
-            plugin
-                .spotify()
-                .getArtistTopTracks(artistId)
+            runWithPermit(spotifyPermit, () -> plugin.spotify().getArtistTopTracks(artistId))
                 .thenApply(topTracks -> mapStreamATracks(topTracks, seed))
                 .exceptionally(err -> Collections.emptyList());
       }
     }
+    if (!spotifyArtistTopUsed
+        && seed != null
+        && seed.artist() != null
+        && plugin != null
+        && plugin.ytDlp() != null) {
+      String queryArtist = pickDiscoveryArtistQuery(seed.artist(), profile);
+      if (queryArtist != null && !queryArtist.isBlank()) {
+        spotifyTopFuture =
+            searchYouTubeCached(queryArtist + " audio", 5)
+                .thenApply(tracks -> mapYouTubeDiscoveryTracks(
+                    tracks, seed, "Related artist YouTube discovery: " + queryArtist))
+                .exceptionally(err -> Collections.emptyList());
+      }
+    }
 
-    // Stream B: Spotify Micro-genre search if profile has genres (Task 2.2: sample up to 3 genres
-    // without replacement)
+    // Stream B: Micro-genre search (Spotify when configured, YouTube search fallback otherwise)
     if (profile != null && !profile.getGenreDistribution().isEmpty()) {
-      if (plugin != null
-          && plugin.spotify() != null
-          && plugin.spotify().isConfigured()
-          && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.GENRE_SEARCH)) {
-        FileConfiguration cfg = config();
-        double temp = configDouble(cfg, "recommendations.genre-sample-temperature", 1.0);
-        int perGenreLimit =
-            Math.max(
-                1,
-                configIntWithFallback(
-                    cfg,
-                    "recommendations.candidate-pool.per-genre-limit",
-                    "recommendations.per-genre-limit",
-                    12));
+      FileConfiguration cfg = config();
+      double temp = configDouble(cfg, "recommendations.genre-sample-temperature", 1.0);
+      int perGenreLimit =
+          Math.max(
+              1,
+              configIntWithFallback(
+                  cfg,
+                  "recommendations.candidate-pool.per-genre-limit",
+                  "recommendations.per-genre-limit",
+                  12));
+      List<String> sampledGenres = sampleGenres(profile.getGenreDistribution(), 3, temp, RANDOM);
 
-        List<String> sampledGenres = sampleGenres(profile.getGenreDistribution(), 3, temp, RANDOM);
-
-        if (!sampledGenres.isEmpty()) {
+      if (!sampledGenres.isEmpty()) {
+        boolean useSpotifyGenres =
+            plugin != null
+                && plugin.spotify() != null
+                && plugin.spotify().isConfigured()
+                && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.GENRE_SEARCH);
+        if (useSpotifyGenres) {
           for (String genre : sampledGenres) {
             genreFutures.add(
-                plugin
-                    .spotify()
-                    .searchGenreTracks(genre, perGenreLimit)
+                runWithPermit(
+                        spotifyPermit, () -> plugin.spotify().searchGenreTracks(genre, perGenreLimit))
                     .thenApply(
                         genreTracks -> {
                           List<RecommendationCandidate> found = new ArrayList<>();
@@ -850,6 +962,17 @@ public final class RecommendationEngine {
                           }
                           return found;
                         })
+                    .exceptionally(err -> Collections.emptyList()));
+          }
+        } else if (plugin != null && plugin.ytDlp() != null) {
+          int ytLimit = Math.min(6, perGenreLimit);
+          for (String genre : sampledGenres) {
+            genreFutures.add(
+                searchYouTubeCached(genre + " music", ytLimit)
+                    .thenApply(
+                        ytTracks ->
+                            mapYouTubeDiscoveryTracks(
+                                ytTracks, seed, "YouTube genre discovery: " + genre))
                     .exceptionally(err -> Collections.emptyList()));
           }
         }
@@ -880,6 +1003,67 @@ public final class RecommendationEngine {
               }
               return merged;
             });
+  }
+
+  private String pickDiscoveryArtistQuery(String seedArtist, PlayerTasteProfile profile) {
+    if (profile != null && seedArtist != null) {
+      Set<String> connected = profile.getConnectedArtists(seedArtist);
+      if (connected != null && !connected.isEmpty()) {
+        List<String> list = new ArrayList<>(connected);
+        return list.get(RANDOM.nextInt(list.size()));
+      }
+    }
+    if (plugin != null && plugin.cache() != null && seedArtist != null) {
+      Map<String, Double> rels = plugin.cache().getArtistRelations(ArtistNames.normalize(seedArtist));
+      if (rels != null && !rels.isEmpty()) {
+        List<String> list = new ArrayList<>(rels.keySet());
+        return list.get(RANDOM.nextInt(list.size()));
+      }
+    }
+    return seedArtist;
+  }
+
+  private CompletableFuture<List<Track>> searchYouTubeCached(String query, int limit) {
+    if (query == null || query.isBlank() || plugin == null || plugin.ytDlp() == null) {
+      return CompletableFuture.completedFuture(Collections.emptyList());
+    }
+    String key = query.toLowerCase(Locale.ROOT).trim() + "::" + limit;
+    long now = System.currentTimeMillis();
+    CachedSearch cached = ytDiscoveryCache.get(key);
+    if (cached != null && cached.expiresAtMs() > now) {
+      return CompletableFuture.completedFuture(cached.tracks());
+    }
+    return runWithPermit(youtubePermit, () -> plugin.ytDlp().searchTracks(query, limit))
+        .thenApply(
+            tracks -> {
+              List<Track> safe = tracks != null ? List.copyOf(tracks) : Collections.emptyList();
+              if (!safe.isEmpty()) {
+                if (ytDiscoveryCache.size() >= YT_DISCOVERY_CACHE_MAX) {
+                  ytDiscoveryCache.clear();
+                }
+                ytDiscoveryCache.put(key, new CachedSearch(safe, now + YT_DISCOVERY_CACHE_TTL_MS));
+              }
+              return safe;
+            });
+  }
+
+  private List<RecommendationCandidate> mapYouTubeDiscoveryTracks(
+      List<Track> tracks, Track seed, String reason) {
+    List<RecommendationCandidate> out = new ArrayList<>();
+    if (tracks == null) return out;
+    boolean hasCache = plugin != null && plugin.cache() != null;
+    for (Track t : tracks) {
+      if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
+        out.add(
+            new RecommendationCandidate(
+                t,
+                0.0,
+                RecommendationCandidate.Source.DISCOVERY,
+                reason,
+                hasCache && plugin.cache().hasAudio(t.id())));
+      }
+    }
+    return out;
   }
 
   private List<RecommendationCandidate> mapStreamATracks(List<Track> tracks, Track seed) {
@@ -1076,22 +1260,8 @@ public final class RecommendationEngine {
       PlayerTasteProfile profile,
       SessionContext sessionContext,
       MinecraftContextSampler.ContextSnapshot contextSnapshot) {
-    UUID uuid = profile != null ? profile.getPlayerUuid() : null;
-    if (isEngineV2Enabled(uuid)) {
-      return scoreAndRankCandidatesV2(
-          candidates, seed, profile, sessionContext, contextSnapshot, RANDOM);
-    }
-    Track best = scoreAndPickBestLegacy(candidates, seed, profile);
-    if (best != null) {
-      return List.of(
-          new RankedPick(
-              best,
-              RecommendationMode.SIMILAR,
-              RecommendationCandidate.Source.DISCOVERY,
-              "Legacy engine pick",
-              0.50));
-    }
-    return Collections.emptyList();
+    return scoreAndRankCandidatesV2(
+        candidates, seed, profile, sessionContext, contextSnapshot, RANDOM);
   }
 
   Track scoreAndPickBest(
@@ -1554,6 +1724,10 @@ public final class RecommendationEngine {
     Map<String, Integer> rejectionCounts = new ConcurrentHashMap<>();
 
     for (int level = 0; level <= relaxBase.maxLevel(); level++) {
+      if (level >= 4 && !chosenEligible.isEmpty()) {
+        // Never relax duration guardrails if earlier relaxation levels already yielded tracks
+        break;
+      }
       RelaxationParams params = RelaxationParams.forLevel(level, relaxBase);
 
       List<CandidateEvaluation> levelEligible = new ArrayList<>();
@@ -1672,7 +1846,8 @@ public final class RecommendationEngine {
           || (eval.hasGenre && eval.genreCosine >= 0.4)
           || c.source() == RecommendationCandidate.Source.SPOTIFY_GENRE
           || c.source() == RecommendationCandidate.Source.YOUTUBE_RADIO
-          || c.source() == RecommendationCandidate.Source.SERVER_COLLABORATIVE) {
+          || c.source() == RecommendationCandidate.Source.SERVER_COLLABORATIVE
+          || c.source() == RecommendationCandidate.Source.DISCOVERY) {
         similarPool.add(eval);
       }
       if (eval.artistAffinity < 0.2
@@ -1743,6 +1918,23 @@ public final class RecommendationEngine {
     double contextWeight =
         Math.min(0.10, configDouble(cfg, "recommendations.context.weight", 0.08));
 
+    Map<String, TrackCache.TrackFeatures> batchFeatures = Collections.emptyMap();
+    if (contextEnabled && plugin != null && plugin.cache() != null && !activePool.isEmpty()) {
+      List<String> ids = new ArrayList<>(activePool.size());
+      for (CandidateEvaluation ev : activePool) {
+        if (ev.candidate.track() != null && ev.candidate.track().id() != null) {
+          ids.add(ev.candidate.track().id());
+        }
+      }
+      if (!ids.isEmpty()) {
+        Map<String, TrackCache.TrackFeatures> loaded = plugin.cache().getTrackFeaturesBatch(ids);
+        if (loaded != null) {
+          batchFeatures = loaded;
+        }
+      }
+    }
+
+    int currentYear = Year.now().getValue();
     List<RecommendationCandidate> scored = new ArrayList<>();
     Map<String, Map<String, Object>> candidateFeaturesMap = new HashMap<>();
     Map<String, Double> candidateLearnedScoresMap = new HashMap<>();
@@ -1752,7 +1944,7 @@ public final class RecommendationEngine {
       double effectiveNovelty = ev.novelty;
       int candYear = extractReleaseYear(ev.candidate.track().title());
       boolean hasRecent = candYear >= 1950;
-      double recentScore = hasRecent ? calculateRecentReleaseScore(candYear, 2026) : 0.0;
+      double recentScore = hasRecent ? calculateRecentReleaseScore(candYear, currentYear) : 0.0;
       if (hasRecent && effectiveMode == RecommendationMode.EXPLORE) {
         // Boost novelty in EXPLORE mode with recent release feature (Task 4.3)
         effectiveNovelty = (ev.novelty * 0.80) + (recentScore * 0.20);
@@ -1807,8 +1999,11 @@ public final class RecommendationEngine {
         // Minecraft context energy bias (Phase 6)
 
         Double candidateEnergy = null;
-        if (contextEnabled && plugin != null && plugin.cache() != null) {
-          TrackCache.TrackFeatures tf = plugin.cache().getTrackFeatures(ev.candidate.track().id());
+        if (contextEnabled) {
+          TrackCache.TrackFeatures tf = batchFeatures.get(ev.candidate.track().id());
+          if (tf == null && plugin != null && plugin.cache() != null && batchFeatures.isEmpty()) {
+            tf = plugin.cache().getTrackFeatures(ev.candidate.track().id());
+          }
           if (tf != null && tf.energy() != null) {
             candidateEnergy = tf.energy();
           } else {
@@ -2051,102 +2246,6 @@ public final class RecommendationEngine {
       chosen = mmrList.get(0).candidate();
     }
     return new MmrSelection(mmrList, chosen, softmaxTemp);
-  }
-
-  Track scoreAndPickBestLegacy(
-      List<RecommendationCandidate> candidates, Track seed, PlayerTasteProfile profile) {
-    if (candidates == null || candidates.isEmpty()) {
-      return null;
-    }
-    candidates = capCandidatePool(candidates);
-    if (candidates.isEmpty()) {
-      return null;
-    }
-    FileConfiguration cfg = config();
-    int cooldownTracks = configInt(cfg, "recommendations.cooldown-tracks", 20);
-    long cooldownMs = configLong(cfg, "recommendations.cooldown-minutes", 45) * 60_000L;
-    long minDur = configLong(cfg, "recommendations.min-duration-seconds", 60);
-    long maxDur = configLong(cfg, "recommendations.max-duration-seconds", 600);
-    double explorationRatio = configDouble(cfg, "recommendations.exploration-ratio", 0.20);
-    double cacheBonusValue = configDouble(cfg, "recommendations.cache-bonus", 0.05);
-
-    boolean explore = RANDOM.nextDouble() < explorationRatio;
-
-    List<RecommendationCandidate> scored = new ArrayList<>();
-    Set<String> seenIds = new HashSet<>();
-
-    for (RecommendationCandidate c : candidates) {
-      Track t = c.track();
-      if (t == null || t.id() == null) continue;
-      if (seenIds.contains(t.id())) continue;
-      seenIds.add(t.id());
-
-      // 0. STRICT SEED DUPLICATE FILTER: Never recommend the seed track or its remixes/slowed
-      // versions
-      if (seed != null && PlayerTasteProfile.isSameSongOrRemix(t, seed)) {
-        continue;
-      }
-
-      // 1. Duration guardrails
-      if (t.durationSeconds() > 0) {
-        if (t.durationSeconds() < minDur || t.durationSeconds() > maxDur) {
-          continue; // Discard meme clips or multi-hour mixes
-        }
-      }
-
-      // 2. Strict fatigue check (never repeat tracks or duplicate songs heard in last 20 songs or
-      // 45 min)
-      if (profile != null && profile.isFatigued(t, cooldownTracks, cooldownMs)) {
-        continue;
-      }
-
-      // 3. Artist affinity score (0.0 to 1.0)
-      double artistAffinity = profile != null ? profile.getArtistAffinity(t.artist()) : 0.2;
-
-      // 4. Vibe continuity (keeps playback in a consistent Daily Mix cluster)
-      double continuity = 0.5;
-      if (seed != null) {
-        if (ArtistNames.sameArtist(seed.artist(), t.artist())) {
-          continuity = 0.85;
-        } else if (c.source() == RecommendationCandidate.Source.YOUTUBE_RADIO) {
-          continuity = 0.75; // YouTube RD algorithm already clustered it with seed
-        }
-      }
-
-      // 5. Genre match prior (0.0 to 1.0)
-      double genreMatch =
-          (c.source() == RecommendationCandidate.Source.SPOTIFY_GENRE) ? 0.85 : 0.30;
-
-      // 6. Discovery exploration bonus
-      double discovery = (explore && artistAffinity < 0.2) ? 0.8 : 0.1;
-
-      // 7. Base Multi-Objective Score
-      double score =
-          (0.35 * genreMatch) + (0.30 * artistAffinity) + (0.20 * continuity) + (0.15 * discovery);
-
-      // 8. Monopoly vs continuity: graded multiplier over occurrences in last 4 plays
-      if (profile != null) {
-        int occurrences = profile.getRecentArtistCount(t.artist());
-        double monopolyMultiplier = getMonopolyMultiplier(occurrences);
-        score *= monopolyMultiplier;
-      }
-
-      // 9. Cache bonus (already downloaded OGG saves download time)
-      if (c.cachedLocally()) {
-        score += cacheBonusValue;
-      }
-
-      scored.add(new RecommendationCandidate(t, score, c.source(), c.reason(), c.cachedLocally()));
-    }
-
-    if (scored.isEmpty()) {
-      return null;
-    }
-
-    // MMR Diversity and Softmax Selection (Task 2.8)
-    RecommendationCandidate chosen =
-        selectViaMmrAndSoftmax(scored, scored, profile, null, cfg, RANDOM).chosen();
-    return chosen != null ? chosen.track() : scored.get(0).track();
   }
 
   private static String extractYouTubeId(Track track) {

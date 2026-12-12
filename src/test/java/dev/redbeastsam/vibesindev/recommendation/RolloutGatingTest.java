@@ -42,90 +42,31 @@ public class RolloutGatingTest {
   }
 
   @Test
-  @DisplayName("Rollout percent 0 and flag false serves legacy v1 to all players")
-  void testRolloutZeroServesLegacy() {
-    when(config.getBoolean("recommendations.engine-v2", false)).thenReturn(false);
-    when(config.getInt("recommendations.engine-v2-rollout-percent", 0)).thenReturn(0);
+  @DisplayName("scoreAndRankCandidates always runs Engine v2 unconditionally (no legacy v1 path)")
+  void testEngineV2AlwaysActiveForSoloAndParty() {
+    when(config.getDouble("recommendations.softmax-temperature", 0.08)).thenReturn(0.0);
+    when(config.getDouble("recommendations.modes.familiar", 0.30)).thenReturn(0.0);
+    when(config.getDouble("recommendations.modes.similar", 0.50)).thenReturn(1.0);
+    when(config.getDouble("recommendations.modes.explore", 0.20)).thenReturn(0.0);
 
-    for (int i = 0; i < 50; i++) {
-      UUID randomUuid = UUID.randomUUID();
-      assertFalse(
-          engine.isEngineV2Enabled(randomUuid),
-          "Player " + randomUuid + " should NOT receive v2 when rollout is 0%");
-    }
-  }
+    Track seed = new Track("seed", "Seed", "Artist A", 180L, "url0");
+    Track cand = new Track("c1", "Track 1", "Artist B", 180L, "url1");
+    RecommendationCandidate candidate =
+        new RecommendationCandidate(
+            cand, 0.0, RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", false);
 
-  @Test
-  @DisplayName(
-      "Explicit engine-v2 flag true forces v2 for all players regardless of rollout percentage")
-  void testExplicitFlagTrueForcesV2() {
-    when(config.getBoolean("recommendations.engine-v2", false)).thenReturn(true);
-    when(config.getInt("recommendations.engine-v2-rollout-percent", 0)).thenReturn(0);
-
-    for (int i = 0; i < 50; i++) {
-      UUID randomUuid = UUID.randomUUID();
-      assertTrue(
-          engine.isEngineV2Enabled(randomUuid),
-          "Player " + randomUuid + " should receive v2 when flag is true");
-    }
-  }
-
-  @Test
-  @DisplayName("Staged rollout gates v2 based on floorMod(hashCode, 100)")
-  void testStagedRolloutBuckets() {
-    when(config.getBoolean("recommendations.engine-v2", false)).thenReturn(false);
-    when(config.getInt("recommendations.engine-v2-rollout-percent", 0))
-        .thenReturn(25); // 25% rollout
-
-    UUID inBucketUuid = null;
-    UUID outOfBucketUuid = null;
-
-    // Find representative UUIDs for bucket < 25 and bucket >= 25
-    for (int i = 0; i < 1000; i++) {
-      UUID u = UUID.randomUUID();
-      int bucket = Math.floorMod(u.hashCode(), 100);
-      if (bucket < 25 && inBucketUuid == null) {
-        inBucketUuid = u;
-      } else if (bucket >= 25 && outOfBucketUuid == null) {
-        outOfBucketUuid = u;
-      }
-      if (inBucketUuid != null && outOfBucketUuid != null) break;
-    }
-
-    assertNotNull(inBucketUuid);
-    assertNotNull(outOfBucketUuid);
-
-    assertTrue(engine.isEngineV2Enabled(inBucketUuid), "UUID in bucket < 25 must get v2");
-    assertFalse(engine.isEngineV2Enabled(outOfBucketUuid), "UUID in bucket >= 25 must stay on v1");
-  }
-
-  @Test
-  @DisplayName("Party rollout uses party UUID bucket rather than individual player UUID")
-  void testPartyRolloutUsesPartyUuid() {
-    when(config.getBoolean("recommendations.engine-v2", false)).thenReturn(false);
-    when(config.getInt("recommendations.engine-v2-rollout-percent", 0)).thenReturn(50);
-
-    UUID partyUuidInBucket = null;
-    for (int i = 0; i < 1000; i++) {
-      UUID u = UUID.randomUUID();
-      if (Math.floorMod(u.hashCode(), 100) < 50) {
-        partyUuidInBucket = u;
-        break;
-      }
-    }
-    assertNotNull(partyUuidInBucket);
+    PlayerTasteProfile solo = new PlayerTasteProfile(UUID.randomUUID());
+    List<RankedPick> soloPicks = engine.scoreAndRankCandidates(List.of(candidate), seed, solo);
+    assertEquals(1, soloPicks.size());
+    assertTrue(soloPicks.get(0).reason().contains("YOUTUBE_RADIO"));
 
     PlayerTasteProfile p1 = new PlayerTasteProfile(UUID.randomUUID());
     PlayerTasteProfile p2 = new PlayerTasteProfile(UUID.randomUUID());
-
-    // Blend with partyUuidInBucket
-    PlayerTasteProfile partyBlend = PlayerTasteProfile.blend(partyUuidInBucket, List.of(p1, p2));
-
-    assertEquals(
-        partyUuidInBucket, partyBlend.getPlayerUuid(), "Party blend profile must carry party UUID");
-    assertTrue(
-        engine.isEngineV2Enabled(partyBlend.getPlayerUuid()),
-        "Party blend with bucket < 50 must get v2");
+    PlayerTasteProfile partyBlend = PlayerTasteProfile.blend(UUID.randomUUID(), List.of(p1, p2));
+    List<RankedPick> partyPicks =
+        engine.scoreAndRankCandidates(List.of(candidate), seed, partyBlend);
+    assertEquals(1, partyPicks.size());
+    assertTrue(partyPicks.get(0).reason().contains("YOUTUBE_RADIO"));
   }
 
   @Test

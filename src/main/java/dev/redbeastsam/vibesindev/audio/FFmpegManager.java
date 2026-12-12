@@ -10,8 +10,12 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class FFmpegManager {
+  private static final Pattern MEAN_VOLUME_PATTERN =
+      Pattern.compile("mean_volume:\\s*([-+]?\\d+(?:\\.\\d+)?)\\s*dB", Pattern.CASE_INSENSITIVE);
   private final VibesInDevPlugin plugin;
   private final String executable;
   private final Duration timeout;
@@ -106,5 +110,85 @@ public final class FFmpegManager {
           }
         },
         "Could not run FFmpeg");
+  }
+
+  /**
+   * Measures track energy in [0.10, 0.95] via FFmpeg {@code volumedetect}, returning {@code null}
+   * gracefully if the file is missing or measurement fails.
+   */
+  public CompletableFuture<Double> measureEnergy(Path audioFile) {
+    if (audioFile == null || !Files.isRegularFile(audioFile) || ffmpegExecutor.isShutdown()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    try {
+      return ProcessRunner.supplyCancellable(
+          ffmpegExecutor,
+          () -> {
+            if (!Files.isRegularFile(audioFile)) {
+              return null;
+            }
+            List<String> command =
+                List.of(
+                    executable,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-i",
+                    audioFile.toString(),
+                    "-af",
+                    "volumedetect",
+                    "-f",
+                    "null",
+                    "-");
+            try {
+              ProcessRunner.Result result = ProcessRunner.run(command, timeout);
+              if (result.exitCode() != 0) {
+                return null;
+              }
+              Double meanDb = parseMeanVolumeDb(result.stderr());
+              if (meanDb == null) {
+                meanDb = parseMeanVolumeDb(result.stdout());
+              }
+              return meanDb != null ? mapMeanVolumeDbToEnergy(meanDb) : null;
+            } catch (InterruptedException ie) {
+              Thread.currentThread().interrupt();
+              return null;
+            } catch (Exception ignored) {
+              return null;
+            }
+          },
+          "Could not measure audio energy with FFmpeg");
+    } catch (RuntimeException ignored) {
+      return CompletableFuture.completedFuture(null);
+    }
+  }
+
+  public static Double parseMeanVolumeDb(String output) {
+    if (output == null || output.isBlank()) {
+      return null;
+    }
+    Matcher matcher = MEAN_VOLUME_PATTERN.matcher(output);
+    if (!matcher.find()) {
+      return null;
+    }
+    try {
+      double value = Double.parseDouble(matcher.group(1));
+      return Double.isFinite(value) ? value : null;
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  public static double mapMeanVolumeDbToEnergy(double meanVolumeDb) {
+    final double minDb = -36.0;
+    final double maxDb = -6.0;
+    final double minEnergy = 0.10;
+    final double maxEnergy = 0.95;
+
+    if (Double.isNaN(meanVolumeDb)) {
+      return minEnergy;
+    }
+    double normalized = (meanVolumeDb - minDb) / (maxDb - minDb);
+    double clamped = Math.max(0.0, Math.min(1.0, normalized));
+    return minEnergy + clamped * (maxEnergy - minEnergy);
   }
 }

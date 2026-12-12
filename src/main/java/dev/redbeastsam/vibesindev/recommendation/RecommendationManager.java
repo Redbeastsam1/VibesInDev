@@ -49,6 +49,11 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   private final Map<UUID, Long> lastFamiliarSyncAt = new ConcurrentHashMap<>();
   private static final int MAX_ENRICHED_ARTISTS = 5000;
   private final Set<String> enrichedArtists = ConcurrentHashMap.newKeySet();
+  private final java.util.concurrent.atomic.AtomicBoolean rankerTrainingInFlight =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+  private final java.util.concurrent.atomic.AtomicLong lastRankerTrainAttemptAt =
+      new java.util.concurrent.atomic.AtomicLong(0L);
+  private static final long AUTO_TRAIN_COOLDOWN_MS = 6L * 3600_000L;
 
   public RecommendationManager(VibesInDevPlugin plugin) {
     this(plugin, null, java.time.Clock.systemUTC());
@@ -369,7 +374,15 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     profile.recordOutcome(
         track, playedMs, durationMs, outcome, plugin != null ? plugin.getConfig() : null);
 
-    // Task 2.1: Ingest track genres on completion
+    // Task 2.1: Ingest track genres on completion or steer session on early skip
+    List<String> cachedGenres =
+        (genreResolver != null && track.artist() != null)
+            ? genreResolver.getMemoryCachedGenres(track.artist())
+            : Collections.emptyList();
+    if (cachedGenres == null) {
+      cachedGenres = Collections.emptyList();
+    }
+
     double ratio = (durationMs > 0) ? (double) playedMs / durationMs : 0.0;
     if (outcome == Outcome.COMPLETED || ratio >= 0.80) {
       double gain =
@@ -380,12 +393,9 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
                   .getConfig()
                   .getDouble("recommendations.signals.completion-gain", profile.getCompletionGain())
               : profile.getCompletionGain();
-      List<String> cachedGenres = Collections.emptyList();
       if (genreResolver != null && track.artist() != null) {
-        List<String> genres = genreResolver.getMemoryCachedGenres(track.artist());
-        if (genres != null && !genres.isEmpty()) {
-          cachedGenres = genres;
-          profile.ingestArtistGenres(genres, gain);
+        if (!cachedGenres.isEmpty()) {
+          profile.ingestArtistGenres(cachedGenres, gain);
         } else if (plugin != null && plugin.cache() != null) {
           final String artist = track.artist();
           CompletableFuture.runAsync(
@@ -415,6 +425,15 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
       }
 
       triggerArtistEnrichmentAsync(track.artist());
+    } else if (outcome == Outcome.SKIPPED_EARLY) {
+      getOrCreateSessionContext(playerUuid).recordEarlySkip(track, cachedGenres);
+      MusicParty party =
+          (plugin != null && plugin.parties() != null)
+              ? plugin.parties().getPartyByPlayer(playerUuid)
+              : null;
+      if (party != null && party.getMemberCount() > 1) {
+        getOrCreateSessionContext(party.getPartyId()).recordEarlySkip(track, cachedGenres);
+      }
     }
 
     // Task 5.3: Adaptive exploration tuning
@@ -440,6 +459,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
           .cache()
           .updateRecImpressionOutcome(
               imprId, outcomeRatio, outcome != null ? outcome.name() : "UNKNOWN");
+      maybeAutoTrainRankerAsync();
     }
   }
 
@@ -481,7 +501,81 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   public void recordDislike(UUID playerUuid, Track track) {
     if (playerUuid == null || track == null) return;
     getOrCreateProfile(playerUuid).recordDislike(track);
+    List<String> genres =
+        (genreResolver != null && track.artist() != null)
+            ? genreResolver.getMemoryCachedGenres(track.artist())
+            : Collections.emptyList();
+    getOrCreateSessionContext(playerUuid).recordEarlySkip(track, genres);
     saveProfile(playerUuid);
+  }
+
+  private void maybeAutoTrainRankerAsync() {
+    if (plugin == null || plugin.cache() == null || engine == null || engine.learnedRanker() == null) {
+      return;
+    }
+    var cfg = plugin.getConfig();
+    if (cfg == null || !cfg.getBoolean("recommendations.ranker.auto-train", true)) {
+      return;
+    }
+    long now = clock.millis();
+    long last = lastRankerTrainAttemptAt.get();
+    if (last > 0L && (now - last) < AUTO_TRAIN_COOLDOWN_MS) {
+      return;
+    }
+    if (!lastRankerTrainAttemptAt.compareAndSet(last, now)) {
+      return;
+    }
+    trainRankerAsync(false);
+  }
+
+  /** Trains and hot-reloads the in-plugin LearnedRanker from persisted recommendation telemetry. */
+  public CompletableFuture<LearnedRanker.TrainingResult> trainRankerAsync(boolean forceMinimumOverride) {
+    if (plugin == null || plugin.cache() == null || engine == null || engine.learnedRanker() == null) {
+      return CompletableFuture.completedFuture(
+          new LearnedRanker.TrainingResult(false, 0, 0.0, "Recommendation ranker is unavailable."));
+    }
+    if (!rankerTrainingInFlight.compareAndSet(false, true)) {
+      return CompletableFuture.completedFuture(
+          new LearnedRanker.TrainingResult(false, 0, 0.0, "Ranker training is already running."));
+    }
+    var cfg = plugin.getConfig();
+    int retentionDays =
+        (cfg != null) ? Math.max(1, cfg.getInt("recommendations.telemetry.retention-days", 30)) : 30;
+    int minRequired =
+        forceMinimumOverride
+            ? 10
+            : Math.max(
+                10,
+                (cfg != null) ? cfg.getInt("recommendations.ranker.min-labeled-outcomes", 500) : 500);
+    String weightsPath =
+        (cfg != null) ? cfg.getString("recommendations.ranker.weights-file", "ranker_weights.json") : "ranker_weights.json";
+    if (weightsPath == null || weightsPath.isBlank()) {
+      weightsPath = "ranker_weights.json";
+    }
+    java.io.File targetFile = new java.io.File(weightsPath);
+    if (!targetFile.isAbsolute() && plugin.getDataFolder() != null) {
+      targetFile = new java.io.File(plugin.getDataFolder(), weightsPath);
+    }
+    final java.io.File finalTargetFile = targetFile;
+
+    return CompletableFuture.supplyAsync(
+            () -> {
+              try {
+                List<dev.redbeastsam.vibesindev.cache.TrackCache.TrainingSample> samples =
+                    plugin.cache().getLabeledTrainingSamples(retentionDays, 5000);
+                if (samples == null || samples.size() < minRequired) {
+                  int count = samples != null ? samples.size() : 0;
+                  return new LearnedRanker.TrainingResult(
+                      false,
+                      count,
+                      0.0,
+                      "Need at least " + minRequired + " labeled outcomes (have " + count + ").");
+                }
+                return engine.learnedRanker().trainFromSamples(samples, finalTargetFile);
+              } finally {
+                rankerTrainingInFlight.set(false);
+              }
+            });
   }
 
   @Deprecated

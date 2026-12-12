@@ -39,8 +39,7 @@ public class RecommendationConfigWiringTest {
     spotify = mock(SpotifyClient.class);
     config = new YamlConfiguration();
 
-    // Deterministic V2 baseline defaults for tests
-    config.set("recommendations.engine-v2", true);
+    // Deterministic v2 baseline defaults for tests
     config.set("recommendations.softmax-temperature", 0.0);
     config.set("recommendations.modes.familiar", 0.0);
     config.set("recommendations.modes.similar", 1.0);

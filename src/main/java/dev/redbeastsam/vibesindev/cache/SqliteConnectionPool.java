@@ -13,6 +13,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
@@ -23,9 +24,12 @@ import java.util.logging.Logger;
  */
 public final class SqliteConnectionPool implements AutoCloseable {
   public static final int MAX_POOL_SIZE = 4;
+  private static final int MAX_OPEN_ATTEMPTS = 5;
+  private static final long INITIAL_RETRY_DELAY_MS = 15L;
 
   private final String dbUrl;
   private final Object poolLock = new Object();
+  private final Object openLock = new Object();
   private final Deque<Connection> connectionPool = new ArrayDeque<>();
   private volatile boolean poolClosed = false;
 
@@ -41,27 +45,7 @@ public final class SqliteConnectionPool implements AutoCloseable {
       throw new SQLException("SQLite connection pool is closed");
     }
 
-    Connection physical = null;
-    while (!poolClosed) {
-      Connection candidate;
-      synchronized (poolLock) {
-        if (poolClosed) {
-          break;
-        }
-        candidate = connectionPool.pollFirst();
-      }
-      if (candidate == null) {
-        break;
-      }
-      try {
-        if (!candidate.isClosed()) {
-          physical = candidate;
-          break;
-        }
-      } catch (SQLException ignored) {
-        // Discard broken connection
-      }
-    }
+    Connection physical = pollPooledConnection();
 
     if (poolClosed) {
       closeQuietly(physical);
@@ -69,15 +53,14 @@ public final class SqliteConnectionPool implements AutoCloseable {
     }
 
     if (physical == null) {
-      physical = DriverManager.getConnection(dbUrl);
-      if (poolClosed) {
-        closeQuietly(physical);
-        throw new SQLException("SQLite connection pool is closed");
-      }
-      try (Statement pragmaStmt = physical.createStatement()) {
-        pragmaStmt.execute("PRAGMA busy_timeout = 5000;");
-        pragmaStmt.execute("PRAGMA foreign_keys = ON;");
-      } catch (SQLException ignored) {
+      synchronized (openLock) {
+        if (poolClosed) {
+          throw new SQLException("SQLite connection pool is closed");
+        }
+        physical = pollPooledConnection();
+        if (physical == null) {
+          physical = openPhysicalConnection();
+        }
       }
     }
 
@@ -126,6 +109,84 @@ public final class SqliteConnectionPool implements AutoCloseable {
                 throw ite.getCause();
               }
             });
+  }
+
+  private Connection pollPooledConnection() {
+    while (!poolClosed) {
+      Connection candidate;
+      synchronized (poolLock) {
+        if (poolClosed) {
+          return null;
+        }
+        candidate = connectionPool.pollFirst();
+      }
+      if (candidate == null) {
+        return null;
+      }
+      try {
+        if (!candidate.isClosed()) {
+          return candidate;
+        }
+      } catch (SQLException ignored) {
+        // Discard broken connection
+      }
+    }
+    return null;
+  }
+
+  private Connection openPhysicalConnection() throws SQLException {
+    SQLException lastError = null;
+    long delayMs = INITIAL_RETRY_DELAY_MS;
+    for (int attempt = 1; attempt <= MAX_OPEN_ATTEMPTS; attempt++) {
+      if (poolClosed) {
+        throw new SQLException("SQLite connection pool is closed");
+      }
+      try {
+        Connection conn = DriverManager.getConnection(dbUrl);
+        if (poolClosed) {
+          closeQuietly(conn);
+          throw new SQLException("SQLite connection pool is closed");
+        }
+        try (Statement pragmaStmt = conn.createStatement()) {
+          pragmaStmt.execute("PRAGMA busy_timeout = 5000;");
+          pragmaStmt.execute("PRAGMA foreign_keys = ON;");
+        } catch (SQLException ignored) {
+        }
+        return conn;
+      } catch (SQLException e) {
+        lastError = e;
+        if (attempt >= MAX_OPEN_ATTEMPTS || !isTransientOpenException(e)) {
+          throw e;
+        }
+        try {
+          Thread.sleep(delayMs);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+        delayMs = Math.min(100L, delayMs * 2L);
+      }
+    }
+    throw lastError;
+  }
+
+  private static boolean isTransientOpenException(SQLException e) {
+    int code = e.getErrorCode();
+    if (code == 5 || code == 6 || code == 14) {
+      return true;
+    }
+    String msg = e.getMessage();
+    if (msg == null) {
+      return false;
+    }
+    String lower = msg.toLowerCase(Locale.ROOT);
+    return lower.contains("access is denied")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_cantopen")
+        || lower.contains("database is locked")
+        || lower.contains("sharing violation")
+        || lower.contains("being used by another process")
+        || lower.contains("unable to open database");
   }
 
   @Override

@@ -75,15 +75,9 @@ playback:
   preload-next: true
 
 # ==============================================================================
-# Recommendation & Continuous Autoplay Engine v2
+# Recommendation & Continuous Autoplay Engine (v2 Standard)
 # ==============================================================================
 recommendations:
-  # Global toggle for Recommendation Engine v2
-  # When true, all players receive Engine v2 recommendations.
-  # When false, engine-v2-rollout-percent determines staged hash-based rollout.
-  engine-v2: true
-  engine-v2-rollout-percent: 0
-
   # Continuous autoplay default state for players joining the server
   autoplay-default: true
 
@@ -168,7 +162,7 @@ recommendations:
   # Exploration ratio settings and adaptive tuning
   exploration-ratio: 0.20
   exploration:
-    adaptive: false
+    adaptive: true
     min: 0.05
     max: 0.40
     min-outcomes: 10
@@ -234,21 +228,17 @@ recommendations:
     retention-days: 30
     top-n-logged: 20
 
-  # Staged rollout policy
-  rollout:
-    stages: [0, 5, 25, 50, 100]
-    require-human-approval: true
-
-  # Offline learned ranker settings (trained model weights)
+  # Learned ranker settings (auto-trained IPS-weighted logistic regression over telemetry)
   ranker:
-    weights-file: ""
-    shadow: true
+    weights-file: "ranker_weights.json"
+    auto-train: true
+    shadow: false
     blend-alpha: 0.5
-    min-labeled-outcomes: 2000
+    min-labeled-outcomes: 500
 
   # Minecraft gameplay context awareness (environmental energy biasing)
   context:
-    enabled: false
+    enabled: true
     weight: 0.08
 
   # Anti-fatigue cooldowns

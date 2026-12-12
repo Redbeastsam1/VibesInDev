@@ -1,7 +1,7 @@
 # VibesInDev
 
 [![Java](https://img.shields.io/badge/Java-25-orange.svg)](https://adoptium.net/)
-[![Minecraft](https://img.shields.io/badge/Minecraft-26.3-brightgreen.svg)](https://www.minecraft.net/)
+[![Minecraft](https://img.shields.io/badge/Minecraft-26.3%20%7C%2026.4-brightgreen.svg)](https://www.minecraft.net/)
 [![Paper](https://img.shields.io/badge/Platform-Paper%20%2F%20Purpur-blue.svg)](https://papermc.io/)
 [![Fabric](https://img.shields.io/badge/Client-Fabric-lightgrey.svg)](https://fabricmc.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -63,13 +63,14 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
   - **MMR Diversity**: Penalizes repetition against recent plays using Maximal Marginal Relevance.
   - **Gameplay Context**: Biases energy dynamically based on dimension, combat state, underground depth, and boss fights.
 - 🔒 **Zero-Port-Forwarding Spotify OAuth**: Flexible authentication supporting local loopback, Cloudflare Tunnels, and in-game Auth Books.
+- 🧭 **Interactive In-Game GUIs**: Chest menus for Now Playing, Queue management, Play History, Custom Playlists, and Party management via `/music`.
 
 ---
 
 ## Requirements & Prerequisites
 
 ### Server-Side Requirements
-* **Server Software**: Paper, Purpur, or Spigot for **Minecraft 26.3** (Java 25 required).
+* **Server Software**: Paper, Purpur, or Spigot for **Minecraft 26.3 or 26.4** (Java 25 required).
 * **System Binaries**: Both `yt-dlp` and `ffmpeg` must be installed on the machine hosting the Minecraft server:
   * **Windows (via winget)**:
     ```powershell
@@ -95,15 +96,15 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
 * **Minecraft**: Java Edition 26.3 or 26.4 (Java 25).
 * **Fabric Loader**: [Fabric Loader](https://fabricmc.net/use/installer/) installed on the player's launcher.
 * **Fabric API**: Latest [Fabric API](https://modrinth.com/mod/fabric-api) jar in `.minecraft/mods/`.
-* **Companion Mod**: `vibesindev-1.0.4+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.4+<mc_version>.jar` from GitHub Releases) placed in `.minecraft/mods/`.
+* **Companion Mod**: `vibesindev-1.0.5+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar` from GitHub Releases) placed in `.minecraft/mods/`.
 
 ---
 
 ## Step-by-Step Setup Guide
 
 ### 1. Server Installation
-1. Download the latest `VibesInDev-1.0.4.jar` from the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
-2. Place `VibesInDev-1.0.4.jar` into your Minecraft server's `plugins/` directory.
+1. Download the latest `VibesInDev-1.0.5.jar` from the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
+2. Place `VibesInDev-1.0.5.jar` into your Minecraft server's `plugins/` directory.
 3. Start the server once to generate the default configuration file, then shut down or prepare to edit `plugins/VibesInDev/config.yml`.
 4. Verify `tools.yt-dlp` and `tools.ffmpeg` in `config.yml`:
    * If both binaries are in your system's `PATH`, the defaults (`"yt-dlp"` and `"ffmpeg"`) work out of the box.
@@ -178,34 +179,38 @@ If you do not run a tunnel or reverse proxy:
 ### 4. Client Companion Mod Setup (For Players)
 1. Install [Fabric Loader](https://fabricmc.net/) for Minecraft **26.3** or **26.4**.
 2. Download [Fabric API](https://modrinth.com/mod/fabric-api) and place it in `.minecraft/mods/`.
-3. Download `VibesInDev-Client-Fabric-1.0.4+<mc_version>.jar` (or `vibesindev-1.0.4+<mc_version>.jar` if built locally) from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) and place it in `.minecraft/mods/`.
+3. Download `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar` (or `vibesindev-1.0.5+<mc_version>.jar` if built locally) from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) and place it in `.minecraft/mods/`.
 4. Launch Minecraft and join the server. Audio will stream natively through your client!
 
 ---
 
 ## Commands & Permissions
 
+Root command: `/music` (aliases: `/vmusic`, `/vb`; base permission: `vibesindev.use`, default `true`).
+
 | Command | Permission | Description |
 | :--- | :--- | :--- |
-| `/music play <URL/Query>` | `vibesindev.play` | Play or queue a song/playlist from YouTube, SoundCloud, or Spotify |
-| `/music pause` / `/music resume` | `vibesindev.control` | Pause or resume current playback |
-| `/music skip` | `vibesindev.control` | Skip the current track |
-| `/music stop` | `vibesindev.control` | Stop music and clear the personal queue |
-| `/music queue` | `vibesindev.play` | View current track and upcoming queue |
-| `/music volume <0-100>` | `vibesindev.play` | Adjust personal streaming volume |
-| `/music autoplay [on/off]` | `vibesindev.play` | Toggle personal continuous autoplay |
-| `/music why` | `vibesindev.play` | Inspect why the current autoplay track was recommended |
-| `/music like` / `/music dislike` | `vibesindev.play` | Provide explicit preference feedback for taste profiling |
-| `/music party create [name]` | `vibesindev.party` | Create a synchronized group listening party |
-| `/music party join <player/id>` | `vibesindev.party` | Join another player's listening party |
-| `/music party leave` | `vibesindev.party` | Leave the active party |
-| `/music spotify login` | `vibesindev.spotify` | Link your Spotify account for taste profile syncing |
-| `/music spotify code <url/code>` | `vibesindev.spotify` | Complete Spotify OAuth code exchange |
-| `/music spotify sync` | `vibesindev.spotify` | Manually synchronize top tracks, artists, and saved music |
-| `/music spotify status` | `vibesindev.spotify` | View active Spotify authorization status |
-| `/music spotify logout` | `vibesindev.spotify` | Unlink Spotify account and purge session |
-| `/music rec stats [days]` | `vibesindev.admin` | View recommendation engine diagnostic statistics |
-| `/music reload` | `vibesindev.admin` | Reload `config.yml` |
+| `/music` | `vibesindev.use` | Open the main interactive Music Menu GUI |
+| `/music play <URL/Query>` | `vibesindev.play` | Play or queue a song/playlist/album from YouTube, SoundCloud, or Spotify (`vibesindev.spotify` / `vibesindev.spotify.playlist` for Spotify links) |
+| `/music nowplaying` | `vibesindev.use` | Show current track info in chat |
+| `/music pause` / `/music resume` | `vibesindev.pause` | Pause or resume current playback |
+| `/music skip` / `/music previous` | `vibesindev.skip` | Skip forward or play the previous track |
+| `/music seek <time>` | `vibesindev.seek` | Seek to a timestamp (seconds, `MM:SS`, or `HH:MM:SS`) |
+| `/music stop` | `vibesindev.stop` | Stop playback and clear the active queue |
+| `/music queue [add\|remove\|move\|clear]` | `vibesindev.queue` | Open the Queue GUI or manage queued tracks |
+| `/music shuffle` / `/music repeat <off\|track\|queue>` | `vibesindev.use` | Toggle shuffle or set repeat mode (party owner only when in a party) |
+| `/music history` | `vibesindev.play` or `vibesindev.queue` | Open the persistent Play History GUI |
+| `/music playlist [save\|play\|list\|delete]` | `vibesindev.play` / `vibesindev.queue` | Open the Playlists GUI or save/play/list/delete custom playlists |
+| `/music volume [0-100]` | `vibesindev.use` | View or set persistent listening volume |
+| `/music autoplay [on\|off]` | `vibesindev.use` | Toggle personal continuous autoplay |
+| `/music like` / `/music dislike` | `vibesindev.use` | Record explicit feedback (`dislike` also skips) |
+| `/music why` | `vibesindev.use` | Inspect why the last autoplay track was chosen |
+| `/music party create\|invite\|accept\|leave\|disband\|members\|info` | `vibesindev.party.create` / `vibesindev.party.manage` | Create and manage synchronized listening parties |
+| `/music party play\|pause\|resume\|skip\|seek\|stop\|queue\|shuffle\|repeat\|autoplay` | `vibesindev.play` / `vibesindev.pause` / `vibesindev.skip` / `vibesindev.seek` / `vibesindev.stop` / `vibesindev.party.manage` | Control synchronized party playback and queue |
+| `/music party kick\|transfer <player>` | `vibesindev.party.kick` / `vibesindev.party.transfer` | Kick a member or transfer party ownership |
+| `/music spotify <login\|book\|code\|sync\|status\|logout>` | `vibesindev.use` | Link Spotify account, sync taste profile, or unlink |
+| `/music status` / `/music debug [player]` / `/music rec <stats [days]\|train>` | `vibesindev.admin` | View plugin metrics, debug state, and recommendation stats/training |
+| `/music reload` | `vibesindev.admin` | Reload `config.yml` and recommendation settings |
 
 ---
 
@@ -221,7 +226,7 @@ YouTube frequently blocks requests originating from cloud hosting / datacenter I
   or export a Netscape-format cookie file and point `tools.cookies-file: "C:/path/to/cookies.txt"`.
 
 #### Q: Players can't hear any music.
-1. Ensure the player has installed `vibesindev-1.0.4+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.4+<mc_version>.jar`) and `fabric-api` in their local client `.minecraft/mods/` folder.
+1. Ensure the player has installed `vibesindev-1.0.5+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar`) and `fabric-api` in their local client `.minecraft/mods/` folder.
 2. Ensure their in-game volume for **Jukebox / Note Blocks** and **Master Volume** is turned up.
 3. Test running `/music volume 100`.
 

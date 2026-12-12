@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -916,6 +917,10 @@ public final class TrackCache implements AutoCloseable {
     return recommendationDao.getTrackFeatures(trackId);
   }
 
+  public Map<String, TrackFeatures> getTrackFeaturesBatch(Collection<String> trackIds) {
+    return recommendationDao.getTrackFeaturesBatch(trackIds);
+  }
+
   // =======================================================
   // TASTE PROFILE PERSISTENCE
   // =======================================================
@@ -1092,6 +1097,13 @@ public final class TrackCache implements AutoCloseable {
       Map<String, Integer> modeCounts,
       Map<String, Integer> sourceCounts,
       Map<String, Integer> relaxationLevels) {}
+
+  public record TrainingSample(
+      String featuresJson, double selectionProbability, double completion, String outcome) {}
+
+  public List<TrainingSample> getLabeledTrainingSamples(int windowDays, int limit) {
+    return recommendationDao.getLabeledTrainingSamples(windowDays, limit);
+  }
 
   public TelemetryStats getRecommendationStats(int lastDays) {
     return recommendationDao.getRecommendationStats(lastDays);

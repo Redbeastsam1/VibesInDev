@@ -123,11 +123,46 @@ final class AdminCommandHandler {
 
   void rec(CommandSender sender, String[] args) {
     if (!CommandUtils.requirePerm(sender, "vibesindev.admin")) return;
-    if (args.length >= 2 && args[1].equalsIgnoreCase("stats")) {
-      recStats(sender, Arrays.copyOfRange(args, 1, args.length));
+    if (args.length >= 2) {
+      if (args[1].equalsIgnoreCase("stats")) {
+        recStats(sender, Arrays.copyOfRange(args, 1, args.length));
+        return;
+      }
+      if (args[1].equalsIgnoreCase("train")) {
+        recTrain(sender);
+        return;
+      }
+    }
+    sender.sendMessage(ChatColor.RED + "Usage: /music rec <stats [days]|train>");
+  }
+
+  private void recTrain(CommandSender sender) {
+    if (plugin.recommendations() == null) {
+      sender.sendMessage(ChatColor.RED + "Recommendation system is not available.");
       return;
     }
-    sender.sendMessage(ChatColor.RED + "Usage: /music rec stats [days]");
+    sender.sendMessage(ChatColor.GRAY + "Training learned ranker from recommendation telemetry...");
+    plugin
+        .recommendations()
+        .trainRankerAsync(true)
+        .thenAccept(
+            result ->
+                CommandUtils.runSync(
+                    plugin,
+                    sender,
+                    () -> {
+                      if (result.trained()) {
+                        sender.sendMessage(
+                            ChatColor.GREEN
+                                + "✓ LearnedRanker trained on "
+                                + result.sampleCount()
+                                + " samples (avg log-loss: "
+                                + String.format(Locale.ROOT, "%.4f", result.avgLogLoss())
+                                + ").");
+                      } else {
+                        sender.sendMessage(ChatColor.YELLOW + result.message());
+                      }
+                    }));
   }
 
   void recStats(CommandSender sender, String[] args) {
@@ -246,6 +281,16 @@ final class AdminCommandHandler {
     sendCountsIfPresent(sender, "Modes: ", stats.modeCounts());
     sendCountsIfPresent(sender, "Selected Sources: ", stats.sourceCounts());
     sendCountsIfPresent(sender, "Relaxation: ", stats.relaxationLevels());
+    if (plugin.recommendations() != null && plugin.recommendations().engine() != null) {
+      var ranker = plugin.recommendations().engine().learnedRanker();
+      if (ranker != null) {
+        String state =
+            ranker.isLoaded()
+                ? (ranker.isShadowMode() ? "Loaded (Shadow)" : "Active (" + ranker.getVersion() + ")")
+                : "Not loaded (Heuristic baseline)";
+        sender.sendMessage(ChatColor.GRAY + "Learned Ranker: " + ChatColor.WHITE + state);
+      }
+    }
   }
 
   private void sendCountsIfPresent(

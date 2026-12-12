@@ -276,6 +276,7 @@ public final class TrackPreparationCoordinator {
                           throw new RuntimeException("Could not write track metadata", e);
                         }
 
+                        scheduleEnergyMeasurementIfNeeded(track.id(), path);
                         return path;
                       });
             });
@@ -293,5 +294,32 @@ public final class TrackPreparationCoordinator {
         });
 
     return pipeline;
+  }
+
+  private void scheduleEnergyMeasurementIfNeeded(String trackId, Path path) {
+    if (trackId == null || path == null) {
+      return;
+    }
+    try {
+      var cache = plugin.cache();
+      var ffmpeg = plugin.ffmpeg();
+      if (cache == null || ffmpeg == null || cache.getTrackFeatures(trackId) != null) {
+        return;
+      }
+      CompletableFuture<Double> energyFuture = ffmpeg.measureEnergy(path);
+      if (energyFuture == null) {
+        return;
+      }
+      energyFuture.whenComplete(
+          (energy, error) -> {
+            if (error == null && energy != null) {
+              try {
+                cache.saveTrackFeatures(trackId, null, null, null, energy);
+              } catch (Exception ignored) {
+              }
+            }
+          });
+    } catch (Exception ignored) {
+    }
   }
 }

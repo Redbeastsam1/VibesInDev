@@ -11,8 +11,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -243,6 +245,15 @@ public final class RecommendationDao {
         "[VibesInDev] Error saving track features");
   }
 
+  private static TrackCache.TrackFeatures readTrackFeatures(ResultSet rs) throws SQLException {
+    return new TrackCache.TrackFeatures(
+        getNullableDouble(rs, "loudness"),
+        getNullableDouble(rs, "dynamic_range"),
+        getNullableDouble(rs, "bpm"),
+        getNullableDouble(rs, "energy"),
+        rs.getLong("computed_at"));
+  }
+
   public TrackCache.TrackFeatures getTrackFeatures(String trackId) {
     if (trackId == null || trackId.isBlank()) return null;
     String sql =
@@ -251,18 +262,56 @@ public final class RecommendationDao {
     return pool.query(
         sql,
         ps -> ps.setString(1, trackId),
-        rs ->
-            rs.next()
-                ? new TrackCache.TrackFeatures(
-                    getNullableDouble(rs, "loudness"),
-                    getNullableDouble(rs, "dynamic_range"),
-                    getNullableDouble(rs, "bpm"),
-                    getNullableDouble(rs, "energy"),
-                    rs.getLong("computed_at"))
-                : null,
+        rs -> rs.next() ? readTrackFeatures(rs) : null,
         null,
         logger,
         "[VibesInDev] Error querying track features");
+  }
+
+  public Map<String, TrackCache.TrackFeatures> getTrackFeaturesBatch(Collection<String> trackIds) {
+    if (trackIds == null || trackIds.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    List<String> uniqueIds = new ArrayList<>();
+    Set<String> seen = new HashSet<>();
+    for (String id : trackIds) {
+      if (id != null && !id.isBlank() && seen.add(id)) {
+        uniqueIds.add(id);
+      }
+    }
+    if (uniqueIds.isEmpty()) {
+      return Collections.emptyMap();
+    }
+
+    Map<String, TrackCache.TrackFeatures> result = new HashMap<>();
+    final int chunkSize = 500;
+    try (Connection conn = pool.getConnection()) {
+      for (int start = 0; start < uniqueIds.size(); start += chunkSize) {
+        int end = Math.min(uniqueIds.size(), start + chunkSize);
+        List<String> chunk = uniqueIds.subList(start, end);
+        String placeholders = String.join(", ", Collections.nCopies(chunk.size(), "?"));
+        String sql =
+            "SELECT track_id, loudness, dynamic_range, bpm, energy, computed_at FROM"
+                + " track_features WHERE track_id IN ("
+                + placeholders
+                + ")";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          for (int i = 0; i < chunk.size(); i++) {
+            ps.setString(i + 1, chunk.get(i));
+          }
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              result.put(rs.getString("track_id"), readTrackFeatures(rs));
+            }
+          }
+        }
+      }
+    } catch (SQLException e) {
+      if (!pool.isClosed()) {
+        logWarning("[VibesInDev] Error batch querying track features: " + e.getMessage());
+      }
+    }
+    return result;
   }
 
   // =======================================================
@@ -638,6 +687,32 @@ public final class RecommendationDao {
             }
           }
         });
+  }
+
+  public List<TrackCache.TrainingSample> getLabeledTrainingSamples(int windowDays, int limit) {
+    if (limit <= 0) {
+      return new ArrayList<>();
+    }
+    long cutoff = System.currentTimeMillis() - (Math.max(1, windowDays) * 86_400_000L);
+    String sql =
+        "SELECT c.features_json, c.selection_probability, COALESCE(i.completion, 0.0) AS"
+            + " completion, i.outcome FROM rec_candidates c JOIN rec_impressions i ON"
+            + " c.impression_id = i.impression_id WHERE c.selected = 1 AND i.outcome IS NOT NULL"
+            + " AND i.ts >= ? ORDER BY i.ts DESC LIMIT ?";
+    return pool.queryList(
+        sql,
+        ps -> {
+          ps.setLong(1, cutoff);
+          ps.setInt(2, limit);
+        },
+        rs ->
+            new TrackCache.TrainingSample(
+                rs.getString("features_json"),
+                rs.getDouble("selection_probability"),
+                rs.getDouble("completion"),
+                rs.getString("outcome")),
+        logger,
+        "[VibesInDev] Error querying labeled training samples");
   }
 
   public TrackCache.TelemetryStats getRecommendationStats(int lastDays) {

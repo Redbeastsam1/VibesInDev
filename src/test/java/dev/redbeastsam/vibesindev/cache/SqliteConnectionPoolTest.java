@@ -19,6 +19,37 @@ import org.junit.jupiter.api.io.TempDir;
 
 public class SqliteConnectionPoolTest {
 
+  @Test
+  void closedHandleCannotOperateOnReusedConnection(@TempDir Path tempDir) throws Exception {
+    try (SqliteConnectionPool pool = new SqliteConnectionPool(sqliteUrl(tempDir, "handles.db"))) {
+      Connection old = pool.getConnection();
+      old.close();
+      try (Connection current = pool.getConnection()) {
+        assertThrows(SQLException.class, old::createStatement);
+        assertFalse(current.isClosed());
+      }
+    }
+  }
+
+  @Test
+  void uncheckedFailureRollsBackTransaction(@TempDir Path tempDir) throws Exception {
+    try (SqliteConnectionPool pool = new SqliteConnectionPool(sqliteUrl(tempDir, "rollback.db"));
+        Connection conn = pool.getConnection();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE items (id INTEGER)");
+      assertThrows(IllegalStateException.class, () -> SqliteConnectionPool.inTransaction(conn, c -> {
+        try (Statement insert = c.createStatement()) {
+          insert.execute("INSERT INTO items VALUES (1)");
+        }
+        throw new IllegalStateException("failure");
+      }));
+      try (ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM items")) {
+        assertTrue(rs.next());
+        assertEquals(0, rs.getInt(1));
+      }
+    }
+  }
+
   private static String sqliteUrl(Path tempDir, String fileName) {
     return "jdbc:sqlite:" + tempDir.resolve(fileName).toAbsolutePath();
   }

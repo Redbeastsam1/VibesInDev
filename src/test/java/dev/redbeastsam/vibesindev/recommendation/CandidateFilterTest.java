@@ -7,6 +7,13 @@ import org.junit.jupiter.api.Test;
 
 public class CandidateFilterTest {
   @Test
+  void remixPreferenceFollowsTheSeedVersion() {
+    assertEquals(0.5, CandidateFilter.evaluateQuality("Song (Remix)", "Studio Song", "Artist", null), 1e-6);
+    assertEquals(1.0, CandidateFilter.evaluateQuality("Song (Remix)", "Other (Remix)", "Artist", null), 1e-6);
+    assertEquals(0.5, CandidateFilter.evaluateQuality("Song (Remix)", "Other (Live)", "Artist", null), 1e-6);
+  }
+
+  @Test
   public void testBlacklistedTitlesRejected() {
     List<String> junkTitles =
         List.of(

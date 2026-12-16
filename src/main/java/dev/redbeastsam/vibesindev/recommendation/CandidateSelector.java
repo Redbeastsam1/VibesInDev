@@ -63,6 +63,15 @@ public final class CandidateSelector {
 
     List<RecommendationCandidate> pool = new ArrayList<>(candidates);
     Collections.sort(pool);
+    // Multiple providers can return the same recording under different IDs. Keep
+    // its highest-scoring candidate so duplicate uploads do not crowd out variety.
+    List<RecommendationCandidate> unique = new ArrayList<>();
+    for (RecommendationCandidate candidate : pool) {
+      boolean duplicate = unique.stream()
+          .anyMatch(existing -> RecordingIdentity.sameRecording(existing.track(), candidate.track()));
+      if (!duplicate) unique.add(candidate);
+    }
+    pool = unique;
     if (pool.size() > 15) {
       pool = new ArrayList<>(pool.subList(0, 15));
     }

@@ -23,6 +23,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.logging.Logger;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
@@ -104,6 +107,29 @@ public class SpotifyAuthServerTest {
     when(p.getUniqueId()).thenReturn(uuid);
     when(p.isOnline()).thenReturn(false);
     return p;
+  }
+
+  @Test
+  void concurrentCallbacksConsumeStateOnlyOnce() throws Exception {
+    UUID playerId = UUID.randomUUID();
+    Player player = mockPlayer(playerId);
+    authServer.putPendingStateForTest("shared-state", playerId, System.currentTimeMillis() + 60_000);
+    CountDownLatch start = new CountDownLatch(1);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      java.util.concurrent.Callable<Boolean> attempt = () -> {
+        start.await();
+        try {
+          authServer.consumeValidState("shared-state", player, true);
+          return true;
+        } catch (SecurityException expected) {
+          return false;
+        }
+      };
+      Future<Boolean> first = executor.submit(attempt);
+      Future<Boolean> second = executor.submit(attempt);
+      start.countDown();
+      assertNotEquals(first.get(), second.get(), "Exactly one callback must consume the state");
+    }
   }
 
   @Test

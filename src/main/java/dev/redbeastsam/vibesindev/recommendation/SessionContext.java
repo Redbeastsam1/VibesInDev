@@ -20,7 +20,7 @@ public final class SessionContext {
   public record CompletedTrack(
       Track track, List<String> genres, int releaseYear, String language) {}
 
-  private record SkippedEntry(String artistNorm, List<String> genres) {}
+  private record SkippedEntry(String artistNorm, List<String> genres, long completedAt) {}
 
   private static final int MAX_COMPLETED_TRACKS = 8;
   private static final int MAX_EARLY_SKIPS = 6;
@@ -30,6 +30,7 @@ public final class SessionContext {
   private final Map<String, Double> genreCentroid = new HashMap<>();
   private final Deque<SkippedEntry> earlySkips = new ArrayDeque<>();
   private final Map<String, Double> skippedGenreCentroid = new HashMap<>();
+  private long completedCount;
   private Random random = new Random();
   private MinecraftContextSampler.ContextSnapshot minecraftContext;
 
@@ -54,6 +55,8 @@ public final class SessionContext {
     while (completedTracks.size() > MAX_COMPLETED_TRACKS) {
       completedTracks.removeLast();
     }
+    completedCount++;
+    recalculateSkippedGenreCentroid();
     recalculateGenreCentroid();
   }
 
@@ -65,7 +68,7 @@ public final class SessionContext {
       return;
     }
 
-    earlySkips.addFirst(new SkippedEntry(artistNorm, cleanGenres));
+    earlySkips.addFirst(new SkippedEntry(artistNorm, cleanGenres, completedCount));
     while (earlySkips.size() > MAX_EARLY_SKIPS) {
       earlySkips.removeLast();
     }
@@ -81,11 +84,19 @@ public final class SessionContext {
   }
 
   private void recalculateSkippedGenreCentroid() {
-    List<List<String>> history = new ArrayList<>(earlySkips.size());
+    skippedGenreCentroid.clear();
+    int index = 0;
     for (SkippedEntry se : earlySkips) {
-      history.add(se.genres());
+      double weight = Math.pow(GENRE_DECAY_FACTOR, index++)
+          * Math.pow(0.75, completedCount - se.completedAt());
+      if (!se.genres().isEmpty()) {
+        for (String genre : se.genres()) {
+          skippedGenreCentroid.merge(genre, weight / se.genres().size(), Double::sum);
+        }
+      }
     }
-    populateDecayedCentroid(history, skippedGenreCentroid);
+    double norm = Math.sqrt(skippedGenreCentroid.values().stream().mapToDouble(v -> v * v).sum());
+    if (norm > 0) skippedGenreCentroid.replaceAll((genre, mass) -> mass / norm);
   }
 
   private static void populateDecayedCentroid(
@@ -239,7 +250,7 @@ public final class SessionContext {
       for (SkippedEntry skipped : earlySkips) {
         if (!skipped.artistNorm().isEmpty()
             && ArtistNames.sameArtist(candArtist, skipped.artistNorm())) {
-          double decay = Math.pow(0.75, idx);
+          double decay = Math.pow(0.75, idx + completedCount - skipped.completedAt());
           artistPenalty = Math.max(artistPenalty, 0.35 * decay);
           break;
         }
@@ -252,10 +263,16 @@ public final class SessionContext {
       double skipGenreCos =
           PlayerTasteProfile.genreCosineSimilarity(candidateGenres, skippedGenreCentroid, true);
       if (skipGenreCos >= 0.25) {
-        genrePenalty = 0.30 * skipGenreCos;
+        long mostRecentGenreSkip = earlySkips.stream()
+            .filter(entry -> !entry.genres().isEmpty())
+            .findFirst().orElseThrow().completedAt();
+        genrePenalty = 0.30 * skipGenreCos
+            * Math.pow(0.75, completedCount - mostRecentGenreSkip);
       }
     }
 
+    // A skip is a short-term signal, not a permanent dislike. Successful listening
+    // gradually restores the affected artists and genres to the session mix.
     return Math.min(0.60, artistPenalty + genrePenalty);
   }
 

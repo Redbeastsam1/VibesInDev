@@ -852,6 +852,8 @@ public final class RecommendationEngine {
         CompletableFuture.completedFuture(Collections.emptyList());
     CompletableFuture<List<RecommendationCandidate>> spotifyTopFuture =
         CompletableFuture.completedFuture(Collections.emptyList());
+    CompletableFuture<List<RecommendationCandidate>> relatedDiscoveryFuture =
+        CompletableFuture.completedFuture(Collections.emptyList());
     List<CompletableFuture<List<RecommendationCandidate>>> genreFutures = new ArrayList<>();
 
     // Stream A (1): Local catalog same-artist + artist_relations tracks (off caller thread)
@@ -903,14 +905,14 @@ public final class RecommendationEngine {
                 .exceptionally(err -> Collections.emptyList());
       }
     }
-    if (!spotifyArtistTopUsed
-        && seed != null
+    if (seed != null
         && seed.artist() != null
         && plugin != null
         && plugin.ytDlp() != null) {
       String queryArtist = pickDiscoveryArtistQuery(seed.artist(), profile);
-      if (queryArtist != null && !queryArtist.isBlank()) {
-        spotifyTopFuture =
+      if (queryArtist != null && !queryArtist.isBlank()
+          && (!spotifyArtistTopUsed || !ArtistNames.sameArtist(queryArtist, seed.artist()))) {
+        relatedDiscoveryFuture =
             searchYouTubeCached(queryArtist + " audio", 5)
                 .thenApply(tracks -> mapYouTubeDiscoveryTracks(
                     tracks, seed, "Related artist YouTube discovery: " + queryArtist))
@@ -982,10 +984,12 @@ public final class RecommendationEngine {
     List<CompletableFuture<?>> all = new ArrayList<>(2 + genreFutures.size());
     all.add(localFuture);
     all.add(spotifyTopFuture);
+    all.add(relatedDiscoveryFuture);
     all.addAll(genreFutures);
 
     final CompletableFuture<List<RecommendationCandidate>> finalLocal = localFuture;
     final CompletableFuture<List<RecommendationCandidate>> finalSpotifyTop = spotifyTopFuture;
+    final CompletableFuture<List<RecommendationCandidate>> finalRelatedDiscovery = relatedDiscoveryFuture;
 
     return CompletableFuture.allOf(all.toArray(new CompletableFuture<?>[0]))
         .thenApply(
@@ -998,6 +1002,9 @@ public final class RecommendationEngine {
               for (RecommendationCandidate c : finalSpotifyTop.join()) {
                 addUniqueStreamACandidate(merged, c);
               }
+              for (RecommendationCandidate c : finalRelatedDiscovery.join()) {
+                addUniqueStreamACandidate(merged, c);
+              }
               for (CompletableFuture<List<RecommendationCandidate>> gf : genreFutures) {
                 merged.addAll(gf.join());
               }
@@ -1005,22 +1012,51 @@ public final class RecommendationEngine {
             });
   }
 
+  static Double energyTransitionMatch(Double seedEnergy, Double candidateEnergy) {
+    if (seedEnergy == null || candidateEnergy == null
+        || !Double.isFinite(seedEnergy) || !Double.isFinite(candidateEnergy)
+        || seedEnergy < 0.0 || seedEnergy > 1.0
+        || candidateEnergy < 0.0 || candidateEnergy > 1.0) return null;
+    return 1.0 - Math.abs(seedEnergy - candidateEnergy);
+  }
+
   private String pickDiscoveryArtistQuery(String seedArtist, PlayerTasteProfile profile) {
+    Map<String, Double> connected = new HashMap<>();
     if (profile != null && seedArtist != null) {
-      Set<String> connected = profile.getConnectedArtists(seedArtist);
-      if (connected != null && !connected.isEmpty()) {
-        List<String> list = new ArrayList<>(connected);
-        return list.get(RANDOM.nextInt(list.size()));
-      }
+      connected.putAll(profile.getConnectedArtistsWithStrengths(seedArtist));
     }
-    if (plugin != null && plugin.cache() != null && seedArtist != null) {
+    if (connected.isEmpty() && plugin != null && plugin.cache() != null && seedArtist != null) {
       Map<String, Double> rels = plugin.cache().getArtistRelations(ArtistNames.normalize(seedArtist));
-      if (rels != null && !rels.isEmpty()) {
-        List<String> list = new ArrayList<>(rels.keySet());
-        return list.get(RANDOM.nextInt(list.size()));
-      }
+      if (rels != null) rels.forEach((artist, strength) -> {
+        if (artist != null && strength != null) connected.merge(artist, strength, Math::max);
+      });
     }
-    return seedArtist;
+    return chooseDiscoveryArtist(seedArtist, connected, profile, RANDOM);
+  }
+
+  static String chooseDiscoveryArtist(
+      String seedArtist, Map<String, Double> connected, PlayerTasteProfile profile, Random random) {
+    List<String> artists = connected.keySet().stream()
+        .filter(artist -> artist != null && !artist.isBlank()
+            && !ArtistNames.sameArtist(artist, seedArtist)
+            && connected.get(artist) != null && Double.isFinite(connected.get(artist))
+            && connected.get(artist) > 0.0)
+        .sorted().toList();
+    double total = 0.0;
+    double[] weights = new double[artists.size()];
+    for (int i = 0; i < artists.size(); i++) {
+      String artist = artists.get(i);
+      int recent = profile == null ? 0 : profile.getRecentArtistCount(artist);
+      weights[i] = Math.min(1.0, connected.get(artist)) / (1.0 + 3.0 * recent);
+      total += weights[i];
+    }
+    if (total <= 0.0) return seedArtist;
+    double draw = random.nextDouble() * total;
+    for (int i = 0; i < artists.size(); i++) {
+      draw -= weights[i];
+      if (draw < 0.0) return artists.get(i);
+    }
+    return artists.get(artists.size() - 1);
   }
 
   private CompletableFuture<List<Track>> searchYouTubeCached(String query, int limit) {
@@ -1917,10 +1953,14 @@ public final class RecommendationEngine {
     boolean contextEnabled = configBoolean(cfg, "recommendations.context.enabled", false);
     double contextWeight =
         Math.min(0.10, configDouble(cfg, "recommendations.context.weight", 0.08));
+    double transitionWeight = Math.max(0.0, Math.min(0.15,
+        configDouble(cfg, "recommendations.energy-transition-weight", 0.08)));
 
     Map<String, TrackCache.TrackFeatures> batchFeatures = Collections.emptyMap();
-    if (contextEnabled && plugin != null && plugin.cache() != null && !activePool.isEmpty()) {
+    if ((contextEnabled || transitionWeight > 0.0)
+        && plugin != null && plugin.cache() != null && !activePool.isEmpty()) {
       List<String> ids = new ArrayList<>(activePool.size());
+      if (seed != null && seed.id() != null) ids.add(seed.id());
       for (CandidateEvaluation ev : activePool) {
         if (ev.candidate.track() != null && ev.candidate.track().id() != null) {
           ids.add(ev.candidate.track().id());
@@ -1933,6 +1973,9 @@ public final class RecommendationEngine {
         }
       }
     }
+    TrackCache.TrackFeatures seedFeatures =
+        seed == null || seed.id() == null ? null : batchFeatures.get(seed.id());
+    Double seedEnergy = seedFeatures == null ? null : seedFeatures.energy();
 
     int currentYear = Year.now().getValue();
     List<RecommendationCandidate> scored = new ArrayList<>();
@@ -1999,20 +2042,29 @@ public final class RecommendationEngine {
         // Minecraft context energy bias (Phase 6)
 
         Double candidateEnergy = null;
-        if (contextEnabled) {
+        Double measuredCandidateEnergy = null;
+        if (contextEnabled || transitionWeight > 0.0) {
           TrackCache.TrackFeatures tf = batchFeatures.get(ev.candidate.track().id());
           if (tf == null && plugin != null && plugin.cache() != null && batchFeatures.isEmpty()) {
             tf = plugin.cache().getTrackFeatures(ev.candidate.track().id());
           }
           if (tf != null && tf.energy() != null) {
             candidateEnergy = tf.energy();
-          } else {
+            measuredCandidateEnergy = tf.energy();
+          } else if (contextEnabled) {
             List<String> cGenres =
                 getCachedGenresForArtist(ev.candidate.track().artist(), candidateGenreCache);
             if (!cGenres.isEmpty()) {
               candidateEnergy = estimateEnergyFromGenre(cGenres);
             }
           }
+        }
+
+        // Only compare measured energies: unknown values must not be treated as silence.
+        Double energyMatch = energyTransitionMatch(seedEnergy, measuredCandidateEnergy);
+        if (energyMatch != null && transitionWeight > 0.0) {
+          finalScore = Math.max(0.0, Math.min(1.0,
+              finalScore + (energyMatch - 0.5) * transitionWeight));
         }
 
         Double contextMatch = null;
@@ -2024,6 +2076,7 @@ public final class RecommendationEngine {
 
         feat.put("contextMatch", contextMatch);
         feat.put("candidateEnergy", candidateEnergy);
+        feat.put("energyTransitionMatch", energyMatch);
         feat.put("targetEnergy", contextSnapshot != null ? contextSnapshot.targetEnergy() : null);
 
         candidateLearnedScoresMap.put(ev.candidate.track().id(), learnedScore);
@@ -2059,9 +2112,8 @@ public final class RecommendationEngine {
 
     // MMR Diversity and Softmax Selection (Task 2.8)
     Collections.sort(scored);
-    List<RecommendationCandidate> top15 = scored.subList(0, Math.min(15, scored.size()));
     MmrSelection mmrSel =
-        selectViaMmrAndSoftmax(scored, top15, profile, candidateGenreCache, cfg, rng);
+        selectViaMmrAndSoftmax(scored, scored, profile, candidateGenreCache, cfg, rng);
     List<CandidateSelector.MmrCandidate> mmrList = mmrSel.mmrList();
     RecommendationCandidate chosen = mmrSel.chosen();
     if (chosen == null) {

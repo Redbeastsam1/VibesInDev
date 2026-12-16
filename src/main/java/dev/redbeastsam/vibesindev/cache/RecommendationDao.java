@@ -583,7 +583,7 @@ public final class RecommendationDao {
       long latencyMs,
       String selectedTrackId,
       List<TrackCache.CandidateTelemetry> candidates) {
-    asyncTasks.submit(
+    asyncTasks.submitSerial(
         () -> {
           String insertImpression =
               "INSERT INTO rec_impressions (impression_id, ts, player_uuid, party_uuid,"
@@ -651,7 +651,7 @@ public final class RecommendationDao {
 
   public void updateRecImpressionOutcome(String impressionId, double completion, String outcome) {
     if (impressionId == null || impressionId.isBlank() || pool.isClosed()) return;
-    asyncTasks.submit(
+    asyncTasks.submitSerial(
         () ->
             pool.update(
                 "UPDATE rec_impressions SET completion = ?, outcome = ? WHERE impression_id = ?",
@@ -666,7 +666,7 @@ public final class RecommendationDao {
 
   public void pruneRecTelemetry(int retentionDays) {
     if (retentionDays <= 0 || pool.isClosed()) return;
-    asyncTasks.submit(
+    asyncTasks.submitSerial(
         () -> {
           long cutoff = System.currentTimeMillis() - (retentionDays * 86_400_000L);
           String deleteImpr = "DELETE FROM rec_impressions WHERE ts < ?";

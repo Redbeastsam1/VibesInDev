@@ -16,7 +16,13 @@ public final class CandidateFilter {
 
   private static final Pattern VERSION_OR_LIVE =
       Pattern.compile(
-          "(?i)(?U)\\b(live|concert|session|acoustic|cover|sped up|slowed|nightcore|8d)\\b");
+          "(?i)(?U)\\b(live|concert|session|acoustic|cover|remix|sped up|slowed|nightcore|8d)\\b");
+
+  private static final List<Pattern> VERSION_GROUPS =
+      List.of("live|concert|session", "acoustic", "cover", "remix",
+              "sped up|nightcore", "slowed", "8d").stream()
+          .map(group -> Pattern.compile("(?i)(?U)\\b(?:" + group + ")\\b"))
+          .toList();
 
   public static boolean matchesBlacklist(String title) {
     if (title == null || title.isBlank()) return true;
@@ -26,6 +32,14 @@ public final class CandidateFilter {
   public static boolean isVersionOrLive(String title) {
     if (title == null || title.isBlank()) return false;
     return VERSION_OR_LIVE.matcher(title).find();
+  }
+
+  private static boolean sharesVersionType(String candidateTitle, String seedTitle) {
+    if (seedTitle == null || seedTitle.isBlank()) return false;
+    for (Pattern pattern : VERSION_GROUPS) {
+      if (pattern.matcher(candidateTitle).find() && pattern.matcher(seedTitle).find()) return true;
+    }
+    return false;
   }
 
   public static boolean isHardRejected(
@@ -72,7 +86,7 @@ public final class CandidateFilter {
 
     // Live / version soft penalty (halves quality if seed is not also that version)
     if (isVersionOrLive(candidateTitle)) {
-      if (seedTitle == null || !isVersionOrLive(seedTitle)) {
+      if (!sharesVersionType(candidateTitle, seedTitle)) {
         quality *= 0.5;
       }
     }

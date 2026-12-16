@@ -240,13 +240,16 @@ final class SpotifyAuthServer {
     stopCallbackServerIfMatches(serverInstance);
   }
 
-  private PendingState consumeValidState(String state, Player player, boolean requirePlayer) {
+  PendingState consumeValidState(String state, Player player, boolean requirePlayer) {
     if (state == null || state.isBlank()) {
       throw new SecurityException(INVALID_STATE_MSG);
     }
     PendingState ps = pendingStates.get(state);
-    if (ps == null || ps.expiresAt() < System.currentTimeMillis()) {
-      pendingStates.remove(state);
+    if (ps == null) {
+      throw new SecurityException(INVALID_STATE_MSG);
+    }
+    if (ps.expiresAt() < System.currentTimeMillis()) {
+      pendingStates.remove(state, ps);
       throw new SecurityException(INVALID_STATE_MSG);
     }
     if (ps.playerUuid() != null
@@ -256,7 +259,9 @@ final class SpotifyAuthServer {
       throw new SecurityException(
           "Anti-CSRF validation failed: this code belongs to a different player!");
     }
-    pendingStates.remove(state);
+    if (!pendingStates.remove(state, ps)) {
+      throw new SecurityException(INVALID_STATE_MSG);
+    }
     return ps;
   }
 

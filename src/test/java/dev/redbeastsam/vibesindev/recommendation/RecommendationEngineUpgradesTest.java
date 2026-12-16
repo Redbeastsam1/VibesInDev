@@ -8,10 +8,13 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.audio.YtDlpManager;
 import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.spotify.SpotifyClient;
+import dev.redbeastsam.vibesindev.spotify.SpotifyHttp;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +26,30 @@ import org.junit.jupiter.api.Test;
 
 @SuppressWarnings("null")
 public class RecommendationEngineUpgradesTest {
+  @Test
+  void connectedArtistSelectionUsesStrengthAndAvoidsRecentArtists() {
+    PlayerTasteProfile profile = new PlayerTasteProfile(UUID.randomUUID());
+    profile.recordStart(new Track("old", "Old", "Recent", 180, "url"));
+    Map<String, Double> relations = Map.of("Recent", 0.8, "Fresh", 0.8);
+    Random random = new Random(42);
+    int fresh = 0;
+    for (int i = 0; i < 1000; i++) {
+      if ("Fresh".equals(RecommendationEngine.chooseDiscoveryArtist("Seed", relations, profile, random))) fresh++;
+    }
+    assertTrue(fresh > 700 && fresh < 900);
+    assertEquals("Seed", RecommendationEngine.chooseDiscoveryArtist("Seed", Map.of(), profile, random));
+  }
+
+  @Test
+  void energyTransitionsIgnoreMissingOrInvalidMeasurements() {
+    assertEquals(0.9, RecommendationEngine.energyTransitionMatch(0.2, 0.3), 1e-9);
+    assertTrue(RecommendationEngine.energyTransitionMatch(0.2, 0.3)
+        > RecommendationEngine.energyTransitionMatch(0.2, 0.9));
+    assertNull(RecommendationEngine.energyTransitionMatch(null, 0.3));
+    assertNull(RecommendationEngine.energyTransitionMatch(0.2, Double.NaN));
+    assertNull(RecommendationEngine.energyTransitionMatch(0.2, 2.0));
+  }
+
   private VibesInDevPlugin plugin;
   private TrackCache cache;
   private YtDlpManager ytDlp;
@@ -99,6 +126,26 @@ public class RecommendationEngineUpgradesTest {
     // Second call within TTL should reuse cached search without re-invoking ytDlp
     engine.fetchSpotifyCandidates(seed, profile).get(3, TimeUnit.SECONDS);
     verify(ytDlp, times(1)).searchTracks(contains("synthwave"), anyInt());
+  }
+
+  @Test
+  void relatedArtistDiscoveryStillRunsWhenSpotifyTopTracksAreAvailable() throws Exception {
+    SpotifyClient spotify = mock(SpotifyClient.class);
+    when(plugin.spotify()).thenReturn(spotify);
+    when(spotify.isConfigured()).thenReturn(true);
+    when(spotify.getKnownArtistId("Seed Artist")).thenReturn("artist-id");
+    when(spotify.isFeatureAvailable(SpotifyHttp.Feature.ARTIST_TOP_TRACKS)).thenReturn(true);
+    Track top = new Track("top", "Top Song", "Seed Artist", 200, "url");
+    Track related = new Track("related", "Related Song", "Related Artist", 200, "url");
+    when(spotify.getArtistTopTracks("artist-id")).thenReturn(CompletableFuture.completedFuture(List.of(top)));
+    when(ytDlp.searchTracks(contains("related artist"), anyInt()))
+        .thenReturn(CompletableFuture.completedFuture(List.of(related)));
+    PlayerTasteProfile profile = new PlayerTasteProfile(UUID.randomUUID());
+    profile.registerLineage("Seed Artist", "Related Artist");
+    Track seed = new Track("seed", "Seed Song", "Seed Artist", 200, "url");
+    List<RecommendationCandidate> candidates = engine.fetchSpotifyCandidates(seed, profile).get(3, TimeUnit.SECONDS);
+    assertTrue(candidates.stream().anyMatch(c -> c.track().id().equals("top")));
+    assertTrue(candidates.stream().anyMatch(c -> c.track().id().equals("related")));
   }
 
   @Test
@@ -181,5 +228,25 @@ public class RecommendationEngineUpgradesTest {
     assertEquals("intense1", picks.get(0).track().id());
     verify(cache, times(1)).getTrackFeaturesBatch(anyCollection());
     verify(cache, never()).getTrackFeatures(anyString());
+  }
+
+  @Test
+  void measuredEnergyCanPreferSmootherTransitionWithoutGameplayContext() {
+    config.set("recommendations.context.enabled", false);
+    config.set("recommendations.energy-transition-weight", 0.15);
+    Track seed = new Track("seed", "Seed", "Seed Artist", 180, "url");
+    Track smooth = new Track("smooth", "Smooth", "Artist B", 180, "url");
+    Track abrupt = new Track("abrupt", "Abrupt", "Artist C", 180, "url");
+    when(cache.getTrackFeaturesBatch(anyCollection())).thenReturn(Map.of(
+        "seed", new TrackCache.TrackFeatures(null, null, null, 0.2, 0L),
+        "smooth", new TrackCache.TrackFeatures(null, null, null, 0.25, 0L),
+        "abrupt", new TrackCache.TrackFeatures(null, null, null, 0.9, 0L)));
+    List<RecommendationCandidate> candidates = List.of(
+        new RecommendationCandidate(abrupt, 0, RecommendationCandidate.Source.YOUTUBE_RADIO, "", false),
+        new RecommendationCandidate(smooth, 0, RecommendationCandidate.Source.YOUTUBE_RADIO, "", false));
+    List<RankedPick> picks = engine.scoreAndRankCandidates(
+        candidates, seed, new PlayerTasteProfile(UUID.randomUUID()), new SessionContext(), null);
+    assertFalse(picks.isEmpty());
+    assertEquals("smooth", picks.get(0).track().id());
   }
 }

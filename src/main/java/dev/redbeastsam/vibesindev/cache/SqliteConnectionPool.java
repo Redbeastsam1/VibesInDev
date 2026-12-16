@@ -73,6 +73,14 @@ public final class SqliteConnectionPool implements AutoCloseable {
             new Class<?>[] {Connection.class},
             (proxy, method, args) -> {
               String name = method.getName();
+              if (method.getDeclaringClass() == Object.class) {
+                return switch (name) {
+                  case "equals" -> proxy == args[0];
+                  case "hashCode" -> System.identityHashCode(proxy);
+                  case "toString" -> "PooledConnection[closed=" + returned.get() + "]";
+                  default -> throw new IllegalStateException("Unexpected Object method: " + name);
+                };
+              }
               if ("close".equals(name) && (args == null || args.length == 0)) {
                 if (returned.compareAndSet(false, true)) {
                   if (!poolClosed) {
@@ -102,6 +110,9 @@ public final class SqliteConnectionPool implements AutoCloseable {
               }
               if ("isClosed".equals(name) && (args == null || args.length == 0)) {
                 return returned.get() || rawConn.isClosed();
+              }
+              if (returned.get()) {
+                throw new SQLException("Connection is closed");
               }
               try {
                 return method.invoke(rawConn, args);
@@ -258,7 +269,7 @@ public final class SqliteConnectionPool implements AutoCloseable {
     try {
       work.accept(conn);
       conn.commit();
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException | Error e) {
       try {
         conn.rollback();
       } catch (SQLException rollbackEx) {

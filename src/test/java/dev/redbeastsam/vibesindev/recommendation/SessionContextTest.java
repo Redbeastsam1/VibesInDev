@@ -11,6 +11,24 @@ import org.junit.jupiter.api.Test;
 
 public class SessionContextTest {
   @Test
+  void skipInfluenceFadesAsListeningContinues() {
+    SessionContext context = new SessionContext();
+    Track seed = new Track("seed", "Seed", "Artist", 200, "url");
+    Track candidate = new Track("candidate", "Song", "Skipped Artist", 200, "url");
+    context.recordCompletedTrack(seed, List.of("pop"), 2020, "en");
+    double before = context.calculateContinuity(candidate, List.of("pop"), 2020, seed, null, true);
+    context.recordEarlySkip(candidate, List.of("pop"));
+    double immediately = context.calculateContinuity(candidate, List.of("pop"), 2020, seed, null, true);
+    for (int i = 0; i < 8; i++) {
+      context.recordCompletedTrack(seed, List.of("pop"), 2020, "en");
+    }
+    double later = context.calculateContinuity(candidate, List.of("pop"), 2020, seed, null, true);
+    assertTrue(immediately < later);
+    assertTrue(later < before);
+    assertTrue(before - later < (before - immediately) / 4);
+  }
+
+  @Test
   @DisplayName("Session centroid changes gradually rather than abruptly as genres shift")
   void testSessionCentroidChangesGradually() {
     SessionContext context = new SessionContext();

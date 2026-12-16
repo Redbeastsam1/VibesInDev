@@ -13,6 +13,23 @@ import org.junit.jupiter.api.Test;
 @SuppressWarnings("null")
 public class CandidateSelectorTest {
   @Test
+  void duplicateUploadsDoNotDisplaceOtherSongs() {
+    List<RecommendationCandidate> candidates = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      candidates.add(new RecommendationCandidate(
+          new Track("upload" + i, "Song (Official Video)", "Artist", 200, "url"),
+          1.0 - i * 0.01, RecommendationCandidate.Source.YOUTUBE_RADIO, "", false));
+    }
+    candidates.add(new RecommendationCandidate(
+        new Track("different", "Another Song", "Other Artist", 200, "url"),
+        0.5, RecommendationCandidate.Source.YOUTUBE_RADIO, "", false));
+    var picks = CandidateSelector.greedyMmr(candidates, List.of(), Map.of(), 0.7, 8);
+    assertEquals(2, picks.size());
+    assertEquals("upload0", picks.get(0).candidate().track().id());
+    assertEquals("different", picks.get(1).candidate().track().id());
+  }
+
+  @Test
   public void testSimilarityMetric() {
     Track a = new Track("1", "Blinding Lights", "The Weeknd", 200, "url");
     Track bSameArtist = new Track("2", "Starboy", "The Weeknd", 230, "url");

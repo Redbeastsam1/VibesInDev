@@ -274,6 +274,10 @@ public final class MusicQueueManager {
         () -> null);
   }
 
+  public int size(UUID player) {
+    return withDeque(queues, player, false, Deque::size, () -> 0);
+  }
+
   public List<Track> list(UUID player) {
     return snapshotDeque(queues, player);
   }

@@ -69,7 +69,7 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
   - **Adaptive variety** gives close matches a more even chance, reduces cache and radio-order bias and spaces artists across up to 12 recent plays when enough artists are available. A station with fewer than six artist credits on its shortlist keeps a five-play window. Larger stations can keep the full window when at least three fresh artists are available. With energy readings for every candidate and the current song, Similar and Explore modes can sample up to 15 tracks instead of 12. An explicit `recommendations.softmax-top-k` value keeps the shortlist size fixed. Set `recommendations.adaptive-variety` to `false` to turn off these adjustments.
   - **Gameplay Context**: Biases energy dynamically based on dimension, combat state, underground depth, and boss fights.
 - 🔒 **Zero-Port-Forwarding Spotify OAuth**: Flexible authentication supporting local loopback, Cloudflare Tunnels, and in-game Auth Books.
-- 🧭 **Interactive In-Game GUIs**: Chest menus for Now Playing, Queue management, Play History, Custom Playlists, and Party management via `/music`.
+- 🧭 **Interactive In-Game GUIs**: Chest menus for Now Playing, Queue management, Play History, Liked Songs, Custom Playlists, and Party management via `/music`.
 
 ---
 
@@ -189,6 +189,13 @@ If you do not run a tunnel or reverse proxy:
 4. Launch Minecraft and join the server. Audio will stream natively through your client!
 
 ---
+
+## Using the /vb menu
+
+- Hover over the center disc to see playback progress, the next song and the source of an autoplay pick. Left-click for detailed controls or right-click to like or unlike the song. When idle, the center jukebox opens playlists.
+- Open **History** for recent songs, newest first, or **Liked Songs** for up to 100 likes still in your history. Click a song to play it, Shift-click to queue it, or choose **Queue All**. In a party, the owner controls shared playback and new choices join the queue while a song is playing.
+- Use **Start queue** when music is idle and songs are waiting. The next-song preview follows repeat mode. If autoplay will choose the next song, the preview says **Autoplay**.
+- **Clear History** requires Shift-click. Likes are stored in play history, so clearing it also clears likes. Older likes can disappear as the configured history limit is reached.
 
 ## Commands & Permissions
 

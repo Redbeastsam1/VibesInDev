@@ -7,16 +7,26 @@ import dev.redbeastsam.vibesindev.party.MusicParty;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.inventory.Inventory;
 
-/** History GUI - shows the last N songs the player has listened to. */
+/** Personal history and liked songs share the same playback and queue actions. */
 public final class HistoryMenu extends BaseMenu {
   private static final int PAGE_SIZE = 36; // slots 9-44
   private static final String TITLE = ChatColor.DARK_PURPLE + "" + ChatColor.BOLD + " Play History";
+
+  private static final int LIKE_LIMIT = 100;
+  private static final String LIKES_TITLE = ChatColor.DARK_GREEN + "Liked Songs";
+
+  private record LibraryPage(PageState page, List<Track> likes) {
+    boolean liked() {
+      return likes != null;
+    }
+  }
 
   public HistoryMenu(VibesInDevPlugin plugin) {
     super(plugin);
@@ -27,25 +37,47 @@ public final class HistoryMenu extends BaseMenu {
   }
 
   public void open(Player player, int page) {
-    List<Track> history = plugin.queues().history(player.getUniqueId());
+    openPage(player, page, null);
+  }
+
+  public void openLikes(Player player) {
+    Inventory loading = createInventory(9, LIKES_TITLE);
+    loading.setItem(4, GuiUtils.item(Material.CLOCK, ChatColor.GRAY + "Loading liked songs…"));
+    player.openInventory(loading);
+    var id = player.getUniqueId();
+    var cache = plugin.cache();
+    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+      List<Track> likes = List.copyOf(cache.getLikedTracksForPlayer(id, LIKE_LIMIT));
+      refreshLater(loading, player, () -> openPage(player, 0, likes));
+    });
+  }
+
+  private List<Track> tracks(Player player, List<Track> likes) {
+    return likes != null ? likes : plugin.queues().history(player.getUniqueId()).reversed();
+  }
+
+  private void openPage(Player player, int page, List<Track> likes) {
+    List<Track> history = tracks(player, likes);
     PageState state = new PageState(page, new HashMap<>());
-    Inventory inv = createInventory(54, TITLE, state);
+    Inventory inv = createInventory(54, likes == null ? TITLE : LIKES_TITLE, new LibraryPage(state, likes));
     GuiUtils.fillTopAndBottom(inv, Material.BLACK_STAINED_GLASS_PANE);
-    populate(inv, history, page, state.slotTrackIds());
+    MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
+    populate(inv, history, page, state.slotTrackIds(), likes != null, party);
     player.openInventory(inv);
   }
 
-  private void populate(
-      Inventory inv, List<Track> history, int page, Map<Integer, String> slotTrackIds) {
+  private void populate(Inventory inv, List<Track> history, int page,
+      Map<Integer, String> slotTrackIds, boolean liked, MusicParty party) {
+    String play = party == null ? "Click to play now" : "Click to play or join the party queue";
     inv.setItem(
         4,
         GuiUtils.item(
             Material.BOOK,
-            ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Play History",
+            liked ? ChatColor.GREEN + "Liked Songs" : ChatColor.LIGHT_PURPLE + "Play History",
             ChatColor.GRAY + "Total tracks: " + ChatColor.WHITE + history.size(),
             ChatColor.GRAY + "Page: " + ChatColor.WHITE + (page + 1),
             "",
-            ChatColor.YELLOW + "Click a track to replay it",
+            ChatColor.YELLOW + play,
             ChatColor.AQUA + "Shift-click to add to queue"));
 
     if (history.isEmpty()) {
@@ -53,8 +85,8 @@ public final class HistoryMenu extends BaseMenu {
           22,
           GuiUtils.item(
               Material.BARRIER,
-              ChatColor.GRAY + "No history yet",
-              ChatColor.DARK_GRAY + "Play some songs first!"));
+              ChatColor.GRAY + (liked ? "No likes yet" : "No history yet"),
+              ChatColor.GRAY + (liked ? "Right-click the playing disc in /vb" : "Play some songs first")));
     }
 
     int end =
@@ -64,21 +96,19 @@ public final class HistoryMenu extends BaseMenu {
             page,
             PAGE_SIZE,
             slotTrackIds,
-            ChatColor.GREEN + "Click to replay",
+            ChatColor.GREEN + play,
             ChatColor.AQUA + "Shift-click to add to queue");
 
-    inv.setItem(
-        45,
-        GuiUtils.item(
-            Material.LAVA_BUCKET,
-            ChatColor.RED + "Clear History",
-            ChatColor.GRAY + "Remove your entire play history"));
-    inv.setItem(
-        49,
-        GuiUtils.item(
-            Material.JUKEBOX,
-            ChatColor.GREEN + "Play All",
-            ChatColor.GRAY + "Add all history tracks to your queue"));
+    if (!liked) {
+      inv.setItem(45, GuiUtils.item(Material.LAVA_BUCKET, ChatColor.RED + "Clear History",
+          ChatColor.GRAY + "Also removes saved likes",
+          ChatColor.RED + "Shift-click to clear both"));
+    }
+    if (!history.isEmpty()) {
+      inv.setItem(49, GuiUtils.item(Material.JUKEBOX, ChatColor.GREEN + "Queue All",
+          ChatColor.GRAY + "Add up to " + history.size() + " songs to "
+              + (party == null ? "your queue" : "the party queue")));
+    }
 
     GuiUtils.populateNavButtons(
         inv,
@@ -93,9 +123,11 @@ public final class HistoryMenu extends BaseMenu {
   @Override
   protected void handleClick(
       Player player, Inventory top, MenuHolder holder, int slot, InventoryClickEvent event) {
-    PageState state = (PageState) holder.data();
+    if (!(holder.data() instanceof LibraryPage library)) return; // Loading likes.
+    if (!event.isLeftClick() && !event.isRightClick()) return;
+    PageState state = library.page();
     int page = state.page();
-    List<Track> history = plugin.queues().history(player.getUniqueId());
+    List<Track> history = tracks(player, library.likes());
     boolean shift = event.isShiftClick();
 
     if (slot >= 9 && slot <= 44) {
@@ -118,7 +150,7 @@ public final class HistoryMenu extends BaseMenu {
           || index >= history.size()
           || !expectedTrackId.equals(history.get(index).id())) {
         player.sendMessage(ChatColor.YELLOW + "History updated; refreshing view.");
-        refreshLater(top, player, () -> open(player, page));
+        refreshLater(top, player, () -> openPage(player, page, library.likes()));
         return;
       }
 
@@ -141,21 +173,23 @@ public final class HistoryMenu extends BaseMenu {
         if (party != null) plugin.playback().playParty(player, t);
         else plugin.playback().playNow(player, t);
       }
-      refreshLater(top, player, () -> open(player, page));
+      refreshLater(top, player, () -> openPage(player, page, library.likes()));
       return;
     }
 
     switch (slot) {
       case 45 -> {
+        if (library.liked() || !shift) return;
         if (!CommandUtils.requirePerm(player, "vibesindev.queue")) return;
         plugin.queues().clearHistory(player.getUniqueId());
         player.sendMessage(ChatColor.RED + "Play history cleared.");
         refreshLater(top, player, () -> open(player, 0));
       }
       case 46 -> {
-        if (page > 0) refreshLater(top, player, () -> open(player, page - 1));
+        if (page > 0) refreshLater(top, player, () -> openPage(player, page - 1, library.likes()));
       }
       case 49 -> {
+        if (history.isEmpty()) return;
         if (!CommandUtils.requirePerm(player, "vibesindev.queue")) return;
         MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
         if (party != null && !party.isOwner(player.getUniqueId())) {
@@ -176,16 +210,16 @@ public final class HistoryMenu extends BaseMenu {
             ChatColor.GREEN
                 + "Added "
                 + queued
-                + " tracks from history to "
+                + (library.liked() ? " liked tracks to " : " tracks from history to ")
                 + (party != null ? "party queue." : "queue."));
-        refreshLater(top, player, () -> open(player, page));
+        refreshLater(top, player, () -> openPage(player, page, library.likes()));
       }
       case 52 -> {
         if ((page + 1) * PAGE_SIZE < history.size()) {
-          refreshLater(top, player, () -> open(player, page + 1));
+          refreshLater(top, player, () -> openPage(player, page + 1, library.likes()));
         }
       }
-      case 53 -> plugin.musicMenu().open(player);
+      case 53 -> refreshLater(top, player, () -> plugin.musicMenu().open(player));
       default -> {}
     }
   }

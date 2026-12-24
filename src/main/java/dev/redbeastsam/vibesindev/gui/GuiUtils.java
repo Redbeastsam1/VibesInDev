@@ -152,19 +152,17 @@ public final class GuiUtils {
         (party != null)
             ? plugin.playback().getSession(party.getPartyId())
             : plugin.playback().getSession(player.getUniqueId());
-    Track track =
-        (party != null && party.getCurrentTrack() != null)
-            ? party.getCurrentTrack()
-            : (session != null ? session.getTrack() : null);
-    boolean playing =
-        (party != null)
-            ? (party.getCurrentTrack() != null)
-            : (session != null
-                && (session.getState() == PlaybackState.PLAYING
-                    || session.getState() == PlaybackState.PAUSED
-                    || session.getState() == PlaybackState.PREPARING)
-                && plugin.network().isPlaying(player));
-    boolean paused = (party != null) ? party.isPaused() : plugin.network().isPaused(player);
+    // A terminal session stays in the playback manager until the next track starts.
+    if (session != null) {
+      switch (session.getState()) {
+        case PLAYING, PAUSED, PREPARING -> {}
+        default -> session = null;
+      }
+    }
+    Track track = session == null ? null : session.getTrack();
+    boolean playing = track != null && session.getState() != PlaybackState.PREPARING
+        && (party != null || plugin.network().isPlaying(player));
+    boolean paused = playing && (party != null ? party.isPaused() : plugin.network().isPaused(player));
     return new PlaybackContext(party, session, track, playing, paused);
   }
 

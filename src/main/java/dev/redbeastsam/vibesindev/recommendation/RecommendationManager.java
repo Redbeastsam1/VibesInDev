@@ -320,10 +320,16 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     logOutcome(pick, playedMs, durationMs, outcome);
   }
 
-  private RankedPick consumePick(UUID id, Track track) {
+  /** Only the recommendation currently playing, never a prediction or an earlier play. */
+  public RankedPick activePick(UUID id, Track track) {
+    if (id == null || track == null || track.id() == null) return null;
     RankedPick pick = activePicks.get(id);
-    if (pick == null || track.id() == null || !track.id().equals(pick.track().id())) return null;
-    return activePicks.remove(id, pick) ? pick : null;
+    return pick != null && track.id().equals(pick.track().id()) ? pick : null;
+  }
+
+  private RankedPick consumePick(UUID id, Track track) {
+    RankedPick pick = activePick(id, track);
+    return pick != null && activePicks.remove(id, pick) ? pick : null;
   }
 
   private void recordListenerOutcome(UUID playerUuid, Track track, long playedMs,

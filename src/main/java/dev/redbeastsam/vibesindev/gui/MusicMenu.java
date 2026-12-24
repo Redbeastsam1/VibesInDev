@@ -5,320 +5,265 @@ import dev.redbeastsam.vibesindev.command.CommandUtils;
 import dev.redbeastsam.vibesindev.gui.GuiUtils.PlaybackContext;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
-import dev.redbeastsam.vibesindev.playback.PlaybackSession;
+import dev.redbeastsam.vibesindev.playback.PlaybackMessaging;
 import dev.redbeastsam.vibesindev.playback.PlaybackState;
+import dev.redbeastsam.vibesindev.recommendation.RankedPick;
 import java.util.ArrayList;
 import java.util.List;
-import org.bukkit.Bukkit;
+import java.util.Objects;
+import java.util.UUID;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.inventory.Inventory;
+import org.bukkit.scheduler.BukkitRunnable;
 
-/** Main /music GUI - 3-row (27-slot) chest menu. */
+/** The /vb home screen. Each open inventory owns its displayed playback snapshot. */
 public final class MusicMenu extends BaseMenu {
-  private static final int SLOT_PREV = 10;
-  private static final int SLOT_NOW = 12;
-  private static final int SLOT_PLAYPAUSE = 13;
-  private static final int SLOT_QUEUE_BTN = 14;
-  private static final int SLOT_NEXT = 16;
-  private static final int SLOT_PLAYLISTS = 18;
-  private static final int SLOT_VOL_DOWN = 19;
-  private static final int SLOT_AUTOPLAY = 20;
-  private static final int SLOT_VOL_DISP = 21;
-  private static final int SLOT_STOP = 22;
-  private static final int SLOT_NOWLINK = 23;
-  private static final int SLOT_PARTY = 24;
-  private static final int SLOT_VOL_UP = 25;
+  private static final int HISTORY = 1, LIKES = 2, NOW = 4, QUEUE = 6, PLAYLISTS = 7;
+  private static final int PREV = 10, PLAY_PAUSE = 12, NEXT = 14, STOP = 16;
+  private static final int DOWN = 19, VOLUME = 20, UP = 21, AUTOPLAY = 23, PARTY = 25;
   private static final String TITLE = ChatColor.DARK_AQUA + "" + ChatColor.BOLD + " VibesInDev";
 
   public MusicMenu(VibesInDevPlugin plugin) {
     super(plugin);
   }
 
-  public void open(Player player) {
-    Inventory inv = createInventory(27, TITLE);
-    populate(inv, player);
-    player.openInventory(inv);
+  record Snapshot(Track track, PlaybackState state, boolean playing, boolean paused,
+      UUID partyId, boolean owner, int members, Track next, int queued, Boolean autoplay,
+      RankedPick pick, int volume) {}
+
+  private static final class View {
+    Snapshot shown;
+    long second = -1;
   }
 
-  private void populate(Inventory inv, Player player) {
+  public void open(Player player) {
+    View view = new View();
+    Inventory inv = createInventory(27, TITLE, view);
     GuiUtils.fill(inv, Material.BLACK_STAINED_GLASS_PANE);
+    inv.setItem(HISTORY, GuiUtils.item(Material.BOOK, ChatColor.LIGHT_PURPLE + "History",
+        ChatColor.GRAY + "Replay recent songs or queue them"));
+    inv.setItem(LIKES, GuiUtils.item(Material.EMERALD, ChatColor.GREEN + "Liked Songs",
+        ChatColor.GRAY + "Play or queue likes from your history"));
+    inv.setItem(PLAYLISTS, GuiUtils.item(Material.BOOKSHELF, ChatColor.LIGHT_PURPLE + "Playlists",
+        ChatColor.GRAY + "Browse your saved playlists"));
+    update(inv, player, view);
+    player.openInventory(inv);
+    new BukkitRunnable() {
+      @Override
+      public void run() {
+        if (!GuiUtils.isViewingTopInventory(player, inv)) cancel();
+        else update(inv, player, view);
+      }
+    }.runTaskTimer(plugin, 20L, 20L);
+  }
 
-    PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+  Snapshot snapshot(Player player, PlaybackContext ctx) {
+    UUID id = player.getUniqueId();
     MusicParty party = ctx.party();
-    PlaybackSession session = ctx.session();
-    Track track = ctx.track();
+    UUID partyId = party == null ? null : party.getPartyId();
+    var recs = plugin.recommendations();
+    Boolean autoplay = recs == null ? null : (party == null
+        ? recs.isAutoplayEnabled(id) : recs.isPartyAutoplayEnabled(partyId));
+    return new Snapshot(ctx.track(),
+        ctx.session() == null ? PlaybackState.IDLE : ctx.session().getState(),
+        ctx.playing(), ctx.paused(), partyId, party == null || party.isOwner(id),
+        party == null ? 0 : party.getMemberCount(),
+        party == null ? plugin.queues().peekNext(id, ctx.track(), true) : party.peekNext(),
+        party == null ? plugin.queues().size(id) : party.getQueueSize(), autoplay,
+        recs == null || !ctx.playing() ? null : recs.activePick(party == null ? id : partyId, ctx.track()),
+        Math.round(plugin.network().getVolume(player) * 100));
+  }
 
-    if (track != null) {
-      List<String> lore = new ArrayList<>();
-      lore.add(ChatColor.GRAY + "By: " + ChatColor.WHITE + track.artist());
-      lore.add(ChatColor.GRAY + "Duration: " + ChatColor.WHITE + track.durationText());
-      if (session != null) {
-        lore.add(
-            ChatColor.GRAY
-                + "Position: "
-                + ChatColor.WHITE
-                + GuiUtils.formatMs(session.getPositionMs()));
+  private void update(Inventory inv, Player player, View view) {
+    PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+    Snapshot s = snapshot(player, ctx);
+    long position = ctx.session() == null ? 0 : ctx.session().getPositionMs();
+    boolean changed = !s.equals(view.shown);
+    if (changed || view.second != position / 1000) {
+      view.second = position / 1000;
+      drawTrack(inv, s, position);
+    }
+    if (!changed) return;
+    view.shown = s;
+    inv.setItem(QUEUE, GuiUtils.item(Material.CHEST, ChatColor.GOLD + "Queue (" + s.queued() + ")",
+        ChatColor.GRAY + nextLine(s), ChatColor.YELLOW + "Open queue"));
+    String currentVolume = ChatColor.GRAY + "Current volume " + s.volume() + "%";
+    inv.setItem(DOWN, GuiUtils.item(Material.RED_DYE, ChatColor.RED + "Volume −10%", currentVolume));
+    inv.setItem(UP, GuiUtils.item(Material.LIME_DYE, ChatColor.GREEN + "Volume +10%", currentVolume));
+    inv.setItem(VOLUME, GuiUtils.item(Material.COMPARATOR, ChatColor.YELLOW + "Volume " + s.volume() + "%",
+        PlaybackMessaging.formatProgressBar(s.volume(), 100, 10)));
+    if (s.autoplay() != null) {
+      inv.setItem(AUTOPLAY, GuiUtils.item(s.autoplay() ? Material.LIME_DYE : Material.GRAY_DYE,
+          ChatColor.AQUA + "Autoplay " + (s.autoplay() ? "ON" : "OFF"),
+          ChatColor.GRAY + "Find music when the queue ends",
+          s.owner() ? ChatColor.YELLOW + "Click to toggle" : ChatColor.GRAY + "Party owner controls this"));
+    } else {
+      inv.setItem(AUTOPLAY, GuiUtils.item(Material.GRAY_DYE, ChatColor.GRAY + "Autoplay unavailable"));
+    }
+    inv.setItem(PARTY, s.partyId() == null
+        ? GuiUtils.item(Material.SKELETON_SKULL, ChatColor.GRAY + "No party",
+            ChatColor.GRAY + "Start one with /vb party create")
+        : GuiUtils.item(Material.PLAYER_HEAD, ChatColor.LIGHT_PURPLE + "Party (" + s.members() + ")",
+            ChatColor.GRAY + (s.owner() ? "You own this party" : "Listening with the party"),
+            ChatColor.YELLOW + "View members and settings"));
+    if (!s.owner()) {
+      for (int slot : new int[] {PREV, PLAY_PAUSE, NEXT, STOP}) {
+        inv.setItem(slot, GuiUtils.item(Material.GRAY_DYE, ChatColor.GRAY + "Party owner controls playback"));
       }
-      lore.add("");
-      PlaybackState state = session != null ? session.getState() : PlaybackState.IDLE;
-      lore.add(stateColor(state) + state.name());
-      if (party != null) {
-        lore.add("");
-        lore.add(
-            ChatColor.LIGHT_PURPLE
-                + "Party: "
-                + ChatColor.WHITE
-                + party.getMemberCount()
-                + " members");
-      }
-      inv.setItem(
-          SLOT_NOW,
-          GuiUtils.item(
-              Material.JUKEBOX, ChatColor.AQUA + "" + ChatColor.BOLD + track.title(), lore));
+      return;
+    }
+    inv.setItem(PREV, GuiUtils.item(Material.ARROW, ChatColor.WHITE + "Previous",
+        ChatColor.GRAY + "Restarts after the first 3 seconds"));
+    inv.setItem(NEXT, GuiUtils.item(Material.ARROW, ChatColor.WHITE + "Skip",
+        ChatColor.GRAY + "Skip the current song"));
+    inv.setItem(STOP, GuiUtils.item(Material.BARRIER, ChatColor.RED + "Stop",
+        ChatColor.GRAY + "Stop playback and clear the queue"));
+    if (s.state() == PlaybackState.PREPARING) {
+      inv.setItem(PLAY_PAUSE, GuiUtils.item(Material.CLOCK, ChatColor.GRAY + "Loading song…"));
+    } else if (s.playing()) {
+      inv.setItem(PLAY_PAUSE, s.paused()
+          ? GuiUtils.item(Material.LIME_DYE, ChatColor.GREEN + "Resume")
+          : GuiUtils.item(Material.YELLOW_DYE, ChatColor.YELLOW + "Pause"));
+    } else if (s.track() == null && s.queued() > 0) {
+      inv.setItem(PLAY_PAUSE, GuiUtils.item(Material.LIME_DYE, ChatColor.GREEN + "Start queue"));
     } else {
-      inv.setItem(
-          SLOT_NOW,
-          GuiUtils.item(
-              Material.MUSIC_DISC_13,
-              ChatColor.GRAY + "Nothing Playing",
-              ChatColor.DARK_GRAY + "Play a song with /music play"));
+      inv.setItem(PLAY_PAUSE, GuiUtils.item(Material.GRAY_DYE, ChatColor.GRAY
+          + (s.track() == null ? "No song playing" : "Playback unavailable")));
     }
+  }
 
-    inv.setItem(
-        SLOT_PREV,
-        GuiUtils.item(
-            Material.ARROW, ChatColor.WHITE + "<< Previous", ChatColor.GRAY + "Go to the previous track"));
+  static String nextLine(Snapshot s) {
+    if (s.next() != null) return "Up next · " + s.next().title();
+    if (s.track() == null) return "Queue empty";
+    return Boolean.TRUE.equals(s.autoplay()) ? "Up next · Autoplay" : "Playback ends after this song";
+  }
 
-    if (!ctx.playing() || track == null) {
-      inv.setItem(
-          SLOT_PLAYPAUSE,
-          GuiUtils.item(
-              Material.GRAY_DYE,
-              ChatColor.GRAY + "Idle",
-              ChatColor.DARK_GRAY + "No music is currently active."));
-    } else if (ctx.paused()) {
-      inv.setItem(
-          SLOT_PLAYPAUSE,
-          GuiUtils.item(
-              Material.LIME_DYE,
-              ChatColor.GREEN + "" + ChatColor.BOLD + "Resume",
-              ChatColor.GRAY + "Click to resume playback"));
-    } else {
-      inv.setItem(
-          SLOT_PLAYPAUSE,
-          GuiUtils.item(
-              Material.YELLOW_DYE,
-              ChatColor.YELLOW + "" + ChatColor.BOLD + "Pause",
-              ChatColor.GRAY + "Click to pause playback"));
+  static String sourceLine(RankedPick pick) {
+    return "Autoplay · " + switch (pick.source()) {
+      case SPOTIFY_ARTIST_TOP -> "Artist catalog";
+      case SPOTIFY_GENRE -> "Genre search";
+      case YOUTUBE_RADIO -> "Song radio";
+      case SERVER_COLLABORATIVE -> "Shared listening";
+      case FAMILIAR -> "Familiar music";
+      case SERVER_TRENDING -> "Popular on this server";
+      case DISCOVERY -> "Artist discovery";
+    };
+  }
+
+  private void drawTrack(Inventory inv, Snapshot s, long position) {
+    Track track = s.track();
+    if (track == null) {
+      inv.setItem(NOW, GuiUtils.item(Material.JUKEBOX, ChatColor.AQUA + "Choose a song",
+          ChatColor.GRAY + "/vb play <song or link>", ChatColor.YELLOW + "Click for playlists"));
+      return;
     }
-
-    int queueSize =
-        party != null ? party.getQueueSize() : plugin.queues().list(player.getUniqueId()).size();
-    inv.setItem(
-        SLOT_QUEUE_BTN,
-        GuiUtils.item(
-            Material.CHEST,
-            ChatColor.GOLD + "" + ChatColor.BOLD + "Queue",
-            ChatColor.GRAY + "Tracks in queue: " + ChatColor.WHITE + queueSize,
-            "",
-            ChatColor.YELLOW + "Click to manage queue"));
-
-    inv.setItem(
-        SLOT_NEXT,
-        GuiUtils.item(
-            Material.ARROW, ChatColor.WHITE + "Next >>", ChatColor.GRAY + "Skip to the next track"));
-
-    if (plugin.recommendations() != null) {
-      inv.setItem(
-          SLOT_AUTOPLAY,
-          GuiUtils.autoplayItem(
-              plugin,
-              player,
-              party,
-              true,
-              ChatColor.GRAY + "Continuous music recommendations",
-              ChatColor.GRAY + "Plays similar tracks when queue ends"));
+    List<String> lore = new ArrayList<>();
+    lore.add(ChatColor.WHITE + track.artist());
+    lore.add(ChatColor.GRAY + s.state().name() + " · " + GuiUtils.formatMs(position)
+        + " / " + track.durationText());
+    if (track.durationMs() > 0) {
+      lore.add(PlaybackMessaging.formatProgressBar(position, track.durationMs(), 16));
     }
-
-    float vol = plugin.network().getVolume(player);
-    int volPct = Math.round(vol * 100.0F);
-    inv.setItem(
-        SLOT_VOL_DOWN,
-        GuiUtils.item(
-            Material.RED_DYE,
-            ChatColor.RED + "Volume -",
-            ChatColor.GRAY + "Current: " + ChatColor.WHITE + volPct + "%",
-            ChatColor.GRAY + "Click to decrease by 10%"));
-    inv.setItem(
-        SLOT_VOL_DISP,
-        GuiUtils.item(
-            Material.COMPARATOR,
-            ChatColor.YELLOW + "Volume: " + ChatColor.WHITE + volPct + "%",
-            ChatColor.GRAY + buildVolumeBar(vol)));
-    inv.setItem(
-        SLOT_VOL_UP,
-        GuiUtils.item(
-            Material.LIME_DYE,
-            ChatColor.GREEN + "Volume +",
-            ChatColor.GRAY + "Current: " + ChatColor.WHITE + volPct + "%",
-            ChatColor.GRAY + "Click to increase by 10%"));
-
-    inv.setItem(
-        SLOT_STOP,
-        GuiUtils.item(
-            Material.BARRIER,
-            ChatColor.RED + "" + ChatColor.BOLD + "Stop",
-            ChatColor.GRAY + "Stop music playback entirely"));
-
-    inv.setItem(
-        SLOT_PLAYLISTS,
-        GuiUtils.item(
-            Material.JUKEBOX,
-            ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Playlists",
-            ChatColor.GRAY + "View and play your saved playlists",
-            ChatColor.YELLOW + "Click to open playlists menu"));
-
-    inv.setItem(
-        SLOT_NOWLINK,
-        GuiUtils.item(
-            Material.MUSIC_DISC_CAT,
-            ChatColor.AQUA + "Now Playing",
-            ChatColor.GRAY + "Repeat, Shuffle & detailed view"));
-
-    if (party != null) {
-      String ownerName = Bukkit.getOfflinePlayer(party.getOwner()).getName();
-      inv.setItem(
-          SLOT_PARTY,
-          GuiUtils.item(
-              Material.PLAYER_HEAD,
-              ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "Party",
-              ChatColor.GRAY + "Members: " + ChatColor.WHITE + party.getMemberCount(),
-              ChatColor.GRAY + "Owner: " + ChatColor.AQUA + (ownerName != null ? ownerName : "Unknown"),
-              "",
-              ChatColor.YELLOW + "Click to view party info"));
-    } else {
-      inv.setItem(
-          SLOT_PARTY,
-          GuiUtils.item(
-              Material.SKELETON_SKULL,
-              ChatColor.GRAY + "No Party",
-              ChatColor.DARK_GRAY + "Use /music party create"));
-    }
+    if (s.pick() != null) lore.add(ChatColor.AQUA + sourceLine(s.pick()));
+    lore.add(ChatColor.GRAY + nextLine(s));
+    lore.add(ChatColor.YELLOW + "Click for controls · Right-click to like or unlike");
+    inv.setItem(NOW, GuiUtils.item(Material.MUSIC_DISC_CAT, ChatColor.AQUA + track.title(), lore));
   }
 
   @Override
   protected void handleClick(
       Player player, Inventory top, MenuHolder holder, int slot, InventoryClickEvent event) {
+    if (!event.isLeftClick() && !event.isRightClick()) return;
+    if (!CommandUtils.requirePerm(player, "vibesindev.use")) return;
+    View view = (View) holder.data();
+    Snapshot shown = view.shown;
+    PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+    MusicParty party = ctx.party();
+    if (slot == PREV || slot == NEXT || slot == PLAY_PAUSE || slot == STOP || slot == AUTOPLAY) {
+      if (!shown.owner() || (party != null && !party.isOwner(player.getUniqueId()))) return;
+      if (!Objects.equals(shown.partyId(), party == null ? null : party.getPartyId())
+          || !Objects.equals(shown.track(), ctx.track())) {
+        update(top, player, view);
+        return;
+      }
+    }
     switch (slot) {
-      case SLOT_PLAYLISTS -> plugin.playlistsMenu().open(player);
-      case SLOT_AUTOPLAY -> {
-        if (GuiUtils.toggleAutoplay(plugin, player)) refresh(top, player);
-      }
-      case SLOT_PREV -> skip(player, top, false);
-      case SLOT_NEXT -> skip(player, top, true);
-      case SLOT_PLAYPAUSE -> {
-        if (!CommandUtils.requirePerm(player, "vibesindev.pause")) return;
-        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
-        if (party != null) {
-          if (!party.isOwner(player.getUniqueId())) {
-            player.sendMessage(ChatColor.RED + "Only the party owner can control party playback.");
-          } else if (party.isPaused()) {
-            plugin.playback().partyResume(player);
-          } else {
-            plugin.playback().partyPause(player);
-          }
-        } else if (!plugin.network().isPlaying(player)) {
-          player.sendMessage(ChatColor.YELLOW + "No music is currently playing.");
-        } else if (plugin.network().isPaused(player)) {
-          plugin.playback().resume(player);
-        } else {
-          plugin.playback().pause(player);
+      case HISTORY, LIKES -> {
+        if (!CommandUtils.has(player, "vibesindev.play") && !CommandUtils.has(player, "vibesindev.queue")) {
+          CommandUtils.deny(player);
+          return;
         }
-        refresh(top, player);
+        refreshLater(top, player, () -> {
+          if (slot == HISTORY) plugin.historyMenu().open(player);
+          else plugin.historyMenu().openLikes(player);
+        });
       }
-      case SLOT_QUEUE_BTN -> plugin.queueMenu().open(player);
-      case SLOT_VOL_DOWN -> adjustVolume(player, top, -0.10F);
-      case SLOT_VOL_UP -> adjustVolume(player, top, 0.10F);
-      case SLOT_VOL_DISP ->
-          player.sendMessage(
-              ChatColor.YELLOW
-                  + "Volume: "
-                  + ChatColor.WHITE
-                  + Math.round(plugin.network().getVolume(player) * 100)
-                  + "%");
-      case SLOT_STOP -> {
-        if (!CommandUtils.requirePerm(player, "vibesindev.stop")) return;
-        MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
-        if (party != null) {
-          plugin.playback().partyStop(player);
+      case PLAYLISTS -> refreshLater(top, player, () -> plugin.playlistsMenu().open(player));
+      case QUEUE -> refreshLater(top, player, () -> plugin.queueMenu().open(player));
+      case NOW -> {
+        if (shown.track() == null) {
+          refreshLater(top, player, () -> plugin.playlistsMenu().open(player));
+        } else if (event.isRightClick()) {
+          if (shown.track().equals(ctx.track())) GuiUtils.toggleLike(plugin, player, ctx.track());
+          else update(top, player, view);
         } else {
-          if (!plugin.network().isPlaying(player)) {
-            player.sendMessage(ChatColor.YELLOW + "No music is currently playing.");
-            return;
-          }
-          plugin.playback().stop(player);
+          refreshLater(top, player, () -> plugin.nowPlayingMenu().open(player));
         }
-        refresh(top, player);
       }
-      case SLOT_NOWLINK -> plugin.nowPlayingMenu().open(player);
-      case SLOT_PARTY -> {
-        if (plugin.parties().getPartyByPlayer(player.getUniqueId()) != null) {
-          plugin.partyInfoMenu().open(player);
-        } else {
-          player.sendMessage(ChatColor.GRAY + "You are not in a party. Use /music party create.");
-        }
+      case PARTY -> {
+        if (party != null) refreshLater(top, player, () -> plugin.partyInfoMenu().open(player));
+      }
+      case DOWN, UP -> {
+        plugin.network().changeVolume(player, slot == DOWN ? -0.1F : 0.1F);
+        update(top, player, view);
+      }
+      case AUTOPLAY -> {
+        if (GuiUtils.toggleAutoplay(plugin, player)) update(top, player, view);
+      }
+      case PREV, NEXT, PLAY_PAUSE, STOP -> {
+        control(player, slot, shown, ctx);
+        refreshLater(top, player, () -> update(top, player, view));
       }
       default -> {}
     }
   }
 
-  private void skip(Player player, Inventory top, boolean forward) {
-    if (!CommandUtils.requirePerm(player, "vibesindev.skip")) return;
-    MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
-    if (party != null) {
-      if (forward) plugin.playback().partyNext(player);
-      else plugin.playback().partyPrevious(player);
-    } else {
-      if (forward) plugin.playback().next(player);
-      else plugin.playback().previous(player);
+  private void control(Player player, int slot, Snapshot shown, PlaybackContext ctx) {
+    boolean party = ctx.party() != null;
+    if (slot == PLAY_PAUSE && !shown.playing()) {
+      if (shown.track() != null || shown.queued() == 0 || ctx.playing()) return;
+      slot = NEXT;
     }
-    refresh(top, player);
-  }
-
-  private void adjustVolume(Player player, Inventory top, float delta) {
-    if (!CommandUtils.requirePerm(player, "vibesindev.use")) return;
-    float v = plugin.network().changeVolume(player, delta);
-    plugin.playback().sendActionBarStatus(player, ChatColor.AQUA + "Volume " + Math.round(v * 100) + "%");
-    refresh(top, player);
-  }
-
-  private void refresh(Inventory inv, Player player) {
-    refreshLater(
-        inv,
-        player,
-        () -> {
-          inv.clear();
-          populate(inv, player);
-        });
-  }
-
-  private ChatColor stateColor(PlaybackState state) {
-    return switch (state) {
-      case PLAYING -> ChatColor.GREEN;
-      case PAUSED -> ChatColor.YELLOW;
-      case PREPARING -> ChatColor.AQUA;
-      case STOPPING, FAILED -> ChatColor.RED;
-      default -> ChatColor.GRAY;
-    };
-  }
-
-  private String buildVolumeBar(float volume) {
-    int filled = Math.round(volume * 10);
-    StringBuilder bar = new StringBuilder("[");
-    for (int i = 0; i < 10; i++) bar.append(i < filled ? "|" : ".");
-    return bar + "]";
+    switch (slot) {
+      case PREV, NEXT -> {
+        if (!CommandUtils.requirePerm(player, "vibesindev.skip")) return;
+        if (slot == NEXT && ctx.track() == null && !CommandUtils.requirePerm(player, "vibesindev.play")) return;
+        if (party) {
+          if (slot == NEXT) plugin.playback().partyNext(player);
+          else plugin.playback().partyPrevious(player);
+        } else {
+          if (slot == NEXT) plugin.playback().next(player);
+          else plugin.playback().previous(player);
+        }
+      }
+      case PLAY_PAUSE -> {
+        if (!ctx.playing() || shown.paused() != ctx.paused()
+            || !CommandUtils.requirePerm(player, "vibesindev.pause")) return;
+        if (party) {
+          if (ctx.paused()) plugin.playback().partyResume(player);
+          else plugin.playback().partyPause(player);
+        } else if (ctx.paused()) plugin.playback().resume(player);
+        else plugin.playback().pause(player);
+      }
+      case STOP -> {
+        if (!CommandUtils.requirePerm(player, "vibesindev.stop")) return;
+        if (party) plugin.playback().partyStop(player);
+        else if (ctx.track() != null) plugin.playback().stop(player);
+      }
+      default -> {}
+    }
   }
 }

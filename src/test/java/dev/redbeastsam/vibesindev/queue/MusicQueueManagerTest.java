@@ -55,9 +55,11 @@ class MusicQueueManagerTest {
 
     List<Track> listed = queueManager.list(playerId);
     assertEquals(10, listed.size());
+    assertEquals(10, queueManager.size(playerId));
     assertEquals(head, listed.get(0));
 
     queueManager.clear(playerId);
+    assertEquals(0, queueManager.size(playerId));
     assertFalse(queueManager.isShuffle(playerId));
     assertEquals(RepeatMode.OFF, queueManager.getRepeatMode(playerId));
     assertTrue(queueManager.list(playerId).isEmpty());

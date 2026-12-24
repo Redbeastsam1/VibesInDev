@@ -10,6 +10,7 @@ import dev.redbeastsam.vibesindev.playback.PlaybackState;
 import dev.redbeastsam.vibesindev.queue.RepeatMode;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -25,14 +26,14 @@ public final class NowPlayingMenu extends BaseMenu {
   }
 
   public void open(Player player) {
-    Inventory inv = createInventory(27, TITLE);
+    PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+    Inventory inv = createInventory(27, TITLE, ctx.track());
     GuiUtils.fill(inv, Material.GRAY_STAINED_GLASS_PANE);
-    populate(inv, player);
+    populate(inv, player, ctx);
     player.openInventory(inv);
   }
 
-  private void populate(Inventory inv, Player player) {
-    PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+  private void populate(Inventory inv, Player player, PlaybackContext ctx) {
     MusicParty party = ctx.party();
     PlaybackSession session = ctx.session();
     Track track = ctx.track();
@@ -111,16 +112,17 @@ public final class NowPlayingMenu extends BaseMenu {
               "",
               isLiked
                   ? ChatColor.YELLOW + "Click to unlike"
-                  : ChatColor.GREEN + "Click to like (+0.5 affinity)"));
+                  : ChatColor.GREEN + "Click to like"));
+      boolean personalOnly = party != null && !party.isOwner(player.getUniqueId());
       inv.setItem(
           15,
           GuiUtils.item(
               Material.RED_DYE,
-              ChatColor.RED + "👎 Dislike & Skip",
+              ChatColor.RED + (personalOnly ? "Dislike" : "Dislike & Skip"),
               ChatColor.GRAY + "Downweights this artist and places this track",
-              ChatColor.GRAY + "on a 7-day cooldown. Automatically skips.",
+              ChatColor.GRAY + "on a 7-day cooldown for you.",
               "",
-              ChatColor.RED + "Click to dislike and skip"));
+              ChatColor.RED + (personalOnly ? "Party playback continues" : "Click to dislike and skip")));
     } else {
       inv.setItem(
           11,
@@ -174,6 +176,11 @@ public final class NowPlayingMenu extends BaseMenu {
   @Override
   protected void handleClick(
       Player player, Inventory top, MenuHolder holder, int slot, InventoryClickEvent event) {
+    if ((slot == 11 || slot == 15)
+        && !Objects.equals(holder.data(), GuiUtils.resolvePlaybackContext(plugin, player).track())) {
+      refreshLater(top, player, () -> open(player));
+      return;
+    }
     switch (slot) {
       case 10 -> skip(player, top, false);
       case 16 -> skip(player, top, true);
@@ -237,7 +244,7 @@ public final class NowPlayingMenu extends BaseMenu {
       case 24 -> {
         if (GuiUtils.toggleAutoplay(plugin, player)) refresh(top, player);
       }
-      case 26 -> plugin.musicMenu().open(player);
+      case 26 -> refreshLater(top, player, () -> plugin.musicMenu().open(player));
       default -> {}
     }
   }
@@ -264,8 +271,14 @@ public final class NowPlayingMenu extends BaseMenu {
         inv,
         player,
         () -> {
+          PlaybackContext ctx = GuiUtils.resolvePlaybackContext(plugin, player);
+          if (!(inv.getHolder() instanceof MenuHolder holder)
+              || !Objects.equals(holder.data(), ctx.track())) {
+            open(player);
+            return;
+          }
           GuiUtils.fill(inv, Material.GRAY_STAINED_GLASS_PANE);
-          populate(inv, player);
+          populate(inv, player, ctx);
         });
   }
 }

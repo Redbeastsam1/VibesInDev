@@ -6,8 +6,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 
@@ -30,9 +32,82 @@ public final class SessionContext {
   private final Map<String, Double> genreCentroid = new HashMap<>();
   private final Deque<SkippedEntry> earlySkips = new ArrayDeque<>();
   private final Map<String, Double> skippedGenreCentroid = new HashMap<>();
+  // Retain only local metadata, never audio. Follow links through recently completed
+  // tracks only, so a skip or an unrelated manual selection breaks the chain.
+  private final Map<String, List<RecommendationCandidate>> recentRadio = new LinkedHashMap<>();
+  // One bounded snapshot per listener or party, independent of the rolling history.
+  record Station(Track seed, List<RecommendationCandidate> radio,
+      List<RecommendationCandidate> discoveries) {
+    Station(Track seed) {
+      this(seed, List.of(), List.of());
+    }
+  }
+
+  private final Map<String, List<RecommendationCandidate>> completedStations = new LinkedHashMap<>();
+
+  private Station station;
   private long completedCount;
+  private long stationStart;
+
+  synchronized void startStation(Track seed) {
+    station = new Station(seed);
+    stationStart = completedCount;
+    completedStations.clear();
+    recentRadio.clear();
+  }
+
+  /** A prefetch can populate the chosen station but cannot replace it with an autoplay pick. */
+  synchronized Station stationFor(Track current, List<RecommendationCandidate> radio) {
+    if (station == null || current == null) return null;
+    if (!Objects.equals(station.seed().id(), current.id())) {
+      // On-demand scoring can run after completion, unlike a prefetch.
+      if (!completedTracks.isEmpty()
+          && Objects.equals(current.id(), completedTracks.getFirst().track().id())) {
+        rememberCompletedStation(current, radio);
+      }
+      return station;
+    }
+    if (station.radio().isEmpty() && !radio.isEmpty()) {
+      station = new Station(station.seed(), List.copyOf(radio.subList(0, Math.min(40, radio.size()))), List.of());
+    }
+    return null;
+  }
+
+  /** Count each completed neighbor once. Only direct neighbors of the original selection
+   * may contribute, so a detour never becomes the basis of a new station. */
+  private void rememberCompletedStation(Track track, List<RecommendationCandidate> radio) {
+    if (radio == null || radio.isEmpty() || completedStations.containsKey(track.id())
+        || station.radio().stream().noneMatch(c -> Objects.equals(c.track().id(), track.id()))) {
+      return;
+    }
+    completedStations.put(track.id(), List.copyOf(radio.subList(0, Math.min(40, radio.size()))));
+    while (completedStations.size() > MAX_COMPLETED_TRACKS) {
+      completedStations.remove(completedStations.keySet().iterator().next());
+    }
+    if (completedStations.size() < 3) return;
+    Map<String, Integer> votes = new HashMap<>();
+    Map<String, RecommendationCandidate> songs = new LinkedHashMap<>();
+    for (var list : completedStations.values()) {
+      Set<String> seen = new java.util.HashSet<>();
+      for (var c : list) {
+        String id = c.track().id();
+        if (id != null && seen.add(id)) {
+          votes.merge(id, 1, Integer::sum);
+          songs.putIfAbsent(id, c);
+        }
+      }
+    }
+    for (var c : station.radio()) songs.remove(c.track().id());
+    songs.remove(station.seed().id());
+    var discoveries = songs.values().stream()
+        .filter(c -> votes.get(c.track().id()) >= 3)
+        .sorted(java.util.Comparator.comparingInt(c -> -votes.get(c.track().id())))
+        .limit(16).toList();
+    station = new Station(station.seed(), station.radio(), discoveries);
+  }
+
   private Random random = new Random();
-  private MinecraftContextSampler.ContextSnapshot minecraftContext;
+  private volatile MinecraftContextSampler.ContextSnapshot minecraftContext;
 
   public void setMinecraftContext(MinecraftContextSampler.ContextSnapshot context) {
     this.minecraftContext = context;
@@ -49,6 +124,8 @@ public final class SessionContext {
   public synchronized void recordCompletedTrack(
       Track track, List<String> genres, int releaseYear, String language) {
     if (track == null) return;
+    if (station == null) station = new Station(track);
+    rememberCompletedStation(track, recentRadio.get(track.id()));
     completedTracks.addFirst(
         new CompletedTrack(
             track, PlayerTasteProfile.cleanGenreList(genres), releaseYear, language));
@@ -60,7 +137,31 @@ public final class SessionContext {
     recalculateGenreCentroid();
   }
 
+  synchronized List<RecommendationCandidate> relatedRadio(
+      Track seed, List<RecommendationCandidate> current) {
+    if (seed == null || seed.id() == null || current.isEmpty()) return List.of();
+    List<RecommendationCandidate> previous = List.of();
+    for (CompletedTrack completed : completedTracks) {
+      String id = completed.track().id();
+      if (seed.id().equals(id)) continue;
+      List<RecommendationCandidate> neighbors = recentRadio.get(id);
+      if (neighbors != null && neighbors.stream().anyMatch(c -> seed.id().equals(c.track().id()))) {
+        previous = neighbors;
+      }
+      break; // only the most recent different track can bridge two radio lists
+    }
+    recentRadio.put(seed.id(), List.copyOf(current));
+    while (recentRadio.size() > 3) recentRadio.remove(recentRadio.keySet().iterator().next());
+    return previous;
+  }
+
   public synchronized void recordEarlySkip(Track track, List<String> genres) {
+    recentRadio.clear();
+    if (station != null && track != null && Objects.equals(track.id(), station.seed().id())) {
+      station = null;
+      stationStart = completedCount;
+      completedStations.clear();
+    }
     String artistNorm =
         (track != null && track.artist() != null) ? ArtistNames.normalize(track.artist()) : "";
     List<String> cleanGenres = PlayerTasteProfile.cleanGenreList(genres);
@@ -131,6 +232,38 @@ public final class SessionContext {
     }
   }
 
+  /** Count the current track only once, whether preloading or ranking after completion. */
+  record TransitionHistory(Track current, List<CompletedTrack> prior) {
+    List<String> ids(boolean includeOlder) {
+      if (current == null || current.id() == null) return List.of();
+      List<String> ids = new ArrayList<>();
+      ids.add(current.id());
+      for (var entry : prior) {
+        if (!includeOlder && ids.size() == 3) break;
+        ids.add(entry.track().id());
+      }
+      return ids;
+    }
+  }
+
+  /** Only completions since the most recent manual choice can inform the next transition. */
+  synchronized TransitionHistory transitionHistory(Track current) {
+    List<CompletedTrack> prior = new ArrayList<>();
+    Set<String> seen = new java.util.HashSet<>();
+    if (current != null) seen.add(current.id());
+    long remaining = completedCount - stationStart;
+    for (var entry : completedTracks) {
+      if (remaining-- <= 0) break;
+      String id = entry.track().id();
+      if (id != null && seen.add(id)) prior.add(entry);
+    }
+    return new TransitionHistory(current, List.copyOf(prior));
+  }
+
+  synchronized long completedTrackCount() {
+    return completedCount;
+  }
+
   public synchronized Map<String, Double> getGenreCentroid() {
     return Collections.unmodifiableMap(new HashMap<>(genreCentroid));
   }
@@ -152,6 +285,11 @@ public final class SessionContext {
       CompletedTrack first = completedTracks.peekFirst();
       return (first != null) ? first.track() : null;
     }
+
+    // With a saved station we already have a second source. Keep the live lookup
+    // on the current song instead of occasionally losing that connection.
+    if (station != null && (!station.radio().isEmpty()
+        || Objects.equals(station.seed().id(), currentSeed.id()))) return currentSeed;
 
     List<Track> priorTracks = new ArrayList<>();
     for (CompletedTrack ct : completedTracks) {
@@ -187,6 +325,13 @@ public final class SessionContext {
       Track seed,
       PlayerTasteProfile profile,
       boolean fromRadioOfSeed) {
+    return calculateContinuity(candidate, candidateGenres, candidateYear, seed, profile,
+        fromRadioOfSeed, -1.0);
+  }
+
+  synchronized double calculateContinuity(
+      Track candidate, List<String> candidateGenres, int candidateYear, Track seed,
+      PlayerTasteProfile profile, boolean fromRadioOfSeed, double stationMatch) {
     if (candidate == null) return 0.40;
 
     double weightedSum = 0.0;
@@ -205,10 +350,10 @@ public final class SessionContext {
       if (ArtistNames.sameArtist(candidate.artist(), seed.artist())) {
         artistLineageScore = 1.0;
       } else if (profile != null) {
-        Set<String> connected = profile.getConnectedArtists(seed.artist());
-        String candNorm = ArtistNames.normalize(candidate.artist());
-        if (connected.contains(candNorm)) {
-          artistLineageScore = 0.75;
+        Double strength = profile.getConnectedArtistsWithStrengths(seed.artist())
+            .get(ArtistNames.normalize(candidate.artist()));
+        if (strength != null && Double.isFinite(strength)) {
+          artistLineageScore = 0.75 * Math.clamp(strength, 0, 1);
         }
       }
     }
@@ -227,6 +372,13 @@ public final class SessionContext {
       double eraScore = Math.max(0.0, 1.0 - (diff / 20.0));
       weightedSum += 0.10 * eraScore;
       availableWeight += 0.10;
+    }
+
+    // An independent link to the original song can qualify a new artist for Explore
+    // even without genre tags. Apply early-skip penalties after combining evidence.
+    if (stationMatch >= 0.0) {
+      weightedSum += 0.35 * stationMatch;
+      availableWeight += 0.35;
     }
 
     double baseContinuity =

@@ -59,7 +59,7 @@ public final class RecordingIdentity {
   // recordingTitleKey)
   private static final String VERSION_TERMS =
       "slowed\\s*\\+?\\s*reverb|slowed|reverb|sped\\s*up|speed\\s*up|nightcore|remix|"
-          + "live|concert|session|acoustic|cover|instrumental|extended|remastered|"
+          + "live|concert|session|acoustic|stripped|cover|instrumental|extended|remastered|"
           + "remaster|radio\\s*edit|8d|bass\\s*boosted";
 
   private static final Pattern VERSION_BRACKETS =
@@ -75,6 +75,33 @@ public final class RecordingIdentity {
       Pattern.compile("(?i)\\s*\\b(?:feat\\.?|ft\\.?|featuring)\\b.*$");
 
   private RecordingIdentity() {}
+
+  // Soundtrack uploads often put film and cast credits after the song title.
+  private static final Pattern LYRIC_SUFFIX =
+      Pattern.compile("(?i)\\s+[-–—]\\s+(?:lyrical|lyrics?)(?: video)?(?: \\(full version\\))?$");
+
+  private static final Pattern TITLE_CREDIT =
+      Pattern.compile("^([^|\\[\\]()]{1,75}?)\\s+[-–—]\\s+(.+)$");
+  private static final Pattern LYRIC_UPLOAD =
+      Pattern.compile("(?i)\\b(?:lyrics?|lyric video|visualizer)\\b");
+
+  /** A label or lyrics channel may be the uploader. Only trust an explicit title credit
+   * when it agrees with known metadata or the upload is clearly a lyric video. */
+  static Track radioCredit(Track track, Track seed) {
+    if (track == null || track.title() == null) return track;
+    var credit = TITLE_CREDIT.matcher(track.title());
+    if (!credit.matches()) return track;
+    String artist = credit.group(1).trim();
+    if (ArtistNames.sameArtist(artist, track.artist())) return track;
+    String channel = ArtistNames.normalize(track.artist()).replace(" ", "");
+    String creditName = ArtistNames.normalize(artist).replace(" ", "");
+    if ((!creditName.isEmpty() && (channel.equals(creditName) || channel.equals(creditName + "tv")))
+        || (seed != null && ArtistNames.sameArtist(artist, seed.artist()))
+        || LYRIC_UPLOAD.matcher(credit.group(2)).find()) {
+      return new Track(track.id(), track.title(), artist, track.durationSeconds(), track.sourceUrl());
+    }
+    return track;
+  }
 
   private static String stripArtistPrefix(String title, String artist) {
     if (title == null) return "";
@@ -101,6 +128,17 @@ public final class RecordingIdentity {
     String s =
         Normalizer.normalize(stripArtistPrefix(title, artist), Normalizer.Form.NFKC)
             .toLowerCase(Locale.ROOT);
+    if (stripVersion) {
+      int credits = s.indexOf(" | ");
+      if (credits > 0 && (s.indexOf(" | ", credits + 3) > 0
+          || s.indexOf(',', credits + 3) > 0)) {
+        String song = LYRIC_SUFFIX.matcher(s.substring(0, credits).trim()).replaceFirst("");
+        // Keep artist-first and short ambiguous prefixes intact.
+        if (song.contains(" ") && !ArtistNames.sameArtist(song, artist)
+            && !song.startsWith("official ") && !song.startsWith("full song")
+            && !song.startsWith("lyrical video")) s = song;
+      }
+    }
     s = PROMOTIONAL_BRACKETS.matcher(s).replaceAll(" ");
     s = PROMOTIONAL_STANDALONE.matcher(s).replaceAll(" ");
     if (stripVersion) {
@@ -139,10 +177,17 @@ public final class RecordingIdentity {
     return normalizeTitleKey(title, artist, true);
   }
 
+  /** Stable key for feedback across uploads without conflating unrelated same-title songs. */
+  public static String compositionKey(String title, String artist) {
+    String name = ArtistNames.normalize(artist);
+    String song = compositionTitleKey(title, artist);
+    return name.isBlank() || name.equals("unknown") || song.isBlank() ? "" : name + "::" + song;
+  }
+
   /** Returns true if {@code a} and {@code b} represent the exact same audio recording. */
   public static boolean sameRecording(Track a, Track b) {
     if (a == null || b == null) return false;
-    if (a.id() != null && b.id() != null && a.id().equalsIgnoreCase(b.id())) {
+    if (a.id() != null && b.id() != null && a.id().equals(b.id())) {
       return true;
     }
 

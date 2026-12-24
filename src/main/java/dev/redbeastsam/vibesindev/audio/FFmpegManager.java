@@ -112,11 +112,8 @@ public final class FFmpegManager {
         "Could not run FFmpeg");
   }
 
-  /**
-   * Measures track energy in [0.10, 0.95] via FFmpeg {@code volumedetect}, returning {@code null}
-   * gracefully if the file is missing or measurement fails.
-   */
-  public CompletableFuture<Double> measureEnergy(Path audioFile) {
+  /** One bounded decode per prepared file, including energy-only entries from older caches. */
+  public CompletableFuture<AudioFeatures> measureFeatures(Path audioFile) {
     if (audioFile == null || !Files.isRegularFile(audioFile) || ffmpegExecutor.isShutdown()) {
       return CompletableFuture.completedFuture(null);
     }
@@ -124,42 +121,24 @@ public final class FFmpegManager {
       return ProcessRunner.supplyCancellable(
           ffmpegExecutor,
           () -> {
-            if (!Files.isRegularFile(audioFile)) {
-              return null;
-            }
-            List<String> command =
-                List.of(
-                    executable,
-                    "-nostdin",
-                    "-hide_banner",
-                    "-i",
-                    audioFile.toString(),
-                    "-af",
-                    "volumedetect",
-                    "-f",
-                    "null",
-                    "-");
+            // 90s of 8 kHz mono PCM fits well below ProcessRunner's 4 MiB cap.
+            List<String> command = List.of(executable, "-nostdin", "-v", "error", "-threads", "1",
+                "-i", audioFile.toString(), "-t", "90", "-vn", "-ac", "1",
+                "-ar", Integer.toString(AudioFeatures.SAMPLE_RATE), "-f", "s16le", "pipe:1");
             try {
-              ProcessRunner.Result result = ProcessRunner.run(command, timeout);
-              if (result.exitCode() != 0) {
-                return null;
-              }
-              Double meanDb = parseMeanVolumeDb(result.stderr());
-              if (meanDb == null) {
-                meanDb = parseMeanVolumeDb(result.stdout());
-              }
-              return meanDb != null ? mapMeanVolumeDbToEnergy(meanDb) : null;
-            } catch (InterruptedException ie) {
-              Thread.currentThread().interrupt();
-              return null;
-            } catch (Exception ignored) {
+              return AudioFeatures.analyze(ProcessRunner.runBinary(command, timeout));
+            } catch (IOException ignored) {
               return null;
             }
           },
-          "Could not measure audio energy with FFmpeg");
-    } catch (RuntimeException ignored) {
+          "Could not analyze audio with FFmpeg");
+    } catch (java.util.concurrent.RejectedExecutionException ignored) {
       return CompletableFuture.completedFuture(null);
     }
+  }
+
+  public CompletableFuture<Double> measureEnergy(Path audioFile) {
+    return measureFeatures(audioFile).thenApply(f -> f == null ? null : f.energy());
   }
 
   public static Double parseMeanVolumeDb(String output) {

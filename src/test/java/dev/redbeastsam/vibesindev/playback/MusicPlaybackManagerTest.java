@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.audio.AudioFeatures;
 import dev.redbeastsam.vibesindev.audio.YtDlpManager;
 import dev.redbeastsam.vibesindev.cache.TrackCache;
 import dev.redbeastsam.vibesindev.metrics.MetricsManager;
@@ -67,6 +68,19 @@ class MusicPlaybackManagerTest {
     lenient().when(server.getScheduler()).thenReturn(scheduler);
 
     playbackManager = new MusicPlaybackManager(plugin);
+  }
+
+  @Test
+  void playlistAlreadyPlayingConfirmsTheEntireBatchOnlyOnce() {
+    when(player.isOnline()).thenReturn(true);
+    when(networkManager.isPlaying(player)).thenReturn(true);
+    var tracks = List.of(new Track("one", "First", "Artist", 180, ""),
+        new Track("two", "Second", "Artist", 180, ""));
+    playbackManager.playCustomPlaylist(player, "Mix", tracks);
+    verify(queueManager, times(2)).enqueue(eq(playerId), any(Track.class));
+    verify(player).sendMessage(contains("Queued 2 tracks"));
+    verify(player, times(1)).sendMessage(anyString());
+    verify(player, never()).spigot();
   }
 
   @Test
@@ -325,6 +339,7 @@ class MusicPlaybackManagerTest {
     assertDoesNotThrow(() -> playbackManager.playCustomPlaylist(player, "Mix", List.of(t1, t2, t3)));
     verify(queueManager, times(2)).enqueue(eq(playerId), any(Track.class));
     verify(player).sendMessage(contains("queued 1 of 2"));
+    verify(player, times(1)).sendMessage(anyString());
   }
 
   @Test
@@ -346,6 +361,7 @@ class MusicPlaybackManagerTest {
         () -> playbackManager.playCustomPlaylist(player, "PartyMix", List.of(t1, t2, t3)));
     assertEquals(1, party.getQueueSize());
     verify(player).sendMessage(contains("queued 1 of 2"));
+    verify(player, times(1)).sendMessage(anyString());
   }
 
   @Test
@@ -622,5 +638,43 @@ class MusicPlaybackManagerTest {
 
     verify(recManager, times(1)).getOrPredictNextRanked(playerId, currentTrack);
     verify(recManager, never()).isAutoplayEnabled(playerId);
+  }
+
+  @Test
+  void autoplayReusesPendingPreloadAfterCompletion() {
+    var recs = mock(dev.redbeastsam.vibesindev.recommendation.RecommendationManager.class);
+    when(plugin.recommendations()).thenReturn(recs);
+    Track current = new Track("seed", "Title", "Artist", 180, "url");
+    when(plugin.getConfig().getBoolean("playback.preload-next", true)).thenReturn(true);
+    doReturn(List.of(player)).when(server).getOnlinePlayers();
+    when(networkManager.isPlaying(player)).thenReturn(true);
+    when(queueManager.current(playerId)).thenReturn(current);
+    when(recs.isAutoplayEnabled(playerId)).thenReturn(true);
+    when(recs.getOrPredictNextRanked(playerId, current)).thenReturn(new CompletableFuture<>());
+    playbackManager.checkPreloadWatchdog();
+    playbackManager.onTrackFinished(player, UUID.randomUUID(), current);
+    verify(recs, times(1)).getOrPredictNextRanked(playerId, current);
+  }
+
+  @Test
+  void cachedPlaybackDoesNotWaitForMissingAudioFeatures() {
+    Track track = new Track("legacy", "First", "One", 180, "url");
+    Path path = Path.of("legacy.ogg");
+    when(cache.hasAudio(track.id())).thenReturn(true);
+    when(cache.readMetadataQuietly(track.id())).thenReturn(track);
+    when(cache.audio(track.id())).thenReturn(path);
+    when(cache.getTrackFeatures(track.id())).thenReturn(
+        new TrackCache.TrackFeatures(null, null, null, 0.45, 0L));
+    var measurement = new CompletableFuture<AudioFeatures>();
+    when(ffmpeg.measureFeatures(path)).thenReturn(measurement);
+    var coordinator = new TrackPreparationCoordinator(plugin);
+    var prepared = coordinator.prepareTrack(track);
+    assertTrue(prepared.isDone());
+    assertEquals(path, prepared.join());
+    verify(ffmpeg, timeout(3000)).measureFeatures(path);
+    assertEquals(path, coordinator.prepareTrack(track).join());
+    verify(ffmpeg, times(1)).measureFeatures(path);
+    measurement.complete(new AudioFeatures(-12, 6, 125.0, 0.7, 0.55));
+    verify(cache, timeout(3000)).saveTrackFeatures(track.id(), -12.0, 6.0, 125.0, null, 0.55);
   }
 }

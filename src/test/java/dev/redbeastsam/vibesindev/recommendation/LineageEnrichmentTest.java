@@ -56,11 +56,14 @@ public class LineageEnrichmentTest {
     // 0.8 * (0.5 + 0.25 * 0.6) = 0.8 * 0.65 = 0.52
     assertEquals(0.52, partialStrengthAffinity, 0.001);
 
-    // 4. Dynamic lineage with minimum strength 0.0 -> factor 0.50
-    profile.registerLineage("justice", "weak associate", 0.0);
-    double minStrengthAffinity = profile.getArtistAffinity("weak associate");
-    // 0.8 * (0.5 + 0.25 * 0.0) = 0.8 * 0.50 = 0.40
-    assertEquals(0.40, minStrengthAffinity, 0.001);
+    // Weak evidence cannot grant half of a favorite artist's affinity.
+    profile.registerLineage("justice", "weak associate", 0.1);
+    assertEquals(0.10, profile.getArtistAffinity("weak associate"), 0.001);
+    for (double invalid : List.of(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+      profile.registerLineage("justice", "unrelated", invalid);
+    }
+    assertFalse(profile.getConnectedArtists("justice").contains("unrelated"));
+    assertEquals(0.0, profile.getArtistAffinity("unrelated"));
   }
 
   @Test

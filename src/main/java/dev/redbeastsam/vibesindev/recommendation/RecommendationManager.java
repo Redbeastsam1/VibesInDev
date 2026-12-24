@@ -27,12 +27,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   /** Per-player taste profile models. */
   private final Map<UUID, PlayerTasteProfile> tasteProfiles = new ConcurrentHashMap<>();
 
-  /** Tracks UUIDs whose canonical profile has been hydrated from SQLite. */
-  private final Set<UUID> hydratedProfiles = ConcurrentHashMap.newKeySet();
-
-  /** Deduplicates concurrent profile hydrations per UUID. */
-  private final ConcurrentHashMap<UUID, CompletableFuture<Void>> inflightHydrations =
-      new ConcurrentHashMap<>();
+  // One readiness future per login. Saves depend on this exact load, even after a fast reconnect.
+  private final Map<UUID, CompletableFuture<Void>> profileLoads = new ConcurrentHashMap<>();
 
   /** Serializes per-player SQLite profile saves in strict FIFO order. */
   private final ConcurrentHashMap<UUID, CompletableFuture<Void>> saveChains =
@@ -179,118 +175,38 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
         });
   }
 
-  private void awaitPendingSave(UUID playerUuid) {
-    CompletableFuture<Void> pendingSave = saveChains.get(playerUuid);
-    if (pendingSave != null) {
-      try {
-        pendingSave.join();
-      } catch (Exception ignored) {
-      }
-    }
+  private synchronized CompletableFuture<Void> ensureHydratedAsync(UUID uuid, PlayerTasteProfile profile) {
+    if (plugin == null || plugin.cache() == null) return CompletableFuture.completedFuture(null);
+    return profileLoads.computeIfAbsent(uuid, id -> {
+      profile.beginLoad();
+      // Capture only writes from a previous login. Awaiting future writes would deadlock.
+      CompletableFuture<Void> prior = saveChains.getOrDefault(id, CompletableFuture.completedFuture(null));
+      return prior.handle((ignored, error) -> null)
+          .thenRunAsync(() -> hydrateProfileFromDiskSync(id, profile))
+          .whenComplete((ignored, failure) -> {
+            profile.finishLoad();
+            if (failure != null && plugin.getLogger() != null) {
+              plugin.getLogger().warning("Taste profile load failed. Skipping saves for this login: " + failure);
+            }
+          });
+    });
   }
 
-  private void hydrateCanonical(UUID playerUuid, PlayerTasteProfile canonical) {
-    awaitPendingSave(playerUuid);
-    if (tasteProfiles.get(playerUuid) == canonical && !hydratedProfiles.contains(playerUuid)) {
-      hydrateProfileFromDiskSync(playerUuid, canonical);
-      if (tasteProfiles.get(playerUuid) == canonical) {
-        hydratedProfiles.add(playerUuid);
-      }
-    }
+  public synchronized PlayerTasteProfile getOrCreateProfile(UUID uuid) {
+    if (uuid == null) return null;
+    PlayerTasteProfile profile = getOrCreateCanonicalProfile(uuid);
+    ensureHydratedAsync(uuid, profile);
+    return profile;
   }
 
-  private CompletableFuture<Void> ensureHydratedAsync(
-      UUID playerUuid, PlayerTasteProfile canonical) {
-    if (playerUuid == null || canonical == null || plugin == null || plugin.cache() == null) {
-      return CompletableFuture.completedFuture(null);
-    }
-    if (hydratedProfiles.contains(playerUuid)) {
-      return CompletableFuture.completedFuture(null);
-    }
-
-    CompletableFuture<Void> existing = inflightHydrations.get(playerUuid);
-    if (existing != null) {
-      return existing;
-    }
-
-    CompletableFuture<Void> future = new CompletableFuture<>();
-    CompletableFuture<Void> previous = inflightHydrations.putIfAbsent(playerUuid, future);
-    if (previous != null) {
-      return previous;
-    }
-
-    CompletableFuture.runAsync(
-            () -> {
-              try {
-                hydrateCanonical(playerUuid, canonical);
-              } finally {
-                inflightHydrations.remove(playerUuid, future);
-              }
-            })
-        .whenComplete(
-            (v, ex) -> {
-              if (ex != null) {
-                future.completeExceptionally(ex);
-              } else {
-                future.complete(null);
-              }
-            });
-    return future;
+  public synchronized CompletableFuture<PlayerTasteProfile> loadProfileAsync(UUID uuid) {
+    if (uuid == null) return CompletableFuture.completedFuture(null);
+    PlayerTasteProfile profile = getOrCreateCanonicalProfile(uuid);
+    return ensureHydratedAsync(uuid, profile).thenApply(ignored -> profile);
   }
 
-  /**
-   * Gets or creates the taste profile in-memory without blocking Bukkit's main thread on SQLite.
-   */
-  public PlayerTasteProfile getOrCreateProfile(UUID playerUuid) {
-    if (playerUuid == null) return null;
-    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
-
-    // Trigger async hydration if not already hydrated
-    if (plugin != null && plugin.cache() != null && !hydratedProfiles.contains(playerUuid)) {
-      ensureHydratedAsync(playerUuid, canonical);
-    }
-    return canonical;
-  }
-
-  public CompletableFuture<PlayerTasteProfile> loadProfileAsync(UUID playerUuid) {
-    if (playerUuid == null) return CompletableFuture.completedFuture(null);
-    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
-    if (plugin == null || plugin.cache() == null || hydratedProfiles.contains(playerUuid)) {
-      return CompletableFuture.completedFuture(canonical);
-    }
-    return ensureHydratedAsync(playerUuid, canonical).thenApply(ignored -> canonical);
-  }
-
-  public PlayerTasteProfile loadProfileFromDiskSync(UUID playerUuid) {
-    if (playerUuid == null) return null;
-    PlayerTasteProfile canonical = getOrCreateCanonicalProfile(playerUuid);
-    if (plugin == null || plugin.cache() == null || hydratedProfiles.contains(playerUuid)) {
-      return canonical;
-    }
-
-    CompletableFuture<Void> existing = inflightHydrations.get(playerUuid);
-    if (existing != null) {
-      existing.join();
-      return canonical;
-    }
-
-    CompletableFuture<Void> future = new CompletableFuture<>();
-    CompletableFuture<Void> previous = inflightHydrations.putIfAbsent(playerUuid, future);
-    if (previous != null) {
-      previous.join();
-      return canonical;
-    }
-
-    try {
-      hydrateCanonical(playerUuid, canonical);
-      future.complete(null);
-    } catch (Throwable t) {
-      future.completeExceptionally(t);
-      throw t;
-    } finally {
-      inflightHydrations.remove(playerUuid, future);
-    }
-    return canonical;
+  public PlayerTasteProfile loadProfileFromDiskSync(UUID uuid) {
+    return loadProfileAsync(uuid).join();
   }
 
   private void hydrateProfileFromDiskSync(UUID playerUuid, PlayerTasteProfile profile) {
@@ -301,21 +217,13 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     dev.redbeastsam.vibesindev.cache.TrackCache.TasteProfileSnapshot snapshot =
         plugin.cache().loadTasteProfile(playerUuid);
     if (snapshot != null) {
-      profile.restoreFromSnapshot(
-          snapshot.affinities(),
-          snapshot.genres(),
-          snapshot.playGenreMass(),
-          snapshot.spotifyGenreMass(),
-          snapshot.dislikes(),
-          snapshot.lineage(),
-          snapshot.lastSync(),
-          snapshot.affinityTimestamps(),
-          snapshot.exploreRatio());
+      profile.restoreFromSnapshot(snapshot);
     }
 
-    // 2. Restore recent fatigue cooldowns from SQLite (within last 45 mins, up to 50 tracks)
+    // 2. Restore the last 50 plays. The profile applies both time and count limits at scoring.
+    // A reconnect must not reset the count-based cooldown when the time window has elapsed.
     List<PlayerTasteProfile.FatigueEntry> recentFatigue =
-        plugin.cache().getRecentFatigueHistory(playerUuid, 50, 45 * 60_000L);
+        plugin.cache().getRecentFatigueHistory(playerUuid, 50, Long.MAX_VALUE);
     if (recentFatigue != null && !recentFatigue.isEmpty()) {
       profile.restoreFatigue(recentFatigue);
     }
@@ -332,7 +240,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
 
     // 4. Refresh cached Spotify familiar tracks if enabled and past refresh-hours
-    refreshSpotifyFamiliarIfNeeded(playerUuid, profile);
+    if (tasteProfiles.get(playerUuid) == profile) refreshSpotifyFamiliarIfNeeded(playerUuid, profile);
   }
 
   @org.bukkit.event.EventHandler(priority = org.bukkit.event.EventPriority.MONITOR)
@@ -354,22 +262,74 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     MANUAL_STOP
   }
 
-  private final Map<UUID, String> activeImpressionIds = new ConcurrentHashMap<>();
+  // /music why keeps the last pick. Training only consumes a matching active playback once.
+  private final Map<UUID, RankedPick> activePicks = new ConcurrentHashMap<>();
 
-  public void setActiveImpression(UUID playerUuid, String impressionId) {
-    if (playerUuid != null && impressionId != null) {
-      activeImpressionIds.put(playerUuid, impressionId);
+  public void startStation(UUID target, Track track) {
+    if (target != null && track != null) getOrCreateSessionContext(target).startStation(track);
+  }
+
+  public void activatePick(UUID target, RankedPick pick) {
+    if (target == null) return;
+    activePicks.remove(target);
+    if (pick == null) return;
+    setLastAutoplayPick(target, pick);
+    activePicks.put(target, pick);
+  }
+
+  public void recordPartyStart(UUID partyId, Set<UUID> listeners, RankedPick pick) {
+    activatePick(partyId, pick);
+    if (pick != null) {
+      partyPickCounters.computeIfAbsent(partyId, k -> new java.util.concurrent.atomic.AtomicInteger())
+          .incrementAndGet();
+      for (UUID listener : listeners) setLastAutoplayPick(listener, pick);
     }
   }
 
   public void recordStart(UUID playerUuid, Track track) {
     if (playerUuid == null || track == null) return;
+    activePicks.remove(playerUuid);
     getOrCreateProfile(playerUuid).recordStart(track);
+    if (track.artist() != null) {
+      CompletableFuture.runAsync(() -> genreResolver.warmCandidateGenres(List.of(track.artist())));
+    }
   }
 
   public void recordOutcome(
       UUID playerUuid, Track track, long playedMs, long durationMs, Outcome outcome) {
     if (playerUuid == null || track == null) return;
+    RankedPick pick = consumePick(playerUuid, track);
+    recordListenerOutcome(playerUuid, track, playedMs, durationMs, outcome, pick);
+    logOutcome(pick, playedMs, durationMs, outcome);
+  }
+
+  public void recordPartyOutcome(UUID partyId, Set<UUID> listeners, Track track,
+      long playedMs, long durationMs, Outcome outcome) {
+    RankedPick pick = consumePick(partyId, track);
+    if (listeners.isEmpty()) return;
+    for (UUID listener : listeners) {
+      recordListenerOutcome(listener, track, playedMs, durationMs, outcome, pick);
+    }
+    List<String> genres = genreResolver.getMemoryCachedGenres(track.artist());
+    SessionContext session = getOrCreateSessionContext(partyId);
+    if (outcome == Outcome.COMPLETED) {
+      session.recordCompletedTrack(track, genres, RecommendationEngine.extractReleaseYear(track.title()), null);
+    } else if (outcome == Outcome.SKIPPED_EARLY) {
+      session.recordEarlySkip(track, genres);
+    }
+    logOutcome(pick, playedMs, durationMs, outcome);
+  }
+
+  private RankedPick consumePick(UUID id, Track track) {
+    RankedPick pick = activePicks.get(id);
+    if (pick == null || track.id() == null || !track.id().equals(pick.track().id())) return null;
+    return activePicks.remove(id, pick) ? pick : null;
+  }
+
+  private void recordListenerOutcome(UUID playerUuid, Track track, long playedMs,
+      long durationMs, Outcome outcome, RankedPick lastPick) {
+    if (outcome == null || outcome == Outcome.DISCONNECTED || outcome == Outcome.MANUAL_STOP
+        || outcome == Outcome.AFK_OR_UNKNOWN) return;
     PlayerTasteProfile profile = getOrCreateProfile(playerUuid);
     profile.recordOutcome(
         track, playedMs, durationMs, outcome, plugin != null ? plugin.getConfig() : null);
@@ -383,8 +343,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
       cachedGenres = Collections.emptyList();
     }
 
-    double ratio = (durationMs > 0) ? (double) playedMs / durationMs : 0.0;
-    if (outcome == Outcome.COMPLETED || ratio >= 0.80) {
+    if (outcome == Outcome.COMPLETED) {
       double gain =
           (plugin != null
                   && plugin.getConfig() != null
@@ -413,31 +372,12 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
       // Task 3.2: Ingest into session context
       SessionContext sc = getOrCreateSessionContext(playerUuid);
-      sc.recordCompletedTrack(track, cachedGenres, 0, null);
-
-      MusicParty party =
-          (plugin != null && plugin.parties() != null)
-              ? plugin.parties().getPartyByPlayer(playerUuid)
-              : null;
-      if (party != null && party.getMemberCount() > 1) {
-        getOrCreateSessionContext(party.getPartyId())
-            .recordCompletedTrack(track, cachedGenres, 0, null);
-      }
-
+      sc.recordCompletedTrack(track, cachedGenres, RecommendationEngine.extractReleaseYear(track.title()), null);
       triggerArtistEnrichmentAsync(track.artist());
     } else if (outcome == Outcome.SKIPPED_EARLY) {
       getOrCreateSessionContext(playerUuid).recordEarlySkip(track, cachedGenres);
-      MusicParty party =
-          (plugin != null && plugin.parties() != null)
-              ? plugin.parties().getPartyByPlayer(playerUuid)
-              : null;
-      if (party != null && party.getMemberCount() > 1) {
-        getOrCreateSessionContext(party.getPartyId()).recordEarlySkip(track, cachedGenres);
-      }
     }
 
-    // Task 5.3: Adaptive exploration tuning
-    RankedPick lastPick = lastAutoplayPicks.get(playerUuid);
     if (lastPick != null && track.id() != null && track.id().equals(lastPick.track().id())) {
       boolean adaptive =
           (plugin != null && plugin.getConfig() != null)
@@ -448,8 +388,11 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
 
     saveProfile(playerUuid);
+  }
 
-    String imprId = activeImpressionIds.get(playerUuid);
+  private void logOutcome(RankedPick pick, long playedMs, long durationMs, Outcome outcome) {
+    if (pick == null || outcome == null) return;
+    String imprId = pick.impressionId();
     if (imprId != null && plugin != null && plugin.cache() != null) {
       double outcomeRatio =
           (durationMs > 0)
@@ -459,7 +402,10 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
           .cache()
           .updateRecImpressionOutcome(
               imprId, outcomeRatio, outcome != null ? outcome.name() : "UNKNOWN");
-      maybeAutoTrainRankerAsync();
+      if (outcome == Outcome.COMPLETED || outcome == Outcome.SKIPPED_EARLY
+          || (outcome == Outcome.SKIPPED_LATE && outcomeRatio < 0.5)) {
+        maybeAutoTrainRankerAsync();
+      }
     }
   }
 
@@ -470,7 +416,13 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
 
   public void recordPlaylistAdd(UUID playerUuid, Track track) {
     if (playerUuid == null || track == null) return;
-    getOrCreateProfile(playerUuid).recordPlaylistAdd(track);
+    recordPlaylistAdds(playerUuid, List.of(track));
+  }
+
+  public void recordPlaylistAdds(UUID playerUuid, List<Track> tracks) {
+    if (playerUuid == null || tracks.isEmpty()) return;
+    PlayerTasteProfile profile = getOrCreateProfile(playerUuid);
+    tracks.forEach(profile::recordPlaylistAdd);
     saveProfile(playerUuid);
   }
 
@@ -657,7 +609,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
       java.util.concurrent.atomic.AtomicInteger counter =
           partyPickCounters.computeIfAbsent(
               party.getPartyId(), k -> new java.util.concurrent.atomic.AtomicInteger(0));
-      int pickNum = counter.getAndIncrement();
+      int pickNum = counter.get();
 
       if (rotateLeader && ((pickNum + 1) % interval == 0) && !memberProfiles.isEmpty()) {
         int leaderIndex = (pickNum / interval) % memberProfiles.size();
@@ -684,25 +636,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     if (future == null) {
       return CompletableFuture.completedFuture(Collections.emptyList());
     }
-    return future.thenApply(
-        picks -> {
-          if (picks != null && !picks.isEmpty()) {
-            RankedPick top = picks.get(0);
-            setLastAutoplayPick(targetUuid, top);
-            if (top.impressionId() != null) {
-              setActiveImpression(targetUuid, top.impressionId());
-            }
-            if (party != null && party.getMemberCount() > 1) {
-              for (UUID m : party.getMembers()) {
-                setLastAutoplayPick(m, top);
-                if (top.impressionId() != null) {
-                  setActiveImpression(m, top.impressionId());
-                }
-              }
-            }
-          }
-          return picks;
-        });
+    return future;
   }
 
   // =========================================================
@@ -771,40 +705,19 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   }
 
   // =========================================================
-  // NOTIFICATIONS
-  // =========================================================
-
-  public void sendAutoplayNotification(Player player, Track recommended) {
-    if (player == null || !player.isOnline() || recommended == null) return;
-
-    String msg =
-        ChatColor.LIGHT_PURPLE
-            + "♫ Autoplay: "
-            + ChatColor.WHITE
-            + recommended.title()
-            + ChatColor.GRAY
-            + " by "
-            + ChatColor.WHITE
-            + recommended.artist()
-            + ChatColor.DARK_GRAY
-            + " (Recommended)";
-
-    player.spigot().sendMessage(ChatMessageType.ACTION_BAR, TextComponent.fromLegacy(msg));
-  }
-
-  // =========================================================
   // LIFECYCLE
   // =========================================================
 
-  public void saveProfile(UUID playerUuid) {
+  public synchronized void saveProfile(UUID playerUuid) {
     if (playerUuid == null || plugin == null || plugin.cache() == null) return;
     PlayerTasteProfile profile = tasteProfiles.get(playerUuid);
     if (profile == null) return;
     enqueueSave(playerUuid, profile);
   }
 
-  private void enqueueSave(UUID playerUuid, PlayerTasteProfile profile) {
-    if (playerUuid == null || profile == null || plugin == null || plugin.cache() == null) return;
+  private CompletableFuture<Void> enqueueSave(UUID playerUuid, PlayerTasteProfile profile) {
+    CompletableFuture<Void> ready = profileLoads.get(playerUuid);
+    if (ready == null) return CompletableFuture.completedFuture(null);
     CompletableFuture<Void> chained =
         saveChains.compute(
             playerUuid,
@@ -812,15 +725,22 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
               CompletableFuture<Void> base =
                   (prev != null) ? prev : CompletableFuture.completedFuture(null);
               return base.handle((v, ex) -> null)
+                  .thenCompose(ignored -> ready)
                   .thenRunAsync(() -> saveProfileToCache(playerUuid, profile));
             });
     chained.whenComplete((v, ex) -> saveChains.remove(playerUuid, chained));
+    return chained;
   }
 
   public void saveProfileSync(UUID playerUuid) {
     if (playerUuid == null || plugin == null || plugin.cache() == null) return;
-    PlayerTasteProfile profile = tasteProfiles.get(playerUuid);
-    saveProfileToCache(playerUuid, profile);
+    CompletableFuture<Void> save;
+    synchronized (this) {
+      PlayerTasteProfile profile = tasteProfiles.get(playerUuid);
+      if (profile == null) return;
+      save = enqueueSave(playerUuid, profile);
+    }
+    save.join();
   }
 
   private void saveProfileToCache(UUID playerUuid, PlayerTasteProfile profile) {
@@ -858,8 +778,8 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
   }
 
   public void shutdown() {
-    awaitPendingSaves(2, TimeUnit.SECONDS);
-    saveAll();
+    tasteProfiles.keySet().forEach(this::saveProfile);
+    awaitPendingSaves(5, TimeUnit.SECONDS);
     if (engine != null) {
       engine.shutdown();
     }
@@ -871,23 +791,23 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     }
   }
 
-  public void onPlayerQuit(UUID playerUuid) {
+  public synchronized void onPlayerQuit(UUID playerUuid) {
     if (playerUuid == null) return;
     PlayerTasteProfile profile = tasteProfiles.remove(playerUuid);
     autoplayStates.remove(playerUuid);
     sessionContexts.remove(playerUuid);
     sessionSpotifyHinted.remove(playerUuid);
-    activeImpressionIds.remove(playerUuid);
+    activePicks.remove(playerUuid);
     lastAutoplayPicks.remove(playerUuid);
     lastFamiliarSyncAt.remove(playerUuid);
-    hydratedProfiles.remove(playerUuid);
-    inflightHydrations.remove(playerUuid);
+
     if (contextSampler != null) {
       contextSampler.onPlayerQuit(playerUuid);
     }
     if (profile != null) {
       enqueueSave(playerUuid, profile);
     }
+    profileLoads.remove(playerUuid);
   }
 
   // =========================================================
@@ -1017,7 +937,7 @@ public final class RecommendationManager implements org.bukkit.event.Listener {
     partyAutoplayStates.remove(partyUuid);
     sessionContexts.remove(partyUuid);
     partyPickCounters.remove(partyUuid);
-    activeImpressionIds.remove(partyUuid);
+    activePicks.remove(partyUuid);
     lastAutoplayPicks.remove(partyUuid);
   }
 

@@ -138,7 +138,6 @@ public final class HistoryMenu extends BaseMenu {
           player.sendMessage(ChatColor.RED + "Queue is full.");
         }
       } else {
-        player.sendMessage(ChatColor.AQUA + "Replaying: " + ChatColor.WHITE + t.title());
         if (party != null) plugin.playback().playParty(player, t);
         else plugin.playback().playNow(player, t);
       }

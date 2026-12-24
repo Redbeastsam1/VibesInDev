@@ -146,10 +146,20 @@ public class LeastMiseryBlendTest {
     verify(engine, times(1))
         .recommendNextRanked(eq(seed), argThat(p -> !p.getSourceProfiles().isEmpty()), any());
 
+    RankedPick started = new RankedPick(seed, RecommendationMode.SIMILAR,
+        RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", 0.8);
+    recManager.recordPartyStart(partyId, java.util.Set.of(playerA, playerB), started);
+
     // Pick 2: not 3rd pick -> blend
     recManager.getOrPredictNextRanked(playerA, seed);
     verify(engine, times(2))
         .recommendNextRanked(eq(seed), argThat(p -> !p.getSourceProfiles().isEmpty()), any());
+
+    // A speculative preload must not rotate leadership before a stream actually starts.
+    recManager.getOrPredictNextRanked(playerA, seed);
+    verify(engine, times(3))
+        .recommendNextRanked(eq(seed), argThat(p -> !p.getSourceProfiles().isEmpty()), any());
+    recManager.recordPartyStart(partyId, java.util.Set.of(playerA, playerB), started);
 
     // Pick 3: 3rd pick -> rotates to leader (individual member profile with empty sourceProfiles)
     recManager.getOrPredictNextRanked(playerA, seed);

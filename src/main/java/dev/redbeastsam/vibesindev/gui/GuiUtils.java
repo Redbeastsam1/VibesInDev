@@ -354,7 +354,7 @@ public final class GuiUtils {
               + ChatColor.WHITE
               + track.title()
               + ChatColor.GREEN
-              + " (+0.5 taste affinity)!");
+              + "!");
     } else {
       player.sendMessage(
           ChatColor.YELLOW + "Unliked " + ChatColor.WHITE + track.title() + ChatColor.YELLOW + ".");
@@ -371,7 +371,6 @@ public final class GuiUtils {
       plugin.recommendations().recordDislike(player.getUniqueId(), track);
     }
     plugin.cache().recordTrackLiked(player.getUniqueId(), track.id(), false);
-    plugin.cache().recordTrackSkipped(player.getUniqueId(), track.id());
     if (party != null && !party.isOwner(player.getUniqueId())) {
       player.sendMessage(
           ChatColor.RED

@@ -8,6 +8,8 @@
 
 **VibesInDev** is a full-featured music streaming and recommendation suite for Minecraft. It pairs a high-performance **Paper/Purpur server plugin** with a lightweight **Fabric client companion mod** to stream real-time audio over standard Minecraft custom packet channels—with **zero voice chat mods, zero external bots, and zero web clients** required for listeners.
 
+[What changed in v1.0.8](docs/v1.0.8.md) · [Recommendation engine guide](docs/recommendation-engine.md) · [Phase 7 replay results](docs/phase-7-evaluation.md)
+
 Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with intelligent autoplay, personalized Spotify taste profile ingestion, group-listening blending, and gameplay-context environmental awareness.
 
 ---
@@ -61,6 +63,10 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
   - **Dynamic Mode Mixture**: Blends Familiar (30%), Similar (50%), and Explore (20%) tracks when queues run empty.
   - **Least-Misery Group Blending**: Synthesizes taste profiles for parties so everyone enjoys the session.
   - **MMR Diversity**: Penalizes repetition against recent plays using Maximal Marginal Relevance.
+  - **Audio transitions** use the current song and up to two recent tracks. FFmpeg analyzes up to 90 seconds of local audio in the background, including older cached songs as they play. Loudness, dynamics and tempo help avoid abrupt changes. Rhythmic activity and brightness help distinguish calm arrangements from driving ones. Explicit genre and version tags can guide mood matching even before audio is cached. When a song lacks audio measurements, the ranker can use weaker evidence from songs by the same or related artists, genre matches, or the current radio list. It uses measurements from the candidate pool and recent completions. These estimates are never stored as audio features. Set `recommendations.estimate-unmeasured-energy` to `false` to disable them. Set `recommendations.energy-transition-weight`, `recommendations.tempo-transition-weight` or `recommendations.mood-transition-weight` to zero to disable that signal.
+  - **Station energy** keeps the original selection as a reference after three previous tracks. It redistributes selection probability among measured songs in the shortlist. An unmeasured song keeps its probability during that step. A new manual pick resets the reference. Adjust `recommendations.station-energy-weight` (default 0.12, range 0–0.15) or use zero to disable it.
+  - **Unfamiliar artists** get a small preference when they appear on linked radio lists. Independent style evidence is needed for that connection to qualify a song for Explore. The engine also checks how often similar measured tracks would produce an abrupt jump before picking an unmeasured song.
+  - **Adaptive variety** gives close matches a more even chance, reduces cache and radio-order bias and spaces artists across up to 12 recent plays when enough artists are available. A station with fewer than six artist credits on its shortlist keeps a five-play window. Larger stations can keep the full window when at least three fresh artists are available. With energy readings for every candidate and the current song, Similar and Explore modes can sample up to 15 tracks instead of 12. An explicit `recommendations.softmax-top-k` value keeps the shortlist size fixed. Set `recommendations.adaptive-variety` to `false` to turn off these adjustments.
   - **Gameplay Context**: Biases energy dynamically based on dimension, combat state, underground depth, and boss fights.
 - 🔒 **Zero-Port-Forwarding Spotify OAuth**: Flexible authentication supporting local loopback, Cloudflare Tunnels, and in-game Auth Books.
 - 🧭 **Interactive In-Game GUIs**: Chest menus for Now Playing, Queue management, Play History, Custom Playlists, and Party management via `/music`.
@@ -96,15 +102,15 @@ Powered by **Recommendation Engine v2**, VibesInDev keeps the music playing with
 * **Minecraft**: Java Edition 26.3 or 26.4 (Java 25).
 * **Fabric Loader**: [Fabric Loader](https://fabricmc.net/use/installer/) installed on the player's launcher.
 * **Fabric API**: Latest [Fabric API](https://modrinth.com/mod/fabric-api) jar in `.minecraft/mods/`.
-* **Companion Mod**: `vibesindev-1.0.5+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar` from GitHub Releases) placed in `.minecraft/mods/`.
+* **Companion Mod**: `vibesindev-1.0.8+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.8+<mc_version>.jar` from GitHub Releases) placed in `.minecraft/mods/`.
 
 ---
 
 ## Step-by-Step Setup Guide
 
 ### 1. Server Installation
-1. Download the latest `VibesInDev-1.0.5.jar` from the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
-2. Place `VibesInDev-1.0.5.jar` into your Minecraft server's `plugins/` directory.
+1. Build the server plugin with `bash mvnw package` on Java 25. The JAR is in `target/`. Published builds are available on the [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) page.
+2. Place `VibesInDev-1.0.8.jar` into your Minecraft server's `plugins/` directory.
 3. Start the server once to generate the default configuration file, then shut down or prepare to edit `plugins/VibesInDev/config.yml`.
 4. Verify `tools.yt-dlp` and `tools.ffmpeg` in `config.yml`:
    * If both binaries are in your system's `PATH`, the defaults (`"yt-dlp"` and `"ffmpeg"`) work out of the box.
@@ -179,7 +185,7 @@ If you do not run a tunnel or reverse proxy:
 ### 4. Client Companion Mod Setup (For Players)
 1. Install [Fabric Loader](https://fabricmc.net/) for Minecraft **26.3** or **26.4**.
 2. Download [Fabric API](https://modrinth.com/mod/fabric-api) and place it in `.minecraft/mods/`.
-3. Download `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar` (or `vibesindev-1.0.5+<mc_version>.jar` if built locally) from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases) and place it in `.minecraft/mods/`.
+3. From `client/`, run `./gradlew chiseledBuild`. Copy `versions/<mc_version>/build/libs/vibesindev-1.0.8+<mc_version>.jar` into `.minecraft/mods/`. For published builds, use the matching Fabric JAR from [Releases](https://github.com/Redbeastsam1/VibesInDev/releases).
 4. Launch Minecraft and join the server. Audio will stream natively through your client!
 
 ---
@@ -187,6 +193,8 @@ If you do not run a tunnel or reverse proxy:
 ## Commands & Permissions
 
 Root command: `/music` (aliases: `/vmusic`, `/vb`; base permission: `vibesindev.use`, default `true`).
+
+Playback updates appear briefly above the hotbar. Chat keeps queue confirmations, errors, and party notices. Use `/music nowplaying` for the song and duration or `/music why` for the last autoplay choice.
 
 | Command | Permission | Description |
 | :--- | :--- | :--- |
@@ -226,7 +234,7 @@ YouTube frequently blocks requests originating from cloud hosting / datacenter I
   or export a Netscape-format cookie file and point `tools.cookies-file: "C:/path/to/cookies.txt"`.
 
 #### Q: Players can't hear any music.
-1. Ensure the player has installed `vibesindev-1.0.5+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.5+<mc_version>.jar`) and `fabric-api` in their local client `.minecraft/mods/` folder.
+1. Ensure the player has installed `vibesindev-1.0.8+<mc_version>.jar` (or `VibesInDev-Client-Fabric-1.0.8+<mc_version>.jar`) and `fabric-api` in their local client `.minecraft/mods/` folder.
 2. Ensure their in-game volume for **Jukebox / Note Blocks** and **Master Volume** is turned up.
 3. Test running `/music volume 100`.
 

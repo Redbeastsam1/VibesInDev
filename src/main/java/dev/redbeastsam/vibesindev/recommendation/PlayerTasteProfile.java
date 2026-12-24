@@ -41,6 +41,26 @@ public final class PlayerTasteProfile {
   public record FatigueEntry(String trackId, String artist, String title, long playedAt) {}
 
   private final UUID playerUuid;
+  // A profile is usable immediately while the manager loads its saved values. Replay
+  // feedback in order on top of those values so a quick like or skip is never overwritten.
+  private List<Runnable> pendingFeedback;
+
+  synchronized void beginLoad() {
+    pendingFeedback = new ArrayList<>();
+  }
+
+  synchronized void finishLoad() {
+    List<Runnable> pending = pendingFeedback;
+    pendingFeedback = null;
+    if (pending != null) pending.forEach(Runnable::run);
+  }
+
+  private boolean defer(Runnable action) {
+    if (pendingFeedback == null) return false;
+    pendingFeedback.add(action);
+    return true;
+  }
+
 
   /** Normalized artist affinities: artist name (lowercase) -> affinity weight (0.0 to 1.0). */
   private final Map<String, Double> artistAffinities = new ConcurrentHashMap<>();
@@ -89,6 +109,7 @@ public final class PlayerTasteProfile {
   private volatile Map<String, Double> cachedGenreDistribution = null;
 
   /** Rolling fatigue history: newest entries at the end. */
+  private final Deque<Track> completedTracks = new ArrayDeque<>();
   private final Deque<FatigueEntry> fatigueHistory = new ArrayDeque<>();
 
   /** Rolling recent artists (last 2 songs) to avoid artist monopolization. */
@@ -258,7 +279,8 @@ public final class PlayerTasteProfile {
     String compA = RecordingIdentity.compositionTitleKey(a.title(), a.artist());
     String compB = RecordingIdentity.compositionTitleKey(b.title(), b.artist());
     if (!compA.isEmpty() && compA.equals(compB)) {
-      if (ArtistNames.sameArtist(a.artist(), b.artist()) || compA.length() >= 5) {
+      if (ArtistNames.sameArtist(a.artist(), b.artist())
+          || CandidateFilter.isVersionOrLive(a.title()) || CandidateFilter.isVersionOrLive(b.title())) {
         return true;
       }
     }
@@ -498,7 +520,7 @@ public final class PlayerTasteProfile {
   private static double readNonNegativeDouble(
       org.bukkit.configuration.ConfigurationSection config, String path, double def) {
     double val = config.getDouble(path, def);
-    return (!config.contains(path) && val <= 0.0) ? def : val;
+    return !Double.isFinite(val) || val < 0.0 || (!config.contains(path) && val == 0.0) ? def : val;
   }
 
   private static int readPositiveInt(
@@ -577,7 +599,12 @@ public final class PlayerTasteProfile {
     return Math.max(totalPlays, fatigueHistory.size());
   }
 
+  public synchronized List<Track> getCompletedTracks() {
+    return List.copyOf(completedTracks);
+  }
+
   public synchronized boolean isColdStart() {
+    if (sourceProfiles != null && sourceProfiles.stream().anyMatch(p -> !p.isColdStart())) return false;
     return getTotalPlays() < 5 && (spotifyGenreMass == null || spotifyGenreMass.isEmpty());
   }
 
@@ -597,6 +624,7 @@ public final class PlayerTasteProfile {
       RecommendationManager.Outcome outcome,
       org.bukkit.configuration.ConfigurationSection config) {
     if (track == null) return;
+    if (defer(() -> recordOutcome(track, playedMs, durationMs, outcome, config))) return;
     double completionGain =
         config != null
             ? readNonNegativeDouble(
@@ -625,12 +653,14 @@ public final class PlayerTasteProfile {
     double ratio = (durationMs > 0) ? (double) playedMs / durationMs : 0.0;
     long now = currentTimeMillis();
 
-    if (outcome == RecommendationManager.Outcome.COMPLETED || ratio >= 0.80) {
+    if (outcome == RecommendationManager.Outcome.COMPLETED) {
+      completedTracks.addLast(track);
+      while (completedTracks.size() > 50) completedTracks.removeFirst();
       // Completion >= 80%: positive gain with diminishing returns
       boostArtistDiminishing(ArtistNames.normalize(track.artist()), completionGain);
-    } else if (ratio >= 0.50) {
+    } else if (outcome != RecommendationManager.Outcome.SKIPPED_EARLY && ratio >= 0.50) {
       // 50-80%: neutral
-    } else if (ratio >= 0.10 && ratio < 0.50) {
+    } else if (outcome != RecommendationManager.Outcome.SKIPPED_EARLY && ratio >= 0.10) {
       // 10-50% played then skipped: mild negative, 6h track cooldown, no artist change
       addTrackCooldown(track, now + 6 * 3600_000L);
     } else {
@@ -677,6 +707,7 @@ public final class PlayerTasteProfile {
   /** Ingests a track added to a custom playlist (playlistAddGain with diminishing returns). */
   public synchronized void recordPlaylistAdd(Track track) {
     if (track == null) return;
+    if (defer(() -> recordPlaylistAdd(track))) return;
     String artist = ArtistNames.normalize(track.artist());
     boostArtistDiminishing(artist, playlistAddGain);
   }
@@ -684,18 +715,20 @@ public final class PlayerTasteProfile {
   /** Ingests an explicit thumbs-up like (likeGain with diminishing returns, clears dislike). */
   public synchronized void recordLike(Track track) {
     if (track == null) return;
+    if (defer(() -> recordLike(track))) return;
     if (track.id() != null) {
       dislikedTracks.remove(track.id());
       customTrackCooldowns.remove(track.id());
     }
+    customTrackCooldowns.remove(RecordingIdentity.compositionKey(track.title(), track.artist()));
     String artist = ArtistNames.normalize(track.artist());
     boostArtistDiminishing(artist, likeGain);
   }
 
   private void addTrackCooldown(Track track, long expiry) {
-    if (track.id() != null) customTrackCooldowns.put(track.id(), expiry);
-    String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
-    if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, expiry);
+    if (track.id() != null) customTrackCooldowns.merge(track.id(), expiry, Math::max);
+    String compKey = RecordingIdentity.compositionKey(track.title(), track.artist());
+    if (!compKey.isEmpty()) customTrackCooldowns.merge(compKey, expiry, Math::max);
   }
 
   /**
@@ -704,10 +737,11 @@ public final class PlayerTasteProfile {
    */
   public synchronized void recordDislike(Track track) {
     if (track == null) return;
+    if (defer(() -> recordDislike(track))) return;
     long expiry = currentTimeMillis() + 7L * 24 * 60 * 60 * 1000L;
     if (track.id() != null) dislikedTracks.put(track.id(), expiry);
-    String compKey = RecordingIdentity.compositionTitleKey(track.title(), track.artist());
-    if (!compKey.isEmpty()) customTrackCooldowns.put(compKey, expiry);
+    String compKey = RecordingIdentity.compositionKey(track.title(), track.artist());
+    if (!compKey.isEmpty()) customTrackCooldowns.merge(compKey, expiry, Math::max);
 
     downweightArtist(ArtistNames.normalize(track.artist()), dislikeArtistFactor);
   }
@@ -749,7 +783,7 @@ public final class PlayerTasteProfile {
     int total = Math.max(1, artists.size());
     for (String artist : artists) {
       if (artist == null || artist.isBlank()) continue;
-      String key = artist.toLowerCase(Locale.ROOT).trim();
+      String key = ArtistNames.normalize(artist);
       double weight = maxWeight * (1.0 - ((double) (rank - 1) / total) * 0.5);
       artistAffinities.merge(key, weight, Double::max);
       artistAffinityTimestamps.put(key, now);
@@ -929,7 +963,8 @@ public final class PlayerTasteProfile {
     String bNorm = ArtistNames.normalize(artistB);
     if (aNorm.isEmpty() || bNorm.isEmpty() || aNorm.equals(bNorm)) return;
 
-    double s = Math.max(0.0, Math.min(1.0, strength));
+    if (!Double.isFinite(strength) || strength <= 0) return;
+    double s = Math.min(1.0, strength);
     dynamicLineage.computeIfAbsent(aNorm, k -> ConcurrentHashMap.newKeySet()).add(bNorm);
     dynamicLineage.computeIfAbsent(bNorm, k -> ConcurrentHashMap.newKeySet()).add(aNorm);
     dynamicLineageWeights.computeIfAbsent(aNorm, k -> new ConcurrentHashMap<>()).put(bNorm, s);
@@ -946,7 +981,8 @@ public final class PlayerTasteProfile {
       String a = ArtistNames.normalize(rel.aNorm());
       String b = ArtistNames.normalize(rel.bNorm());
       if (a.isEmpty() || b.isEmpty() || a.equals(b)) continue;
-      double w = Math.max(0.0, Math.min(1.0, rel.weight()));
+      if (!Double.isFinite(rel.weight()) || rel.weight() <= 0) continue;
+      double w = Math.min(1.0, rel.weight());
       GLOBAL_DYNAMIC_LINEAGE.computeIfAbsent(a, k -> new ConcurrentHashMap<>()).put(b, w);
       GLOBAL_DYNAMIC_LINEAGE.computeIfAbsent(b, k -> new ConcurrentHashMap<>()).put(a, w);
     }
@@ -1121,7 +1157,8 @@ public final class PlayerTasteProfile {
         Double relAffinity = artistAffinities.get(rel);
         if (relAffinity != null && relAffinity.doubleValue() > 0.0) {
           double decayedLineageAff = computeDecayedAffinity(rel, relAffinity.doubleValue());
-          double factor = 0.5 + 0.25 * strength;
+          // A weak edge must not grant half of a favorite artist's affinity.
+          double factor = Math.min(1.25 * strength, 0.5 + 0.25 * strength);
           double lineageScore = decayedLineageAff * factor;
           if (lineageScore > highestLineage) {
             highestLineage = lineageScore;
@@ -1234,7 +1271,7 @@ public final class PlayerTasteProfile {
     String canTitle = RecordingIdentity.compositionTitleKey(title, artist);
     if (hasActiveExpiry(dislikedTracks, trackId, now)
         || hasActiveExpiry(customTrackCooldowns, trackId, now)
-        || hasActiveExpiry(customTrackCooldowns, canTitle, now)) {
+        || hasActiveExpiry(customTrackCooldowns, RecordingIdentity.compositionKey(title, artist), now)) {
       return true;
     }
 
@@ -1244,7 +1281,7 @@ public final class PlayerTasteProfile {
     Iterator<FatigueEntry> it = fatigueHistory.descendingIterator();
     while (it.hasNext()) {
       FatigueEntry entry = it.next();
-      boolean idMatch = trackId != null && trackId.equalsIgnoreCase(entry.trackId());
+      boolean idMatch = trackId != null && trackId.equals(entry.trackId());
       boolean titleMatch = false;
       if (!canTitle.isEmpty()) {
         String entryCan = RecordingIdentity.compositionTitleKey(entry.title(), entry.artist());
@@ -1313,6 +1350,7 @@ public final class PlayerTasteProfile {
 
   /** Computes the centroid taste vector for a specific party ID. */
   public static PlayerTasteProfile blend(UUID partyUuid, List<PlayerTasteProfile> profiles) {
+    if (profiles != null) profiles = profiles.stream().filter(java.util.Objects::nonNull).toList();
     if (profiles == null || profiles.isEmpty()) {
       return new PlayerTasteProfile(partyUuid != null ? partyUuid : UUID.randomUUID());
     }
@@ -1347,7 +1385,7 @@ public final class PlayerTasteProfile {
         // 3. Merge fatigue histories: deduplicate by composition key and sort by playedAt ascending
         for (FatigueEntry fe : p.fatigueHistory) {
           if (fe == null) continue;
-          String compKey = RecordingIdentity.compositionTitleKey(fe.title(), fe.artist());
+          String compKey = RecordingIdentity.compositionKey(fe.title(), fe.artist());
           if (compKey.isEmpty()) {
             compKey = (fe.trackId() != null) ? fe.trackId() : (fe.artist() + ":" + fe.title());
           }
@@ -1460,12 +1498,42 @@ public final class PlayerTasteProfile {
     return GSON.toJson(root);
   }
 
+  // Preserve the existing JSON map format. Unprefixed entries are legacy explicit dislikes.
+  private static final String COOLDOWN_PREFIX = "cooldown::";
+
   public synchronized String exportDislikesJson() {
-    return GSON.toJson(dislikedTracks);
+    long now = currentTimeMillis();
+    dislikedTracks.values().removeIf(expiry -> expiry <= now);
+    customTrackCooldowns.values().removeIf(expiry -> expiry <= now);
+    Map<String, Long> saved = new HashMap<>(dislikedTracks);
+    customTrackCooldowns.forEach((key, expiry) -> saved.put(COOLDOWN_PREFIX + key, expiry));
+    return GSON.toJson(saved);
   }
 
+  /** Legacy snapshots have lists of names. Only write weights where a list loses information. */
   public synchronized String exportLineageJson() {
-    return GSON.toJson(dynamicLineage);
+    Map<String, Object> saved = new HashMap<>();
+    dynamicLineage.forEach((artist, names) -> {
+      var weights = dynamicLineageWeights.getOrDefault(artist, Map.of());
+      if (weights.values().stream().allMatch(w -> w == 1.0)) {
+        saved.put(artist, names);
+      } else {
+        Map<String, Double> edges = new HashMap<>();
+        for (String name : names) edges.put(name, weights.getOrDefault(name, 1.0));
+        saved.put(artist, edges);
+      }
+    });
+    return GSON.toJson(saved);
+  }
+
+  public synchronized void restoreFromSnapshot(
+      dev.redbeastsam.vibesindev.cache.TrackCache.TasteProfileSnapshot snapshot) {
+    restoreFromSnapshot(snapshot.affinities(), snapshot.genres(), snapshot.playGenreMass(),
+        snapshot.spotifyGenreMass(), snapshot.dislikes(), snapshot.lineage(), snapshot.lastSync(),
+        snapshot.affinityTimestamps(), snapshot.exploreRatio());
+    snapshot.lineageWeights().forEach((artist, edges) ->
+        dynamicLineageWeights.computeIfAbsent(artist, k -> new ConcurrentHashMap<>()).putAll(edges));
+    invalidateAffinityCache();
   }
 
   @Deprecated
@@ -1503,8 +1571,10 @@ public final class PlayerTasteProfile {
     long now = currentTimeMillis();
     long defaultTs = (lastSync > 0) ? lastSync : now;
     if (affinities != null && !affinities.isEmpty()) {
-      this.artistAffinities.putAll(affinities);
       for (String artist : affinities.keySet()) {
+        Double value = affinities.get(artist);
+        if (artist == null || value == null || !Double.isFinite(value)) continue;
+        artistAffinities.put(artist, value);
         Long ts = (affinityTimestamps != null) ? affinityTimestamps.get(artist) : null;
         this.artistAffinityTimestamps.put(artist, (ts != null) ? ts : defaultTs);
       }
@@ -1512,22 +1582,26 @@ public final class PlayerTasteProfile {
     if ((playMass != null && !playMass.isEmpty())
         || (spotifyMass != null && !spotifyMass.isEmpty())) {
       if (playMass != null) {
-        this.playGenreMass.putAll(playMass);
+        playMass.forEach((genre, mass) -> playGenreMass.merge(genre, mass, Double::sum));
         for (String g : playMass.keySet()) {
-          this.playGenreMassTimestamps.put(g, defaultTs);
+          this.playGenreMassTimestamps.putIfAbsent(g, defaultTs);
         }
       }
-      if (spotifyMass != null) this.spotifyGenreMass.putAll(spotifyMass);
+      if (spotifyMass != null) spotifyMass.forEach(spotifyGenreMass::putIfAbsent);
     } else if (legacyGenres != null && !legacyGenres.isEmpty()) {
-      this.playGenreMass.putAll(legacyGenres);
+      legacyGenres.forEach((genre, mass) -> playGenreMass.merge(genre, mass, Double::sum));
       for (String g : legacyGenres.keySet()) {
-        this.playGenreMassTimestamps.put(g, defaultTs);
+        this.playGenreMassTimestamps.putIfAbsent(g, defaultTs);
       }
     }
     if (dislikes != null) {
       for (Map.Entry<String, Long> e : dislikes.entrySet()) {
         if (e.getValue() != null && e.getValue().longValue() > now) {
-          this.dislikedTracks.put(e.getKey(), e.getValue());
+          if (e.getKey().startsWith(COOLDOWN_PREFIX)) {
+            customTrackCooldowns.merge(e.getKey().substring(COOLDOWN_PREFIX.length()), e.getValue(), Math::max);
+          } else {
+            dislikedTracks.merge(e.getKey(), e.getValue(), Math::max);
+          }
         }
       }
     }
@@ -1540,7 +1614,7 @@ public final class PlayerTasteProfile {
         }
       }
     }
-    if (lastSync > 0) {
+    if (lastSync > lastSyncTimestamp) {
       this.lastSyncTimestamp = lastSync;
     }
     this.cachedGenreDistribution = null;
@@ -1580,9 +1654,11 @@ public final class PlayerTasteProfile {
 
   public synchronized void restoreFatigue(List<FatigueEntry> recentFatigue) {
     if (recentFatigue == null || recentFatigue.isEmpty()) return;
+    List<FatigueEntry> merged = new ArrayList<>(recentFatigue);
+    merged.addAll(fatigueHistory);
     this.fatigueHistory.clear();
     this.recentArtists.clear();
-    for (FatigueEntry fe : recentFatigue) {
+    for (FatigueEntry fe : merged) {
       if (fe != null) {
         this.fatigueHistory.add(fe);
         while (this.fatigueHistory.size() > 50) {

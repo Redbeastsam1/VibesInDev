@@ -6,6 +6,7 @@ import static org.mockito.Mockito.when;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.recommendation.RecommendationManager.Outcome;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -370,6 +371,95 @@ public class TrackCacheHistoryIntegrityTest {
       assertNotNull(cache.readMetadata(present.id()));
       assertNull(cache.readMetadata(missingAudio.id()));
       assertFalse(Files.exists(orphanFile));
+    }
+  }
+
+  @Test
+  void rejectUnsafeRawDirectoryBeforeDeletingAnything(@TempDir Path dir) throws Exception {
+    Path sentinel = Files.writeString(dir.resolve("keep.txt"), "important");
+    for (String raw : List.of("", ".", "..", "audio", "audio/parts", dir.toString())) {
+      VibesInDevPlugin plugin = mockPlugin(dir, 20);
+      when(plugin.getConfig().getString("cache.raw-directory", "raw")).thenReturn(raw);
+      assertThrows(IllegalArgumentException.class, () -> new TrackCache(plugin), raw);
+      assertTrue(Files.exists(sentinel));
+    }
+  }
+
+  @Test
+  void ignoreMalformedOrphanNamesAndPreserveSelfTitledTracks(@TempDir Path dir) throws Exception {
+    var plugin = mockPlugin(dir, 20);
+    try (TrackCache cache = new TrackCache(plugin)) {
+      Track t = new Track("valid", "Band", "Band", 200, "spotify-lazy:Band");
+      Files.write(cache.audio(t.id()), new byte[] {1});
+      cache.writeMetadata(t);
+      for (String name : List.of(".ogg", "..ogg", "...ogg")) {
+        Files.write(cache.audioDirectory().resolve(name), new byte[] {1});
+      }
+      cache.validateCache();
+      assertTrue(cache.hasAudio(t.id()));
+    }
+  }
+
+  @Test
+  void historyDistinguishesLikesSkipsStopsAndCompletedPlays(@TempDir Path dir) throws Exception {
+    UUID player = UUID.randomUUID();
+    Track seed = new Track("seed", "Song", "Seed", 160, "url");
+    Track skipped = new Track("skip", "Skipped", "Other", 200, "url");
+    Track stopped = new Track("stop", "Stopped", "Third", 120, "url");
+    try (TrackCache cache = new TrackCache(mockPlugin(dir, 20))) {
+      cache.persistHistory(player, seed);
+      cache.persistHistory(player, skipped, Outcome.SKIPPED_EARLY);
+      cache.persistHistory(player, stopped, Outcome.MANUAL_STOP);
+      assertEquals(3, cache.loadHistory(player).size());
+      assertEquals(List.of(seed), cache.getTopPlayedTracksForPlayer(player, 10, 60_000));
+      assertEquals(List.of(seed), cache.getTrendingTracks(10));
+      assertTrue(cache.getCoPlayedArtists(seed.artist(), 5).isEmpty());
+      cache.recordTrackLiked(player, seed.id(), true);
+      cache.persistHistory(player, seed);
+      cache.recordTrackLiked(player, seed.id(), false);
+      assertFalse(cache.isTrackLiked(player, seed.id()));
+      cache.saveTrackFeatures(seed.id(), -12.0, 3.0, 125.0, null);
+      cache.saveTrackFeatures(seed.id(), null, null, null, 0.7);
+      assertEquals(125.0, cache.getTrackFeatures(seed.id()).bpm());
+      assertEquals(0.7, cache.getTrackFeatures(seed.id()).energy());
+    }
+  }
+
+  @Test
+  void sharedListenersOutweighOnePersonsRepeatedPlays(@TempDir Path dir) {
+    Track seed = new Track("seed", "Song", "Seed", 160, "url");
+    Track repeated = new Track("repeat", "Repeat", "Repeat", 200, "url");
+    Track shared = new Track("shared", "Shared", "Shared", 120, "url");
+    try (TrackCache cache = new TrackCache(mockPlugin(dir, 20))) {
+      for (int listener = 0; listener < 3; listener++) {
+        UUID id = UUID.randomUUID();
+        cache.persistHistory(id, seed);
+        if (listener == 0) {
+          for (int i = 0; i < 12; i++) cache.persistHistory(id, repeated);
+        } else cache.persistHistory(id, shared);
+      }
+      assertEquals("shared", cache.getCoPlayedArtists("Seed", 2).getFirst());
+    }
+  }
+
+  @Test
+  void migratesLegacyMeasurementsAndPreservesActivityOnPartialUpdates(@TempDir Path dir)
+      throws Exception {
+    Path db = Files.createDirectories(dir.resolve("cache")).resolve("metadata.db");
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE track_features (track_id TEXT PRIMARY KEY, loudness REAL, "
+          + "dynamic_range REAL, bpm REAL, energy REAL, computed_at INTEGER)");
+      stmt.execute("INSERT INTO track_features VALUES ('old', -12, 4, 90, 0.7, 1)");
+    }
+    try (TrackCache cache = new TrackCache(mockPlugin(dir, 20))) {
+      assertNull(cache.getTrackFeatures("old").activity());
+      cache.saveTrackFeatures("old", null, null, null, null, 0.3);
+      cache.saveTrackFeatures("old", null, null, null, 0.6);
+      var features = cache.getTrackFeaturesBatch(List.of("old")).get("old");
+      assertEquals(0.3, features.activity());
+      assertEquals(90, features.bpm());
+      assertEquals(0.6, features.energy());
     }
   }
 }

@@ -133,4 +133,36 @@ public class SignalTest {
         0.001,
         "MANUAL_STOP must not alter affinity");
   }
+
+  @Test
+  void skipsAreNotCompletionsAndDislikesAreScopedToArtist() {
+    var profile = new PlayerTasteProfile(java.util.UUID.randomUUID());
+    Track a = new Track("a", "Home", "Artist A", 210, "url");
+    Track b = new Track("b", "Home", "Artist B", 220, "url");
+    Track alt = new Track("alt", "Home (Live)", "Artist A", 180, "url");
+    profile.recordStart(a);
+    profile.recordOutcome(a, 4000, 210000, RecommendationManager.Outcome.SKIPPED_EARLY, null);
+    assertTrue(profile.getCompletedTracks().isEmpty());
+    profile.recordDislike(a);
+    assertTrue(profile.isFatigued(alt, 0, 0));
+    assertFalse(profile.isFatigued(b, 0, 0));
+    profile.recordLike(a);
+    assertFalse(profile.isFatigued(alt, 0, -1));
+    profile.recordOutcome(b, 220000, 220000, RecommendationManager.Outcome.COMPLETED, null);
+    assertEquals(java.util.List.of(b), profile.getCompletedTracks());
+  }
+
+  @Test
+  void reconnectRetainsSkipCooldownWithoutCreatingADislike() {
+    var first = new PlayerTasteProfile(UUID.randomUUID());
+    var track = makeTrack("t", "Song", "Artist");
+    first.recordOutcome(track, 1000L, 180000L, RecommendationManager.Outcome.SKIPPED_EARLY, null);
+    var restored = new PlayerTasteProfile(first.getPlayerUuid());
+    java.util.Map<String, Long> saved = new com.google.gson.Gson().fromJson(
+        first.exportDislikesJson(), new com.google.gson.reflect.TypeToken<java.util.Map<String, Long>>() {});
+    restored.restoreFromSnapshot(null, null, null, null, saved, null, 0L, null);
+    assertFalse(restored.isDisliked(track.id()));
+    assertTrue(restored.isFatigued(makeTrack("alias", "Song (Acoustic)", "Artist"), 0, 0));
+    assertFalse(restored.isFatigued(makeTrack("other", "Song", "Other Artist"), 0, 0));
+  }
 }

@@ -1,6 +1,7 @@
 package dev.redbeastsam.vibesindev.cache;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.reflect.TypeToken;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
@@ -32,7 +33,7 @@ public final class RecommendationDao {
   private static final Gson GSON = new Gson();
   private static final Type MAP_DOUBLE_TYPE = new TypeToken<Map<String, Double>>() {}.getType();
   private static final Type MAP_LONG_TYPE = new TypeToken<Map<String, Long>>() {}.getType();
-  private static final Type MAP_SET_TYPE = new TypeToken<Map<String, Set<String>>>() {}.getType();
+  private static final Type LINEAGE_TYPE = new TypeToken<Map<String, JsonElement>>() {}.getType();
   private static final Type MAP_MAP_DOUBLE_TYPE =
       new TypeToken<Map<String, Map<String, Double>>>() {}.getType();
   private static final Type LIST_STRING_TYPE = new TypeToken<List<String>>() {}.getType();
@@ -123,12 +124,16 @@ public final class RecommendationDao {
   // RECOMMENDATION & COLLABORATIVE FILTERING QUERIES
   // =======================================================
 
+  // Legacy rows lack an outcome. Keep their unskipped plays, never count a like-only row.
+  private static final String PLAYED =
+      "COALESCE(ph.skipped,0) = 0 AND (ph.outcome IS NULL OR ph.outcome = 'COMPLETED')";
+
   /** Returns the player's most listened artists with play counts from SQLite history. */
   public Map<String, Integer> getTopArtistsForPlayer(UUID playerUuid, int limit) {
     String sql =
         "SELECT t.artist, COUNT(*) as play_count "
             + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id "
-            + "WHERE ph.player_uuid = ? "
+            + "WHERE ph.player_uuid = ? AND " + PLAYED + " "
             + "GROUP BY t.artist "
             + "ORDER BY play_count DESC "
             + "LIMIT ?";
@@ -157,11 +162,15 @@ public final class RecommendationDao {
   public List<String> getCoPlayedArtists(String seedArtist, int limit) {
     if (seedArtist == null || seedArtist.isBlank()) return new ArrayList<>();
     String sql =
-        "SELECT t2.artist, COUNT(*) as coplay_count FROM player_history ph1 JOIN player_history ph2"
-            + " ON ph1.player_uuid = ph2.player_uuid JOIN tracks t1 ON ph1.track_id = t1.id JOIN"
-            + " tracks t2 ON ph2.track_id = t2.id WHERE LOWER(TRIM(t1.artist)) = LOWER(TRIM(?)) AND"
-            + " LOWER(TRIM(t2.artist)) != LOWER(TRIM(?)) GROUP BY t2.artist ORDER BY coplay_count"
-            + " DESC LIMIT ?";
+        "WITH listens AS (SELECT DISTINCT ph.player_uuid AS listener, LOWER(TRIM(t.artist)) AS artist "
+            + "FROM player_history ph JOIN tracks t ON ph.track_id = t.id WHERE " + PLAYED
+            + " AND LOWER(TRIM(t.artist)) NOT IN ('','unknown','n/a')), "
+            + "audience AS (SELECT artist, COUNT(*) AS listeners FROM listens GROUP BY artist) "
+            + "SELECT b.artist FROM listens a JOIN listens b ON a.listener = b.listener "
+            + "JOIN audience ON b.artist = audience.artist "
+            + "WHERE a.artist = LOWER(TRIM(?)) AND b.artist != LOWER(TRIM(?)) "
+            + "GROUP BY b.artist ORDER BY 1.0 * COUNT(*) * COUNT(*) / audience.listeners DESC,"
+            + " COUNT(*) DESC, b.artist LIMIT ?";
     return pool.queryList(
         sql,
         ps -> {
@@ -202,7 +211,7 @@ public final class RecommendationDao {
     String sql =
         "SELECT t.id, t.title, t.artist, t.duration, t.source, COUNT(ph.row_id) as total_plays "
             + "FROM tracks t "
-            + "LEFT JOIN player_history ph ON t.id = ph.track_id "
+            + "JOIN player_history ph ON t.id = ph.track_id AND " + PLAYED + " "
             + "GROUP BY t.id "
             + "ORDER BY total_plays DESC, t.last_used DESC "
             + "LIMIT ?";
@@ -220,16 +229,22 @@ public final class RecommendationDao {
 
   public void saveTrackFeatures(
       String trackId, Double loudness, Double dynamicRange, Double bpm, Double energy) {
+    saveTrackFeatures(trackId, loudness, dynamicRange, bpm, energy, null);
+  }
+
+  public void saveTrackFeatures(
+      String trackId, Double loudness, Double dynamicRange, Double bpm, Double energy, Double activity) {
     if (trackId == null || trackId.isBlank()) return;
     long now = System.currentTimeMillis();
     String sql =
-        "INSERT INTO track_features (track_id, loudness, dynamic_range, bpm, energy, computed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?) "
+        "INSERT INTO track_features (track_id, loudness, dynamic_range, bpm, energy, activity, computed_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?) "
             + "ON CONFLICT(track_id) DO UPDATE SET "
-            + "loudness = excluded.loudness, "
-            + "dynamic_range = excluded.dynamic_range, "
-            + "bpm = excluded.bpm, "
-            + "energy = excluded.energy, "
+            + "loudness = COALESCE(excluded.loudness, track_features.loudness), "
+            + "dynamic_range = COALESCE(excluded.dynamic_range, track_features.dynamic_range), "
+            + "bpm = COALESCE(excluded.bpm, track_features.bpm), "
+            + "energy = COALESCE(excluded.energy, track_features.energy), "
+            + "activity = COALESCE(excluded.activity, track_features.activity), "
             + "computed_at = excluded.computed_at;";
     pool.update(
         sql,
@@ -239,7 +254,8 @@ public final class RecommendationDao {
           setNullableDouble(ps, 3, dynamicRange);
           setNullableDouble(ps, 4, bpm);
           setNullableDouble(ps, 5, energy);
-          ps.setLong(6, now);
+          setNullableDouble(ps, 6, activity);
+          ps.setLong(7, now);
         },
         logger,
         "[VibesInDev] Error saving track features");
@@ -251,13 +267,14 @@ public final class RecommendationDao {
         getNullableDouble(rs, "dynamic_range"),
         getNullableDouble(rs, "bpm"),
         getNullableDouble(rs, "energy"),
+        getNullableDouble(rs, "activity"),
         rs.getLong("computed_at"));
   }
 
   public TrackCache.TrackFeatures getTrackFeatures(String trackId) {
     if (trackId == null || trackId.isBlank()) return null;
     String sql =
-        "SELECT loudness, dynamic_range, bpm, energy, computed_at FROM track_features WHERE"
+        "SELECT loudness, dynamic_range, bpm, energy, activity, computed_at FROM track_features WHERE"
             + " track_id = ?";
     return pool.query(
         sql,
@@ -291,7 +308,7 @@ public final class RecommendationDao {
         List<String> chunk = uniqueIds.subList(start, end);
         String placeholders = String.join(", ", Collections.nCopies(chunk.size(), "?"));
         String sql =
-            "SELECT track_id, loudness, dynamic_range, bpm, energy, computed_at FROM"
+            "SELECT track_id, loudness, dynamic_range, bpm, energy, activity, computed_at FROM"
                 + " track_features WHERE track_id IN ("
                 + placeholders
                 + ")";
@@ -361,57 +378,76 @@ public final class RecommendationDao {
         "SELECT affinities_json, genres_json, dislikes_json, lineage_json, last_sync,"
             + " genre_mass_json, affinity_ts_json, explore_ratio FROM player_taste_profiles WHERE"
             + " player_uuid = ?";
-    return pool.query(
-        sql,
-        ps -> ps.setString(1, playerUuid.toString()),
-        rs -> {
-          if (!rs.next()) {
-            return null;
-          }
-          String massJson = getStringQuietly(rs, "genre_mass_json");
-          String tsJson = getStringQuietly(rs, "affinity_ts_json");
+    // Only an absent row is a new listener. A failed read must prevent an empty save.
+    try (Connection conn = pool.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, playerUuid.toString());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        String massJson = getStringQuietly(rs, "genre_mass_json");
+        String tsJson = getStringQuietly(rs, "affinity_ts_json");
 
-          double exploreRatio = 0.20;
+        double exploreRatio = 0.20;
+        try {
+          double er = rs.getDouble("explore_ratio");
+          if (!rs.wasNull() && er > 0.0) {
+            exploreRatio = er;
+          }
+        } catch (SQLException ignored) {
+        }
+
+        Map<String, Double> playMass = null;
+        Map<String, Double> spotifyMass = null;
+        if (massJson != null && !massJson.isBlank() && !massJson.equals("{}")) {
           try {
-            double er = rs.getDouble("explore_ratio");
-            if (!rs.wasNull() && er > 0.0) {
-              exploreRatio = er;
+            Map<String, Map<String, Double>> parsedMasses =
+                GSON.fromJson(massJson, MAP_MAP_DOUBLE_TYPE);
+            if (parsedMasses != null) {
+              playMass = parsedMasses.get("play");
+              spotifyMass = parsedMasses.get("spotify");
             }
-          } catch (SQLException ignored) {
-          }
-
-          Map<String, Double> playMass = null;
-          Map<String, Double> spotifyMass = null;
-          if (massJson != null && !massJson.isBlank() && !massJson.equals("{}")) {
+          } catch (Exception e) {
             try {
-              Map<String, Map<String, Double>> parsedMasses =
-                  GSON.fromJson(massJson, MAP_MAP_DOUBLE_TYPE);
-              if (parsedMasses != null) {
-                playMass = parsedMasses.get("play");
-                spotifyMass = parsedMasses.get("spotify");
-              }
-            } catch (Exception e) {
-              try {
-                playMass = GSON.fromJson(massJson, MAP_DOUBLE_TYPE);
-              } catch (Exception ignored) {
-              }
+              playMass = GSON.fromJson(massJson, MAP_DOUBLE_TYPE);
+            } catch (Exception ignored) {
             }
           }
+        }
 
-          return new TrackCache.TasteProfileSnapshot(
-              fromJsonMap(rs.getString("affinities_json"), MAP_DOUBLE_TYPE),
-              fromJsonMap(rs.getString("genres_json"), MAP_DOUBLE_TYPE),
-              fromJsonMap(rs.getString("dislikes_json"), MAP_LONG_TYPE),
-              fromJsonMap(rs.getString("lineage_json"), MAP_SET_TYPE),
-              rs.getLong("last_sync"),
-              playMass,
-              spotifyMass,
-              fromJsonMap(tsJson, MAP_LONG_TYPE),
-              exploreRatio);
-        },
-        null,
-        logger,
-        "[VibesInDev] Error loading player taste profile from SQLite");
+        // Older profiles stored each artist's neighbors as an array, with implicit weight 1.
+        // Weighted rows keep their confidence across reconnects without a schema migration.
+        Map<String, JsonElement> links = fromJsonMap(rs.getString("lineage_json"), LINEAGE_TYPE);
+        Map<String, Set<String>> lineage = new HashMap<>();
+        Map<String, Map<String, Double>> strengths = new HashMap<>();
+        links.forEach((artist, value) -> {
+          if (value.isJsonArray()) {
+            Set<String> names = new HashSet<>();
+            for (var name : value.getAsJsonArray()) names.add(name.getAsString());
+            lineage.put(artist, names);
+          } else if (value.isJsonObject()) {
+            Map<String, Double> weights = GSON.fromJson(value, MAP_DOUBLE_TYPE);
+            weights.values().removeIf(w -> w == null || !Double.isFinite(w) || w <= 0);
+            weights.replaceAll((name, w) -> Math.min(w, 1));
+            strengths.put(artist, weights);
+            lineage.put(artist, weights.keySet());
+          }
+        });
+
+        return new TrackCache.TasteProfileSnapshot(
+            fromJsonMap(rs.getString("affinities_json"), MAP_DOUBLE_TYPE),
+            fromJsonMap(rs.getString("genres_json"), MAP_DOUBLE_TYPE),
+            fromJsonMap(rs.getString("dislikes_json"), MAP_LONG_TYPE),
+            lineage,
+            rs.getLong("last_sync"),
+            playMass,
+            spotifyMass,
+            fromJsonMap(tsJson, MAP_LONG_TYPE),
+            exploreRatio, strengths);
+      }
+    } catch (SQLException e) {
+      throw new IllegalStateException("Could not read player taste profile", e);
+    }
   }
 
   public List<PlayerTasteProfile.FatigueEntry> getRecentFatigueHistory(
@@ -421,7 +457,8 @@ public final class RecommendationDao {
     String sql =
         "SELECT ph.track_id, COALESCE(t.artist, 'unknown') AS artist, COALESCE(t.title, '') AS"
             + " title, ph.played_at FROM player_history ph LEFT JOIN tracks t ON ph.track_id ="
-            + " t.id WHERE ph.player_uuid = ? AND ph.played_at > ? ORDER BY ph.played_at ASC"
+            + " t.id WHERE ph.player_uuid = ? AND ph.played_at > ? "
+            + " AND COALESCE(ph.outcome,'') != 'LIKE_ONLY' ORDER BY ph.played_at DESC, ph.row_id DESC"
             + " LIMIT ?";
     return pool.queryList(
         sql,
@@ -437,7 +474,7 @@ public final class RecommendationDao {
                 nonNull(rs.getString("title"), ""),
                 rs.getLong("played_at")),
         logger,
-        "[VibesInDev] Error loading fatigue history");
+        "[VibesInDev] Error loading fatigue history").reversed();
   }
 
   // =======================================================
@@ -697,7 +734,9 @@ public final class RecommendationDao {
     String sql =
         "SELECT c.features_json, c.selection_probability, COALESCE(i.completion, 0.0) AS"
             + " completion, i.outcome FROM rec_candidates c JOIN rec_impressions i ON"
-            + " c.impression_id = i.impression_id WHERE c.selected = 1 AND i.outcome IS NOT NULL"
+            + " c.impression_id = i.impression_id WHERE c.selected = 1"
+            + " AND (i.outcome IN ('COMPLETED','SKIPPED_EARLY')"
+            + " OR (i.outcome = 'SKIPPED_LATE' AND i.completion < 0.50))"
             + " AND i.ts >= ? ORDER BY i.ts DESC LIMIT ?";
     return pool.queryList(
         sql,
@@ -884,7 +923,7 @@ public final class RecommendationDao {
         "SELECT ph.track_id AS id, COALESCE(t.title, ph.track_id) AS title, COALESCE(t.artist,"
             + " 'Unknown') AS artist, COALESCE(t.duration, 0) AS duration, COALESCE(t.source,"
             + " '') AS source, COUNT(*) as play_count FROM player_history ph LEFT JOIN tracks t ON"
-            + " ph.track_id = t.id WHERE ph.player_uuid = ? AND ph.played_at > ? "
+            + " ph.track_id = t.id WHERE ph.player_uuid = ? AND ph.played_at > ? AND " + PLAYED + " "
             + "GROUP BY ph.track_id "
             + "ORDER BY play_count DESC, MAX(ph.played_at) DESC LIMIT ?";
     return pool.queryList(

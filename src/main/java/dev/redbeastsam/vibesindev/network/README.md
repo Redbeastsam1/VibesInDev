@@ -23,7 +23,7 @@ Messages:
 8. `RESUME` (`8`, Server → Client) — resumes playback for the active stream (`UUID streamId`).
 9. `VOLUME` (`9`, Server → Client) — updates client playback gain (`float` bit-packed as `int`, using a quadratic perceptual curve `volume^2` clamped to `[0.0, 1.0]`).
 10. `SEEK` (`10`, Server → Client) — seeks active stream playback to a target timestamp (`UUID streamId`, `long positionMs`).
-11. `SYNC` (`11`, Server → Client) — synchronizes party/session playback state (`UUID sessionId`, UTF `trackId`, `byte state`, `long positionMs`).
+11. `SYNC` (`11`, Server → Client) — synchronizes the active stream (`UUID streamId`, UTF `trackId`, `byte state`, `long positionMs`). Playing uses wire value `1`. Clients ignore sync packets for a different stream.
 12. `RECONNECT_QUERY` (`12`, Client → Server) — sent after `HELLO_ACK` to ask whether an active party playback session should be resumed.
 13. `RECONNECT_STATUS` (`13`, Server → Client) — responds with reconnect state (`byte status`: `0` = none, `1` = playing, `2` = paused; `long positionMs`, `long durationSeconds`, and length-prefixed UTF-8 `title`, `artist`, `ownerName`).
 

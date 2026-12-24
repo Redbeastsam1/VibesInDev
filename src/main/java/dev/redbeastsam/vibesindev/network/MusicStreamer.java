@@ -278,10 +278,10 @@ final class MusicStreamer {
       return;
     }
 
-    plugin
-        .getServer()
-        .getScheduler()
-        .runTaskLater(plugin, () -> sendNextScheduled(session), delayTicks);
+    long token = session.pumpToken;
+    plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
+      if (session.pumpToken == token) sendNextScheduled(session);
+    }, delayTicks);
   }
 
   private int getChunksPerTick() {
@@ -380,79 +380,57 @@ final class MusicStreamer {
       return;
     }
 
-    long clampedPositionMs = Math.max(0L, positionMs);
+    long duration = session.track.durationMs();
+    long target = Math.clamp(positionMs, 0L, duration > 0 ? duration : Long.MAX_VALUE);
+    int needed = duration > 0
+        ? requiredChunks(target, duration, session.totalBytes, session.chunkSize, session.totalChunks)
+        : session.sequence;
+    long token = ++session.seekToken;
+    session.pumpToken++; // Invalidate both scheduled and in-flight sends.
+    session.seeking = true;
+    continueSeek(session, token, target, needed);
+  }
 
-    /*
-     * If the client needs audio chunks up to positionMs to seek forward,
-     * read the catch-up chunk range asynchronously off the main thread and dispatch
-     * packets back on the main thread before sending OP_SEEK.
-     */
-    int neededSequence = session.sequence;
-    if (session.track.durationSeconds() > 0 && session.totalBytes > 0) {
-      long targetByte =
-          (clampedPositionMs * session.totalBytes) / (session.track.durationSeconds() * 1000L);
-      int targetChunk = (int) (targetByte / session.chunkSize);
-      neededSequence = Math.min(session.totalChunks, targetChunk + 48);
-    }
+  static int requiredChunks(long target, long duration, long bytes, int chunkSize, int total) {
+    double fraction = Math.clamp((double) target / duration, 0.0, 1.0);
+    return (int) Math.min(total, (long) (fraction * bytes / chunkSize) + 48L);
+  }
 
-    if (session.sequence < neededSequence) {
-      final int startSeq = session.sequence;
-      final int endSeq = neededSequence;
-      final long seekToken = ++session.seekToken;
-      session.seeking = true;
-
-      readChunkBatchAsync(
-              session, startSeq, endSeq, () -> session.cancelled || session.seekToken != seekToken)
-          .whenComplete(
-              (batch, error) ->
-                  runOnMainThread(
-                      () -> {
-                        if (session.cancelled
-                            || sessions.get(player.getUniqueId()) != session
-                            || session.seekToken != seekToken) {
-                          return;
-                        }
-                        session.seeking = false;
-                        if (error != null) {
-                          fail(session, error);
-                          return;
-                        }
-                        if (!isReady(player)) {
-                          cancel(session);
-                          return;
-                        }
-                        if (batch != null) {
-                          int seq = startSeq;
-                          for (byte[] chunk : batch.chunks()) {
-                            if (session.cancelled) {
-                              return;
-                            }
-                            network.sendData(player, session.streamId, seq, chunk, chunk.length);
-                            seq++;
-                          }
-                          session.sequence = Math.max(session.sequence, seq);
-                        }
-                        network.sendSeek(player, session.streamId, clampedPositionMs);
-                        if (session.sequence >= session.totalChunks) {
-                          finish(session);
-                        } else if (!session.paused) {
-                          scheduleNext(session, MIN_CHUNK_DELAY_TICKS);
-                        }
-                      }));
+  private void continueSeek(StreamSession session, long token, long position, int needed) {
+    if (session.cancelled || session.seekToken != token) return;
+    if (session.sequence >= needed) {
+      session.seeking = false;
+      Player player = readyPlayer(session);
+      if (player == null) {
+        cancel(session);
+        return;
+      }
+      network.sendSeek(player, session.streamId, position);
+      if (session.sequence >= session.totalChunks) finish(session);
+      else if (!session.paused) scheduleNext(session, MIN_CHUNK_DELAY_TICKS);
       return;
     }
-
-    session.seekToken++;
-    boolean wasSeeking = session.seeking;
-    session.seeking = false;
-
-    if (isReady(player)) {
-      network.sendSeek(player, session.streamId, clampedPositionMs);
-    }
-
-    if (wasSeeking && !session.paused && !session.finished) {
-      scheduleNext(session, MIN_CHUNK_DELAY_TICKS);
-    }
+    int start = session.sequence;
+    int end = start + Math.min(INITIAL_BUFFER_CHUNKS, needed - start);
+    BooleanSupplier stale = () -> session.cancelled || session.seekToken != token;
+    readChunkBatchAsync(session, start, end, stale).whenComplete((batch, error) ->
+        runOnMainThread(() -> {
+          if (stale.getAsBoolean() || sessions.get(session.playerId) != session) return;
+          if (error != null || batch == null || batch.chunks().isEmpty()) {
+            fail(session, error);
+            return;
+          }
+          Player player = readyPlayer(session);
+          if (player == null) {
+            cancel(session);
+            return;
+          }
+          for (byte[] chunk : batch.chunks()) {
+            if (stale.getAsBoolean()) return;
+            network.sendData(player, session.streamId, session.sequence++, chunk, chunk.length);
+          }
+          continueSeek(session, token, position, needed);
+        }));
   }
 
   void sync(Player player, UUID sessionId, String trackId, byte state, long positionMs) {
@@ -461,8 +439,8 @@ final class MusicStreamer {
       return;
     }
 
-    if (isReady(player)) {
-      network.sendSync(player, sessionId, trackId, state, positionMs);
+    if (!session.seeking && session.track.id().equals(trackId) && isReady(player)) {
+      network.sendSync(player, session.streamId, trackId, state, positionMs);
     }
   }
 

@@ -286,11 +286,12 @@ public final class MusicPlaylistManager {
     String key = normalizeKey(name);
     CustomPlaylist pl =
         new CustomPlaylist(name.trim(), System.currentTimeMillis(), new ArrayList<>(tracks));
-    userMap.put(key, pl);
+    CustomPlaylist previous = userMap.put(key, pl);
     if (plugin.recommendations() != null) {
-      for (Track t : tracks) {
-        plugin.recommendations().recordPlaylistAdd(player, t);
-      }
+      var seen = new java.util.HashSet<String>();
+      if (previous != null) previous.tracks().forEach(t -> seen.add(t.id()));
+      List<Track> added = tracks.stream().filter(t -> seen.add(t.id())).toList();
+      if (!added.isEmpty()) plugin.recommendations().recordPlaylistAdds(player, added);
     }
     enqueueDbTask(player, () -> upsertPlaylistInDb(player, key, pl));
     return true;

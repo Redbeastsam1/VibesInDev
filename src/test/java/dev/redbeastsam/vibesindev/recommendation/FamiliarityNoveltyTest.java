@@ -19,9 +19,9 @@ public class FamiliarityNoveltyTest {
     // 1. Exact liked/saved -> 1.0
     assertEquals(
         1.0, RecommendationEngine.calculateFamiliarity(cand, 0.2, 0.1, true, false, false));
-    // Or Stream E candidate -> 1.0
+    // A library source alone only establishes weak familiarity.
     assertEquals(
-        1.0,
+        0.4,
         RecommendationEngine.calculateFamiliarity(familiarCand, 0.2, 0.1, false, false, false));
 
     // 2. Previously completed -> 0.9

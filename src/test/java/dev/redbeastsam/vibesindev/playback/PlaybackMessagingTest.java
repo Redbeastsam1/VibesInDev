@@ -76,18 +76,42 @@ class PlaybackMessagingTest {
 
     Track track = new Track("t1", "Never Gonna Give You Up", "Rick Astley", 213L, "");
     String actionBar = ChatColor.stripColor(PlaybackMessaging.formatNowPlayingActionBar(track));
-    assertTrue(actionBar.contains("Now Playing: Never Gonna Give You Up"));
-    assertTrue(actionBar.contains("Rick Astley"));
-    assertTrue(actionBar.contains("[03:33]"));
+    assertEquals("♫ Never Gonna Give You Up — Rick Astley", actionBar);
+    assertEquals(actionBar + " · 03:33",
+        ChatColor.stripColor(PlaybackMessaging.formatNowPlayingSummary(track, false)));
+    assertEquals("♫ Party · Never Gonna Give You Up — Rick Astley · 03:33",
+        ChatColor.stripColor(PlaybackMessaging.formatNowPlayingSummary(track, true)));
+  }
 
-    String soloSummary =
-        ChatColor.stripColor(PlaybackMessaging.formatNowPlayingSummary(track, false));
-    assertFalse(soloSummary.contains("Now playing:"));
-    assertTrue(soloSummary.contains("Never Gonna Give You Up — Rick Astley"));
+  @Test
+  void routineFeedbackUsesOnlyTheActionBarAndKeepsErrorsInChat() {
+    Player player = mock(Player.class);
+    Player.Spigot spigot = mock(Player.Spigot.class);
+    when(player.isOnline()).thenReturn(true);
+    when(player.spigot()).thenReturn(spigot);
+    Track track = new Track("id", "Song", "Artist", 210, "");
+    messaging.sendSearching(player, true);
+    messaging.sendNowPlaying(player, track, false, true);
+    messaging.sendPaused(player, track);
+    messaging.sendResumed(player, track);
+    messaging.sendSeeked(player, 5000);
+    messaging.sendStopped(player, false);
+    verify(spigot, org.mockito.Mockito.times(6)).sendMessage(
+        eq(ChatMessageType.ACTION_BAR), any(BaseComponent.class));
+    verify(player, never()).sendMessage(anyString());
+    messaging.sendPrepareFailed(player, track, false);
+    verify(player).sendMessage(anyString());
+  }
 
-    String partySummary =
-        ChatColor.stripColor(PlaybackMessaging.formatNowPlayingSummary(track, true));
-    assertTrue(partySummary.contains("Now playing: Never Gonna Give You Up — Rick Astley"));
+  @Test
+  void longTitlesStayOnOneLineAndArtistCreditsAreNotRepeated() {
+    Track track = new Track("id", "Band - Song\n" + "🎵".repeat(70), "Band", 220, "");
+    String notice = ChatColor.stripColor(PlaybackMessaging.formatPlaying(track, true, true));
+    assertTrue(notice.startsWith("♫ Party autoplay · Band - Song "));
+    assertTrue(notice.endsWith("…"));
+    assertFalse(notice.contains("\n"));
+    assertFalse(Character.isHighSurrogate(notice.charAt(notice.length() - 2)));
+    assertEquals("Band - Song", PlaybackMessaging.compact("Band - §cSong", 48));
   }
 
   @Test

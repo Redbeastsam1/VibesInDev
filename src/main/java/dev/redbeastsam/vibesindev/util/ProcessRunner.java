@@ -31,6 +31,20 @@ public final class ProcessRunner {
 
   public static Result run(List<String> command, Duration timeout)
       throws IOException, InterruptedException {
+    return run(command, timeout, null);
+  }
+
+  /** Same timeout, cancellation and output limit as text commands. Never decode PCM as UTF-8. */
+  public static byte[] runBinary(List<String> command, Duration timeout)
+      throws IOException, InterruptedException {
+    var bytes = new ByteArrayOutputStream(8192);
+    Result result = run(command, timeout, bytes);
+    if (result.exitCode() != 0) throw new IOException(cleanError(result));
+    return bytes.toByteArray();
+  }
+
+  private static Result run(List<String> command, Duration timeout, ByteArrayOutputStream binary)
+      throws IOException, InterruptedException {
     Process process = new ProcessBuilder(command).redirectErrorStream(false).start();
 
     long pid = process.pid();
@@ -38,7 +52,7 @@ public final class ProcessRunner {
         new ActiveProcess(pid, String.join(" ", command), System.currentTimeMillis());
     activeProcesses.put(pid, active);
 
-    ByteArrayOutputStream stdout = new ByteArrayOutputStream(2048);
+    ByteArrayOutputStream stdout = binary != null ? binary : new ByteArrayOutputStream(2048);
     ByteArrayOutputStream stderr = new ByteArrayOutputStream(512);
 
     Thread stdoutThread =
@@ -77,7 +91,7 @@ public final class ProcessRunner {
 
     return new Result(
         process.exitValue(),
-        stdout.toString(StandardCharsets.UTF_8),
+        binary == null ? stdout.toString(StandardCharsets.UTF_8) : "",
         stderr.toString(StandardCharsets.UTF_8));
   }
 

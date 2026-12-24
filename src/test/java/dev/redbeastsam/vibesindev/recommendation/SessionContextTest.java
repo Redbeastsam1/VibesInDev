@@ -236,4 +236,95 @@ public class SessionContextTest {
         afterEviction > penalized,
         "Old early skip beyond the bounded window should no longer penalize continuity");
   }
+
+  @Test
+  void onlyCompletedAdjacentStationsCarryOverAndSkippingResetsThem() {
+    var context = new SessionContext();
+    var seed = new Track("one", "First", "First artist", 180, "url");
+    var next = new Track("two", "Second", "Second artist", 180, "url");
+    var unrelated = new Track("three", "Third", "Third artist", 180, "url");
+    var neighbors = List.of(new RecommendationCandidate(next, 0,
+        RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", false, seed.id(), 0));
+    assertTrue(context.relatedRadio(seed, neighbors).isEmpty());
+    assertTrue(context.relatedRadio(next, neighbors).isEmpty());
+    context.recordCompletedTrack(seed, List.of(), 0, null);
+    assertTrue(context.relatedRadio(unrelated, neighbors).isEmpty());
+    assertEquals(neighbors, context.relatedRadio(next, neighbors));
+    context.recordEarlySkip(next, List.of());
+    assertTrue(context.relatedRadio(next, neighbors).isEmpty());
+  }
+
+  @Test
+  void stationSurvivesAutoplayAndResetsOnManualChangeOrSkippingTheOriginal() {
+    SessionContext session = new SessionContext();
+    Track chosen = new Track("seed", "Start", "First Artist", 180, "url");
+    Track next = new Track("next", "Next", "New Artist", 180, "url");
+    var radio = List.of(new RecommendationCandidate(next, 0,
+        RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", false, chosen.id(), 0));
+    session.startStation(chosen);
+    // A preload can arrive before the first completion.
+    assertNull(session.stationFor(chosen, radio));
+    for (int i = 0; i < 15; i++) {
+      session.recordCompletedTrack(new Track("i" + i, "Song " + i, "Artist " + i, 180, "url"),
+          List.of(), 0, null);
+    }
+    assertEquals(radio, session.stationFor(next, List.of()).radio());
+    session.recordEarlySkip(next, List.of());
+    assertEquals(chosen, session.stationFor(next, List.of()).seed());
+    session.startStation(next);
+    // A late request for an old song cannot overwrite the new station.
+    assertEquals(next, session.stationFor(chosen, radio).seed());
+    assertTrue(session.stationFor(chosen, radio).radio().isEmpty());
+    session.recordEarlySkip(next, List.of());
+    assertNull(session.stationFor(chosen, radio));
+    session.startStation(chosen);
+    session.recordCompletedTrack(next, List.of(), 0, null);
+    session.recordEarlySkip(chosen, List.of());
+    assertTrue(session.transitionHistory(chosen).prior().isEmpty());
+  }
+
+  @Test
+  void onlyDistinctCompletedDirectNeighborsCanExpandTheStation() {
+    var session = new SessionContext();
+    Track seed = new Track("start", "First", "Original", 180, "url");
+    session.startStation(seed);
+    List<RecommendationCandidate> radio = new java.util.ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      var neighbor = new Track("n" + i, "Song " + i, "Artist " + i, 180, "url");
+      radio.add(new RecommendationCandidate(neighbor, 0,
+          RecommendationCandidate.Source.YOUTUBE_RADIO, "", false, seed.id(), i));
+    }
+    session.stationFor(seed, radio);
+    Track discovery = new Track("fresh", "New", "Fresh Artist", 180, "url");
+    Track unrelated = new Track("x", "Other", "Other Artist", 180, "url");
+    for (Track current : List.of(unrelated, radio.get(0).track(), radio.get(0).track(),
+        radio.get(1).track(), radio.get(2).track())) {
+      var candidate = new RecommendationCandidate(discovery, 0,
+          RecommendationCandidate.Source.YOUTUBE_RADIO, "", false, current.id(), 0);
+      // Duplicate results and duplicate requests must not count as extra votes.
+      var results = List.of(candidate, candidate);
+      assertTrue(session.stationFor(current, results).discoveries().isEmpty());
+      session.relatedRadio(current, results);
+      session.recordCompletedTrack(current, List.of(), 0, null);
+      session.stationFor(current, results);
+    }
+    var station = session.stationFor(discovery, List.of());
+    assertEquals(List.of(discovery), station.discoveries().stream()
+        .map(RecommendationCandidate::track).toList());
+    session.startStation(unrelated);
+    assertTrue(session.stationFor(discovery, List.of()).discoveries().isEmpty());
+  }
+
+  @Test
+  void artistContinuityScalesWithRelationshipStrength() {
+    var profile = new PlayerTasteProfile(java.util.UUID.randomUUID());
+    var context = new SessionContext();
+    var seed = new Track("a", "Origin", "Primary", 200, "");
+    var artist = new Track("b", "Next", "Neighbor", 200, "");
+    for (double weight : List.of(0.0, 0.1, 0.5, 1.0)) {
+      profile.registerLineage("Primary", "Neighbor", weight);
+      assertEquals(0.25 * 0.75 * weight / 0.4,
+          context.calculateContinuity(artist, List.of(), 0, seed, profile, false), 1e-9);
+    }
+  }
 }

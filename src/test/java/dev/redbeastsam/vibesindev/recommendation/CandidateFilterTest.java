@@ -143,4 +143,32 @@ public class CandidateFilterTest {
         CandidateFilter.evaluateQuality("Track", "Seed", "Chill Lyrics Hub", reuploads);
     assertEquals(0.70, reuploadQuality, 1e-6, "Reupload channel must receive -0.3 penalty");
   }
+
+  @Test
+  void normalSongTitlesCanIncludeVerbsWithoutBecomingLiveOrTutorialVersions() {
+    assertFalse(CandidateFilter.isVersionOrLive("I Want to Live Forever"));
+    assertFalse(CandidateFilter.matchesBlacklist("How to Say Goodbye"));
+    assertTrue(CandidateFilter.isVersionOrLive("Title (Live at the Arena)"));
+    assertTrue(CandidateFilter.isVersionOrLive("Title - Stripped"));
+  }
+
+  @Test
+  void soundtrackCreditsDoNotHideRepeatLyricUploads() {
+    String first = "Evening Breeze | Film Title | Singer, Actor";
+    String second = "Evening Breeze - Lyrical (Full Version) | Film Title, Singer, Actor";
+    assertEquals(RecordingIdentity.compositionTitleKey(first, "Record Label"),
+        RecordingIdentity.compositionTitleKey(second, "Record Label"));
+    assertNotEquals(RecordingIdentity.compositionTitleKey("The Band | Song A | Video", "The Band"),
+        RecordingIdentity.compositionTitleKey("The Band | Song B | Video", "The Band"));
+  }
+
+  @Test
+  void radioCreditRecognizesCompactChannelNamesWithoutTreatingLabelsAsArtists() {
+    var raw = new dev.redbeastsam.vibesindev.model.Track(
+        "id", "The Example - Song (Official Video)", "TheExampleTV", 190, "");
+    var credited = RecordingIdentity.radioCredit(raw, null);
+    assertEquals("The Example", credited.artist());
+    assertEquals(RecordingIdentity.compositionKey("Song", "The Example"),
+        RecordingIdentity.compositionKey(credited.title(), credited.artist()));
+  }
 }

@@ -203,8 +203,9 @@ public final class RecommendationEngine {
 
   private static double configDouble(FileConfiguration cfg, String key, double def) {
     if (cfg == null) return def;
-    if (cfg.contains(key)) return cfg.getDouble(key, def);
     double val = cfg.getDouble(key, def);
+    if (!Double.isFinite(val)) return def;
+    if (cfg.contains(key)) return val;
     return (Double.compare(val, 0.0) == 0
             && Double.compare(def, 0.0) != 0
             && Double.compare(cfg.getDouble("__vibes_cfg_probe__", def), 0.0) == 0)
@@ -215,8 +216,8 @@ public final class RecommendationEngine {
   private static double configDoubleWithFallback(
       FileConfiguration cfg, String primaryKey, String fallbackKey, double def) {
     if (cfg == null) return def;
-    if (cfg.contains(primaryKey)) return cfg.getDouble(primaryKey, def);
-    if (cfg.contains(fallbackKey)) return cfg.getDouble(fallbackKey, def);
+    if (cfg.contains(primaryKey)) return configDouble(cfg, primaryKey, def);
+    if (cfg.contains(fallbackKey)) return configDouble(cfg, fallbackKey, def);
     double primaryVal = configDouble(cfg, primaryKey, def);
     return (Double.compare(primaryVal, def) != 0)
         ? primaryVal
@@ -338,22 +339,40 @@ public final class RecommendationEngine {
     return capped;
   }
 
-  private static List<Track> extractLastFive(PlayerTasteProfile profile) {
-    List<Track> lastFive = new ArrayList<>();
-    if (profile != null && profile.getFatigueHistory() != null) {
-      List<PlayerTasteProfile.FatigueEntry> fList = new ArrayList<>(profile.getFatigueHistory());
-      int start = Math.max(0, fList.size() - 5);
-      for (int i = start; i < fList.size(); i++) {
-        PlayerTasteProfile.FatigueEntry fe = fList.get(i);
-        lastFive.add(new Track(fe.trackId(), fe.title(), fe.artist(), 0, ""));
+  static List<Track> recentArtistWindow(PlayerTasteProfile profile,
+      List<RecommendationCandidate> pool, boolean adaptive) {
+    if (profile == null) return List.of();
+    var history = profile.getFatigueHistory();
+    if (history == null || history.isEmpty()) return List.of();
+    int window = 5;
+    if (adaptive && history.size() > window) {
+      Set<String> artists = new HashSet<>();
+      for (var c : pool.subList(0, Math.min(15, pool.size()))) {
+        String artist = ArtistNames.normalize(c.track().artist());
+        if (!artist.isEmpty()) artists.add(artist);
+      }
+      // Leave room for alternatives. Small stations keep the original spacing.
+      window = Math.clamp(artists.size() - 3, 5, 12);
+      // A narrowed station can still have several fresh artists. Avoid recycling
+      // the same few names just because the shortlist briefly became smaller.
+      if (artists.size() >= 6 && window < 12 && history.size() > window) {
+        for (int i = Math.max(0, history.size() - 12); i < history.size(); i++) {
+          artists.removeAll(ArtistNames.tokens(history.get(i).artist()));
+        }
+        if (artists.size() >= 3) window = 12;
       }
     }
-    return lastFive;
+    List<Track> recent = new ArrayList<>();
+    for (int i = Math.max(0, history.size() - window); i < history.size(); i++) {
+      var entry = history.get(i);
+      recent.add(new Track(entry.trackId(), entry.title(), entry.artist(), 0, ""));
+    }
+    return recent;
   }
 
   private Map<String, List<String>> buildArtistGenreMap(
       List<RecommendationCandidate> scored,
-      List<Track> lastFive,
+      List<Track> recentTracks,
       Map<String, List<String>> cachedByNormArtist) {
     Map<String, List<String>> artistGenreMap = new HashMap<>();
     if (genreResolver == null) {
@@ -368,8 +387,8 @@ public final class RecommendationEngine {
         }
       }
     }
-    if (lastFive != null) {
-      for (Track t : lastFive) {
+    if (recentTracks != null) {
+      for (Track t : recentTracks) {
         if (t != null && t.artist() != null) {
           String normA = ArtistNames.normalize(t.artist());
           artistGenreMap.computeIfAbsent(
@@ -496,40 +515,17 @@ public final class RecommendationEngine {
 
     // Stream C: YouTube Algorithmic Radio Mix (fast, neural cluster) with seed rotation
     if (plugin != null && plugin.ytDlp() != null) {
-      futures.add(fetchYouTubeRadioCandidates(seed, sessionContext));
+      // Keep the explicit seed for new listeners. Use trends only as a last resort.
+      futures.add(fetchYouTubeRadioCandidates(seed,
+          profile == null || profile.isColdStart() ? null : sessionContext));
     }
 
-    // Task 4.4: Cold start enrichment (<5 plays, no Spotify link) — also seed trending through
-    // Stream C
-    if (profile != null
-        && profile.isColdStart()
-        && plugin != null
-        && plugin.cache() != null
-        && plugin.ytDlp() != null) {
-      futures.add(
-          CompletableFuture.supplyAsync(
-                  () -> plugin.cache().getTrendingTracks(1), providerExecutor)
-              .thenCompose(
-                  trending -> {
-                    if (trending != null && !trending.isEmpty()) {
-                      Track trendingSeed = trending.get(0);
-                      if (trendingSeed != null && !Objects.equals(trendingSeed.id(), seed.id())) {
-                        return fetchYouTubeRadioCandidates(trendingSeed, sessionContext);
-                      }
-                    }
-                    return CompletableFuture.completedFuture(Collections.emptyList());
-                  }));
-    }
-
-    // Stream D: Local Server Collaborative Filtering (instant SQLite graph)
+    // Share the listener graph query between the local catalog and external discovery.
+    CompletableFuture<List<String>> sharedArtists = coPlayedArtists(seed);
     if (plugin != null && plugin.cache() != null) {
-      futures.add(fetchCollaborativeCandidates(seed));
+      futures.add(fetchCollaborativeCandidates(seed, sharedArtists));
     }
-
-    // Stream A & B: Local catalog + Spotify (if available) & Spotify micro-genre search
-    if (seed != null) {
-      futures.add(fetchSpotifyCandidates(seed, profile));
-    }
+    futures.add(fetchSpotifyCandidates(seed, profile, sharedArtists));
 
     // Stream E: Familiar library tracks (playlists, likes, history, cached Spotify tracks)
     if (profile != null) {
@@ -605,11 +601,7 @@ public final class RecommendationEngine {
             providerExecutor)
         .thenComposeAsync(
             candidates -> {
-              if (candidates.isEmpty()) {
-                return fallbackTrendingRanked(seed, profile);
-              }
-
-              // Score and rank candidates
+              // The station can still supply candidates if every provider timed out.
               List<RankedPick> picks =
                   scoreAndRankCandidates(
                       candidates, seed, profile, sessionContext, contextSnapshot);
@@ -667,15 +659,18 @@ public final class RecommendationEngine {
             tracks -> {
               List<RecommendationCandidate> result = new ArrayList<>();
               if (tracks != null) {
-                for (Track t : tracks) {
-                  if (t != null && !PlayerTasteProfile.isSameSongOrRemix(t, effectiveSeed)) {
+                int position = 0;
+                for (Track raw : tracks) {
+                  Track t = RecordingIdentity.radioCredit(raw, effectiveSeed);
+                  if (t != null && t.id() != null && !PlayerTasteProfile.isSameSongOrRemix(t, effectiveSeed)) {
                     result.add(
                         new RecommendationCandidate(
                             t,
                             0.0,
                             RecommendationCandidate.Source.YOUTUBE_RADIO,
-                            "YouTube RD Neural Cluster",
-                            plugin.cache().hasAudio(t.id())));
+                            "YouTube radio",
+                            plugin.cache() != null && plugin.cache().hasAudio(t.id()),
+                            effectiveSeed.id(), position++));
                   }
                 }
               }
@@ -684,17 +679,20 @@ public final class RecommendationEngine {
         .exceptionally(err -> Collections.emptyList());
   }
 
+  private CompletableFuture<List<String>> coPlayedArtists(Track seed) {
+    if (plugin == null || plugin.cache() == null || seed == null || seed.artist() == null) {
+      return CompletableFuture.completedFuture(List.of());
+    }
+    return CompletableFuture.supplyAsync(() -> plugin.cache().getCoPlayedArtists(seed.artist(), 5),
+        providerExecutor).exceptionally(err -> List.of());
+  }
+
   /** Stream D: Collaborative filtering from local server history. */
   private CompletableFuture<List<RecommendationCandidate>> fetchCollaborativeCandidates(
-      Track seed) {
-    if (plugin == null || plugin.cache() == null) {
-      return CompletableFuture.completedFuture(Collections.emptyList());
-    }
-    return CompletableFuture.supplyAsync(
-            () -> {
+      Track seed, CompletableFuture<List<String>> sharedArtists) {
+    return sharedArtists.thenApplyAsync(
+            coPlayed -> {
               List<RecommendationCandidate> list = new ArrayList<>();
-              // "Players who played Artist X also played..."
-              List<String> coPlayed = plugin.cache().getCoPlayedArtists(seed.artist(), 5);
               for (String artist : coPlayed) {
                 List<Track> cachedTracks = plugin.cache().getTracksByArtist(artist, 2);
                 for (Track t : cachedTracks) {
@@ -780,7 +778,7 @@ public final class RecommendationEngine {
               List<Track> eligible = new ArrayList<>();
 
               for (Track t : pooled) {
-                if (t == null) continue;
+                if (t == null || t.id() == null || t.title() == null) continue;
                 if (seed != null && PlayerTasteProfile.isSameSongOrRemix(t, seed)) continue;
                 if (profile.isFatigued(t, cooldownTracks, cooldownMs)) continue;
                 if (t.id() != null && profile.isDisliked(t.id())) continue;
@@ -802,6 +800,8 @@ public final class RecommendationEngine {
                   (seed != null && seed.artist() != null)
                       ? getCachedGenresForArtist(seed.artist(), null)
                       : Collections.emptyList();
+              Map<String, Double> seedStyle = new HashMap<>();
+              for (String genre : PlayerTasteProfile.cleanGenreList(seedGenres)) seedStyle.put(genre, 1.0);
               record FamiliarPreScore(Track track, double score) {}
               List<FamiliarPreScore> rankedFamiliar = new ArrayList<>(eligible.size());
               for (Track t : eligible) {
@@ -815,7 +815,7 @@ public final class RecommendationEngine {
                   if (!tGenres.isEmpty()) {
                     double sim =
                         PlayerTasteProfile.genreCosineSimilarity(
-                            tGenres, profile.getGenreDistribution(), false);
+                            tGenres, seedStyle, false);
                     if (sim > 0.0) s += 0.30 * sim;
                   }
                 }
@@ -848,6 +848,11 @@ public final class RecommendationEngine {
   /** Stream A: Local catalog + Spotify (if available) & Stream B: Spotify micro-genre search. */
   CompletableFuture<List<RecommendationCandidate>> fetchSpotifyCandidates(
       Track seed, PlayerTasteProfile profile) {
+    return fetchSpotifyCandidates(seed, profile, coPlayedArtists(seed));
+  }
+
+  private CompletableFuture<List<RecommendationCandidate>> fetchSpotifyCandidates(
+      Track seed, PlayerTasteProfile profile, CompletableFuture<List<String>> sharedArtists) {
     CompletableFuture<List<RecommendationCandidate>> localFuture =
         CompletableFuture.completedFuture(Collections.emptyList());
     CompletableFuture<List<RecommendationCandidate>> spotifyTopFuture =
@@ -864,18 +869,27 @@ public final class RecommendationEngine {
                     List<Track> combined = new ArrayList<>();
                     List<Track> sameArtist = plugin.cache().getTracksByArtist(seed.artist(), 3);
                     if (sameArtist != null) combined.addAll(sameArtist);
-                    Set<String> related = new HashSet<>();
+                    Map<String, Double> related = new HashMap<>();
                     if (profile != null) {
-                      related.addAll(profile.getConnectedArtists(seed.artist()));
+                      related.putAll(profile.getConnectedArtistsWithStrengths(seed.artist()));
                     }
                     Map<String, Double> dbRel =
                         plugin.cache().getArtistRelations(ArtistNames.normalize(seed.artist()));
                     if (dbRel != null) {
-                      related.addAll(dbRel.keySet());
+                      dbRel.forEach((name, weight) -> {
+                        if (name != null && weight != null && Double.isFinite(weight) && weight > 0) {
+                          related.merge(name, weight, Math::max);
+                        }
+                      });
                     }
                     int relAdded = 0;
-                    for (String relArtist : related) {
-                      if (relArtist == null || relArtist.isBlank()) continue;
+                    // Spend the limited catalog slots on the strongest valid relationships.
+                    var ordered = related.entrySet().stream()
+                        .sorted(Map.Entry.<String, Double>comparingByValue().reversed()
+                            .thenComparing(Map.Entry::getKey)).toList();
+                    for (var entry : ordered) {
+                      String relArtist = entry.getKey();
+                      if (relArtist.isBlank() || ArtistNames.sameArtist(seed.artist(), relArtist)) continue;
                       List<Track> relTracks = plugin.cache().getTracksByArtist(relArtist, 2);
                       if (relTracks != null && !relTracks.isEmpty()) {
                         combined.addAll(relTracks);
@@ -889,7 +903,6 @@ public final class RecommendationEngine {
     }
 
     // Stream A (2): Spotify artist top tracks (or YouTube related-artist discovery fallback)
-    boolean spotifyArtistTopUsed = false;
     if (seed != null
         && seed.artist() != null
         && plugin != null
@@ -898,7 +911,6 @@ public final class RecommendationEngine {
       String artistId = plugin.spotify().getKnownArtistId(seed.artist());
       if (artistId != null
           && plugin.spotify().isFeatureAvailable(SpotifyHttp.Feature.ARTIST_TOP_TRACKS)) {
-        spotifyArtistTopUsed = true;
         spotifyTopFuture =
             runWithPermit(spotifyPermit, () -> plugin.spotify().getArtistTopTracks(artistId))
                 .thenApply(topTracks -> mapStreamATracks(topTracks, seed))
@@ -909,15 +921,18 @@ public final class RecommendationEngine {
         && seed.artist() != null
         && plugin != null
         && plugin.ytDlp() != null) {
-      String queryArtist = pickDiscoveryArtistQuery(seed.artist(), profile);
-      if (queryArtist != null && !queryArtist.isBlank()
-          && (!spotifyArtistTopUsed || !ArtistNames.sameArtist(queryArtist, seed.artist()))) {
-        relatedDiscoveryFuture =
-            searchYouTubeCached(queryArtist + " audio", 5)
+      relatedDiscoveryFuture = sharedArtists.thenApplyAsync(
+              artists -> pickDiscoveryArtistQuery(seed.artist(), profile, artists), providerExecutor)
+          .thenCompose(queryArtist -> {
+            if (queryArtist == null || queryArtist.isBlank()
+                || ArtistNames.sameArtist(queryArtist, seed.artist())) {
+              return CompletableFuture.completedFuture(Collections.<RecommendationCandidate>emptyList());
+            }
+            return searchYouTubeCached(queryArtist + " audio", 5)
                 .thenApply(tracks -> mapYouTubeDiscoveryTracks(
-                    tracks, seed, "Related artist YouTube discovery: " + queryArtist))
-                .exceptionally(err -> Collections.emptyList());
-      }
+                    tracks, seed, "Related artist YouTube discovery: " + queryArtist));
+          })
+          .exceptionally(err -> Collections.emptyList());
     }
 
     // Stream B: Micro-genre search (Spotify when configured, YouTube search fallback otherwise)
@@ -991,22 +1006,25 @@ public final class RecommendationEngine {
     final CompletableFuture<List<RecommendationCandidate>> finalSpotifyTop = spotifyTopFuture;
     final CompletableFuture<List<RecommendationCandidate>> finalRelatedDiscovery = relatedDiscoveryFuture;
 
+    // Return successful sources even if a sibling genre lookup stalls.
+    long budget = Math.max(50L, configLong(config(), "recommendations.stream-timeout-ms", 3000L) - 100L);
     return CompletableFuture.allOf(all.toArray(new CompletableFuture<?>[0]))
+        .completeOnTimeout(null, budget, TimeUnit.MILLISECONDS)
         .thenApply(
             v -> {
               List<RecommendationCandidate> merged = new ArrayList<>();
               // Local catalog always takes priority over Spotify lazy duplicates in Stream A
-              for (RecommendationCandidate c : finalLocal.join()) {
+              for (RecommendationCandidate c : finalLocal.getNow(Collections.emptyList())) {
                 addUniqueStreamACandidate(merged, c);
               }
-              for (RecommendationCandidate c : finalSpotifyTop.join()) {
+              for (RecommendationCandidate c : finalSpotifyTop.getNow(Collections.emptyList())) {
                 addUniqueStreamACandidate(merged, c);
               }
-              for (RecommendationCandidate c : finalRelatedDiscovery.join()) {
+              for (RecommendationCandidate c : finalRelatedDiscovery.getNow(Collections.emptyList())) {
                 addUniqueStreamACandidate(merged, c);
               }
               for (CompletableFuture<List<RecommendationCandidate>> gf : genreFutures) {
-                merged.addAll(gf.join());
+                merged.addAll(gf.getNow(Collections.emptyList()));
               }
               return merged;
             });
@@ -1020,7 +1038,7 @@ public final class RecommendationEngine {
     return 1.0 - Math.abs(seedEnergy - candidateEnergy);
   }
 
-  private String pickDiscoveryArtistQuery(String seedArtist, PlayerTasteProfile profile) {
+  private String pickDiscoveryArtistQuery(String seedArtist, PlayerTasteProfile profile, List<String> shared) {
     Map<String, Double> connected = new HashMap<>();
     if (profile != null && seedArtist != null) {
       connected.putAll(profile.getConnectedArtistsWithStrengths(seedArtist));
@@ -1028,8 +1046,15 @@ public final class RecommendationEngine {
     if (connected.isEmpty() && plugin != null && plugin.cache() != null && seedArtist != null) {
       Map<String, Double> rels = plugin.cache().getArtistRelations(ArtistNames.normalize(seedArtist));
       if (rels != null) rels.forEach((artist, strength) -> {
-        if (artist != null && strength != null) connected.merge(artist, strength, Math::max);
+        if (artist != null && !artist.isBlank() && !ArtistNames.sameArtist(seedArtist, artist)
+            && strength != null && Double.isFinite(strength) && strength > 0) {
+          connected.merge(artist, strength, Math::max);
+        }
       });
+    }
+    // A single low-confidence link should not shut out all co-listening discoveries.
+    if (shared != null && connected.values().stream().noneMatch(w -> w >= 0.5)) {
+      for (int i = 0; i < shared.size(); i++) connected.merge(shared.get(i), 1.0 / (i + 1), Math::max);
     }
     return chooseDiscoveryArtist(seedArtist, connected, profile, RANDOM);
   }
@@ -1389,9 +1414,6 @@ public final class RecommendationEngine {
     if (isLikedOrSaved) {
       return likedScore;
     }
-    if (candidate != null && candidate.source() == RecommendationCandidate.Source.FAMILIAR) {
-      return likedScore;
-    }
     if (isPreviouslyCompleted) {
       return completedScore;
     }
@@ -1401,7 +1423,7 @@ public final class RecommendationEngine {
     if (artistAffinity >= 0.5) {
       return frequentArtistScore;
     }
-    if (genreCosine >= 0.20) {
+    if (genreCosine >= 0.20 || (candidate != null && candidate.source() == RecommendationCandidate.Source.FAMILIAR)) {
       return familiarGenreScore;
     }
     return 0.0;
@@ -1607,6 +1629,71 @@ public final class RecommendationEngine {
     return mode.name() + " mode via " + source.name() + " (" + termsStr + ")";
   }
 
+  /** Evidence from the listener's original choice, kept separate from learned tastes. */
+  private record StationEvidence(Set<String> tracks, Set<String> primaryTracks, Set<String> discoveries,
+      Set<String> artists, Map<String, Double> genres) {
+    double match(Track candidate, double genre) {
+      double link = primaryTracks.contains(candidate.id()) ? 1.0
+          : discoveries.contains(candidate.id()) ? 0.95
+          : artists.contains(ArtistNames.normalize(candidate.artist())) ? 0.75
+          : tracks.contains(candidate.id()) ? 0.60 : 0.0;
+      if (genre < 0.0) return link > 0.0 ? link : -1.0;
+      // A new artist in the original genre can match just as well as a saved radio result.
+      return Math.max(genre, 0.5 * link);
+    }
+  }
+
+  private StationEvidence stationEvidence(
+      SessionContext.Station station, Map<String, List<String>> genreCache) {
+    if (station == null) return null;
+    Set<String> tracks = new HashSet<>();
+    Set<String> artists = new HashSet<>();
+    artists.add(ArtistNames.normalize(station.seed().artist()));
+    // A lone result deep in the provider list is weaker evidence than an artist
+    // represented near the top. Keep the tail available for discovery.
+    Set<String> primary = new HashSet<>();
+    int head = (station.radio().size() + 1) / 2;
+    for (RecommendationCandidate c : station.radio()) {
+      tracks.add(c.track().id());
+      if (c.radioPosition() < head) {
+        primary.add(c.track().id());
+        artists.add(ArtistNames.normalize(c.track().artist()));
+      }
+    }
+    artists.remove("");
+    artists.remove("unknown");
+    Map<String, Double> genres = new HashMap<>();
+    for (String genre : PlayerTasteProfile.cleanGenreList(
+        getCachedGenresForArtist(station.seed().artist(), genreCache))) {
+      genres.put(genre, 1.0);
+    }
+    Set<String> discoveries = new HashSet<>();
+    for (var c : station.discoveries()) discoveries.add(c.track().id());
+    return new StationEvidence(tracks, primary, discoveries, artists, genres);
+  }
+
+  /** Use only measured tracks from this station and the candidate batch. */
+  private EnergyEvidence energyEvidence(SessionContext.TransitionHistory history,
+      List<CandidateEvaluation> pool,
+      Map<String, TrackCache.TrackFeatures> features, Map<String, List<String>> genres) {
+    Track current = history.current();
+    var reference = features.get(current.id());
+    var evidence = new EnergyEvidence(reference);
+    for (var ev : pool) {
+      Track t = ev.candidate.track();
+      var measured = features.get(t.id());
+      if (measured != null) {
+        evidence.observe(t, measured, getCachedGenresForArtist(t.artist(), genres),
+            ev.candidate.fromSeed(current));
+      }
+    }
+    for (var entry : history.prior()) {
+      Track t = entry.track();
+      evidence.observeCompletion(t, features.get(t.id()), entry.genres());
+    }
+    return evidence;
+  }
+
   private record CandidateEvaluation(
       RecommendationCandidate candidate,
       double genreCosine,
@@ -1616,7 +1703,8 @@ public final class RecommendationEngine {
       double familiarity,
       double quality,
       double novelty,
-      double monopolyMultiplier) {}
+      double monopolyMultiplier,
+      double stationMatch, boolean artistBridge) {}
 
   Track scoreAndPickBestV2(
       List<RecommendationCandidate> candidates, Track seed, PlayerTasteProfile profile) {
@@ -1663,8 +1751,37 @@ public final class RecommendationEngine {
       SessionContext sessionContext,
       MinecraftContextSampler.ContextSnapshot contextSnapshot,
       Random random) {
-    if (candidates == null || candidates.isEmpty()) {
-      return Collections.emptyList();
+    if (candidates == null) return List.of();
+    Set<String> recentRadioIds = new HashSet<>();
+    Set<String> priorRadioArtists = new HashSet<>();
+    SessionContext.Station station = null;
+    if (sessionContext != null && seed != null) {
+      List<RecommendationCandidate> currentRadio = candidates.stream()
+          .filter(c -> c != null && c.track() != null && c.fromSeed(seed)).toList();
+      station = sessionContext.stationFor(seed, currentRadio);
+      List<RecommendationCandidate> previous = sessionContext.relatedRadio(seed, currentRadio);
+      // Prefer fresh provider metadata and don't spend the pool limit twice on one ID.
+      if (station != null || !previous.isEmpty()) {
+        candidates = new ArrayList<>(candidates);
+        Set<String> seen = new HashSet<>();
+        for (var c : candidates) {
+          if (c != null && c.track() != null) seen.add(c.track().id());
+        }
+        if (station != null) {
+          for (var c : station.radio()) {
+            if (seen.add(c.track().id())) candidates.add(c);
+          }
+          for (var c : station.discoveries()) {
+            if (seen.add(c.track().id())) candidates.add(c);
+          }
+        }
+        for (var c : previous) {
+          recentRadioIds.add(c.track().id());
+          String artist = ArtistNames.normalize(c.track().artist());
+          if (!artist.isEmpty() && !artist.equals("unknown")) priorRadioArtists.add(artist);
+          if (seen.add(c.track().id())) candidates.add(c);
+        }
+      }
     }
     candidates = capCandidatePool(candidates);
     if (candidates.isEmpty()) {
@@ -1685,6 +1802,16 @@ public final class RecommendationEngine {
       genreResolver.warmCandidateGenres(artists);
     }
     Map<String, List<String>> candidateGenreCache = new HashMap<>();
+    StationEvidence evidence = stationEvidence(station, candidateGenreCache);
+    boolean coldStart = profile == null || profile.isColdStart();
+    Map<String, Double> seedGenres = new HashMap<>();
+    if (seed != null && seed.artist() != null) {
+      for (String genre : PlayerTasteProfile.cleanGenreList(
+          getCachedGenresForArtist(seed.artist(), candidateGenreCache))) {
+        seedGenres.put(genre, 1.0);
+      }
+      if (genreResolver != null) genreResolver.warmCandidateGenres(List.of(seed.artist()));
+    }
 
     RelaxationBase relaxBase = readRelaxationBase(cfg);
     double cacheBonusValue = configDouble(cfg, "recommendations.cache-bonus", 0.02);
@@ -1726,8 +1853,14 @@ public final class RecommendationEngine {
       }
     }
 
-    int sessionTracks = profile != null ? profile.getFatigueHistory().size() : 0;
-    boolean allowExplore = sessionTracks >= 3;
+    long sessionTracks = sessionContext != null ? sessionContext.completedTrackCount()
+        : profile == null ? 0 : profile.getCompletedTracks().size();
+    boolean allowExplore = sessionTracks >= 3 && !coldStart;
+    // A few incidental plays should not pull a new session into library-only mode.
+    if (coldStart && seed != null) {
+      wFam = 0.0;
+      wSim = 1.0;
+    }
     RecommendationMode requestedMode = sampleMode(wFam, wSim, wExp, allowExplore, rng);
     RecommendationMode effectiveMode = requestedMode;
 
@@ -1742,13 +1875,10 @@ public final class RecommendationEngine {
       }
     }
 
-    if (profile != null && profile.getFatigueHistory() != null) {
-      for (PlayerTasteProfile.FatigueEntry fe : profile.getFatigueHistory()) {
-        if (fe != null) {
-          if (fe.trackId() != null) completedKeys.add(fe.trackId());
-          String k = RecordingIdentity.compositionTitleKey(fe.title(), fe.artist());
-          if (!k.isEmpty()) completedKeys.add(k);
-        }
+    if (profile != null) {
+      addTrackKeys(profile.getCompletedTracks(), completedKeys);
+      for (PlayerTasteProfile member : profile.getSourceProfiles()) {
+        addTrackKeys(member.getCompletedTracks(), completedKeys);
       }
     }
 
@@ -1777,6 +1907,7 @@ public final class RecommendationEngine {
           continue;
         }
 
+        if (station != null && PlayerTasteProfile.isSameSongOrRemix(t, station.seed())) continue;
         // Artist affinity
         double artistAffinity = profile != null ? profile.getArtistAffinity(t.artist()) : 0.2;
 
@@ -1787,22 +1918,53 @@ public final class RecommendationEngine {
             (profile != null && hasGenre)
                 ? profile.calculateGenreCosineSimilarity(candidateGenres)
                 : -1.0;
+        double personalMatch = genreCosine;
+        double seedMatch = PlayerTasteProfile.genreCosineSimilarity(candidateGenres, seedGenres, false);
+        // A seed describes this listening session. It does not prove familiarity.
+        if (seedMatch >= 0.0) {
+          double weight = coldStart ? 0.85 : 0.55;
+          genreCosine = personalMatch < 0.0 ? seedMatch
+              : seedMatch * weight + personalMatch * (1.0 - weight);
+        }
+        // Even eight autoplay completions must not erase the listener's original style.
+        double stationGenre = evidence == null ? -1.0
+            : PlayerTasteProfile.genreCosineSimilarity(candidateGenres, evidence.genres(), false);
+        if (stationGenre >= 0.0) {
+          genreCosine = genreCosine < 0.0 ? stationGenre : 0.45 * stationGenre + 0.55 * genreCosine;
+        }
         if (genreCosine < 0.0) hasGenre = false;
 
         // Continuity
         double continuity;
+        boolean artistBridge = false;
+        double stationMatch = evidence == null ? -1.0 : evidence.match(t, stationGenre);
         int candidateYear = extractReleaseYear(t.title());
         if (sessionContext != null) {
-          boolean fromRadio = (c.source() == RecommendationCandidate.Source.YOUTUBE_RADIO);
+          boolean fromRadio = c.fromSeed(seed);
+          // A new artist on two consecutive related lists has independent support even
+          // without tags. Don't override a known genre mismatch.
+          if (stationMatch < 0.0 && fromRadio && recentRadioIds.contains(t.id())) {
+            stationMatch = 0.6;
+          } else if (stationMatch < 0 && fromRadio && seedMatch != 0 && artistAffinity < 0.2
+              && !priorRadioArtists.isEmpty()
+              && priorRadioArtists.contains(ArtistNames.normalize(t.artist()))
+              && !ArtistNames.sameArtist(seed.artist(), t.artist())
+              && (profile == null || profile.getRecentArtistCount(t.artist()) == 0)) {
+            // Artist overlap alone is a tie breaker. Require independent style evidence
+            // before it can qualify an otherwise unsupported artist for Explore.
+            double sessionMatch = sessionContext.cosineSimilarity(candidateGenres);
+            artistBridge = seedMatch > 0 || sessionMatch != 0;
+            if (seedMatch >= 0.4 || sessionMatch >= 0.5) stationMatch = 0.55;
+          }
           continuity =
               sessionContext.calculateContinuity(
-                  t, candidateGenres, candidateYear, seed, profile, fromRadio);
+                  t, candidateGenres, candidateYear, seed, profile, fromRadio, stationMatch);
         } else {
           continuity = 0.40;
           if (seed != null) {
             if (ArtistNames.sameArtist(seed.artist(), t.artist())) {
               continuity = 0.85;
-            } else if (c.source() == RecommendationCandidate.Source.YOUTUBE_RADIO) {
+            } else if (c.fromSeed(seed)) {
               continuity = 0.75;
             } else if (c.source() == RecommendationCandidate.Source.SERVER_COLLABORATIVE) {
               continuity = 0.70;
@@ -1811,7 +1973,7 @@ public final class RecommendationEngine {
         }
 
         // Familiarity
-        String compKey = RecordingIdentity.compositionTitleKey(t.title(), t.artist());
+        String compKey = RecordingIdentity.compositionKey(t.title(), t.artist());
         boolean isLiked = matchesKeySet(t.id(), compKey, likedKeys);
         boolean isSpotify = matchesKeySet(t.id(), compKey, spotifyKeys);
         boolean isCompleted = matchesKeySet(t.id(), compKey, completedKeys);
@@ -1819,7 +1981,7 @@ public final class RecommendationEngine {
             calculateFamiliarity(
                 c,
                 artistAffinity,
-                genreCosine,
+                personalMatch,
                 isLiked,
                 isCompleted,
                 isSpotify,
@@ -1853,7 +2015,7 @@ public final class RecommendationEngine {
                 familiarity,
                 quality,
                 novelty,
-                monopolyMultiplier));
+                monopolyMultiplier, stationMatch, artistBridge));
       }
 
       chosenEligible = levelEligible;
@@ -1917,6 +2079,46 @@ public final class RecommendationEngine {
       activePool = !similarPool.isEmpty() ? similarPool : chosenEligible;
     }
 
+    // Allow a detour, but don't build an unlimited chain from one weak link.
+    // Returning can mean an unseen track by a related artist or a new genre match.
+    if (evidence != null && !evidence.primaryTracks().contains(seed.id())
+        && effectiveMode != RecommendationMode.FAMILIAR) {
+      List<CandidateEvaluation> connected = activePool.stream()
+          .filter(ev -> ev.stationMatch >= 0.70 && ev.quality >= 0.8)
+          .toList();
+      if (connected.stream()
+          .map(ev -> ArtistNames.normalize(ev.candidate.track().artist()))
+          .filter(artist -> !artist.isEmpty() && !artist.equals("unknown"))
+          .distinct().limit(2).count() >= 2) {
+        activePool = connected;
+      }
+    }
+
+    // Suppress mismatched alternate versions only with enough credible studio options.
+    // If a listener chooses a live/acoustic/remix seed, matching versions stay eligible.
+    if (seed != null && !CandidateFilter.isVersionOrLive(seed.title())
+        && activePool.stream().filter(ev -> ev.quality >= 0.8 && (ev.candidate.fromSeed(seed)
+            || (ev.hasGenre && ev.genreCosine >= 0.4))).limit(3).count() >= 3) {
+      activePool = activePool.stream()
+          .filter(ev -> !CandidateFilter.isVersionOrLive(ev.candidate.track().title())).toList();
+    }
+
+    // Prefer a change of artist when the same radio has credible alternatives.
+    // Keep same-artist picks available for sparse pools and low-confidence matches.
+    if (seed != null && effectiveMode == RecommendationMode.SIMILAR) {
+      long alternatives = activePool.stream().filter(ev ->
+          (ev.candidate.fromSeed(seed) || ev.stationMatch >= 0.7
+              || recentRadioIds.contains(ev.candidate.track().id()))
+              && ev.quality >= 0.8
+              && (!ev.hasGenre || seedGenres.isEmpty() || ev.genreCosine > 0.0)
+              && !ArtistNames.sameArtist(ev.candidate.track().artist(), seed.artist())).count();
+      if (alternatives >= 2) {
+        activePool = activePool.stream()
+            .filter(ev -> !ArtistNames.sameArtist(ev.candidate.track().artist(), seed.artist()))
+            .toList();
+      }
+    }
+
     // Aggregate configured probability mass of all requested modes that route to effectiveMode
     double effectiveModeProbability = 0.0;
     for (Map.Entry<String, String> entry : fallbacks.entrySet()) {
@@ -1952,15 +2154,36 @@ public final class RecommendationEngine {
 
     boolean contextEnabled = configBoolean(cfg, "recommendations.context.enabled", false);
     double contextWeight =
-        Math.min(0.10, configDouble(cfg, "recommendations.context.weight", 0.08));
+        Math.clamp(configDouble(cfg, "recommendations.context.weight", 0.08), 0.0, 0.10);
+    double coldRadioWeight = Math.max(0.0, Math.min(0.20,
+        configDouble(cfg, "recommendations.cold-start-radio-weight", 0.12)));
     double transitionWeight = Math.max(0.0, Math.min(0.15,
         configDouble(cfg, "recommendations.energy-transition-weight", 0.08)));
 
+    double tempoWeight = Math.clamp(
+        configDouble(cfg, "recommendations.tempo-transition-weight", 0.10), 0.0, 0.15);
+    double moodWeight = Math.clamp(
+        configDouble(cfg, "recommendations.mood-transition-weight", 0.06), 0.0, 0.15);
+    Mood seedMood = moodWeight > 0 && seed != null ? Mood.from(seed.title(), seedGenres.keySet()) : null;
+    boolean transitions = transitionWeight > 0.0 || tempoWeight > 0.0 || moodWeight > 0.0;
+    boolean inferEnergy = transitionWeight > 0
+        && configBoolean(cfg, "recommendations.estimate-unmeasured-energy", true);
+    var history = transitions && seed != null && sessionContext != null
+        ? sessionContext.transitionHistory(seed)
+        : new SessionContext.TransitionHistory(transitions ? seed : null, List.of());
+    List<String> window = history.ids(false);
+    // The original song eventually leaves both rolling windows. Fetch it in the same batch
+    // once it no longer contributes to the three-track transition comparison.
+    double stationWeight = station != null && history.prior().size() >= 3 && transitionWeight > 0
+        ? Math.clamp(configDouble(cfg, "recommendations.station-energy-weight", 0.12), 0, 0.15)
+        : 0;
+    String originId = stationWeight > 0 ? station.seed().id() : null;
     Map<String, TrackCache.TrackFeatures> batchFeatures = Collections.emptyMap();
-    if ((contextEnabled || transitionWeight > 0.0)
+    if ((contextEnabled || transitions)
         && plugin != null && plugin.cache() != null && !activePool.isEmpty()) {
       List<String> ids = new ArrayList<>(activePool.size());
-      if (seed != null && seed.id() != null) ids.add(seed.id());
+      ids.addAll(inferEnergy ? history.ids(true) : window);
+      if (originId != null && !ids.contains(originId)) ids.add(originId);
       for (CandidateEvaluation ev : activePool) {
         if (ev.candidate.track() != null && ev.candidate.track().id() != null) {
           ids.add(ev.candidate.track().id());
@@ -1973,12 +2196,48 @@ public final class RecommendationEngine {
         }
       }
     }
-    TrackCache.TrackFeatures seedFeatures =
-        seed == null || seed.id() == null ? null : batchFeatures.get(seed.id());
-    Double seedEnergy = seedFeatures == null ? null : seedFeatures.energy();
-
+    var currentFeatures = window.isEmpty() ? null : batchFeatures.get(window.getFirst());
+    var originFeatures = originId == null ? null : batchFeatures.get(originId);
+    boolean measuredSeed = transitionWeight > 0 && AudioTransition.hasEnergy(currentFeatures);
+    boolean measuredPool = measuredSeed;
+    if (measuredSeed) {
+      for (var ev : activePool) {
+        if (!AudioTransition.hasEnergy(batchFeatures.get(ev.candidate.track().id()))) {
+          measuredPool = false;
+          break;
+        }
+      }
+    }
+    EnergyEvidence energyEvidence = inferEnergy && measuredSeed && !measuredPool
+        ? energyEvidence(history, activePool, batchFeatures, candidateGenreCache) : null;
+    // When we can compare several songs directly, don't keep favoring the first
+    // provider result. Scale the whole pool together, including unmeasured discoveries.
+    boolean adaptiveVariety = configBoolean(cfg, "recommendations.adaptive-variety", true);
+    // Widen the shortlist when the extra audio evidence can otherwise concentrate picks.
+    // A configured numerical limit always wins.
+    boolean widen = adaptiveVariety && measuredPool && effectiveMode != RecommendationMode.FAMILIAR;
+    int topK = Math.clamp(configInt(cfg, "recommendations.softmax-top-k", widen ? 15 : 12), 1, 15);
+    // A small, fully measured first draw already has a direct level comparison.
+    // Avoid counting the same gap twice when there are no other options to shortlist.
+    boolean protectJump = !measuredPool || !history.prior().isEmpty() || activePool.size() > topK;
+    if (adaptiveVariety && activePool.size() >= 4) {
+      if (effectiveMode == RecommendationMode.EXPLORE) cacheBonusValue = 0;
+      if (effectiveMode == RecommendationMode.SIMILAR) cacheBonusValue *= 0.5;
+      if (coldStart && !window.isEmpty()) {
+        var current = batchFeatures.get(window.getFirst());
+        int comparable = 0;
+        for (var ev : activePool) {
+          var candidate = batchFeatures.get(ev.candidate.track().id());
+          if (AudioTransition.comparable(current, candidate, transitionWeight, tempoWeight, moodWeight)) {
+            comparable++;
+          }
+        }
+        coldRadioWeight *= 1 - 0.55 * comparable / activePool.size();
+      }
+    }
     int currentYear = Year.now().getValue();
     List<RecommendationCandidate> scored = new ArrayList<>();
+    Map<String, Double> stationAdjustments = new HashMap<>();
     Map<String, Map<String, Object>> candidateFeaturesMap = new HashMap<>();
     Map<String, Double> candidateLearnedScoresMap = new HashMap<>();
     Map<String, Double> candidateHeuristicScoresMap = new HashMap<>();
@@ -2039,32 +2298,76 @@ public final class RecommendationEngine {
           }
         }
 
-        // Minecraft context energy bias (Phase 6)
-
-        Double candidateEnergy = null;
-        Double measuredCandidateEnergy = null;
-        if (contextEnabled || transitionWeight > 0.0) {
-          TrackCache.TrackFeatures tf = batchFeatures.get(ev.candidate.track().id());
-          if (tf == null && plugin != null && plugin.cache() != null && batchFeatures.isEmpty()) {
-            tf = plugin.cache().getTrackFeatures(ev.candidate.track().id());
-          }
-          if (tf != null && tf.energy() != null) {
-            candidateEnergy = tf.energy();
-            measuredCandidateEnergy = tf.energy();
-          } else if (contextEnabled) {
-            List<String> cGenres =
-                getCachedGenresForArtist(ev.candidate.track().artist(), candidateGenreCache);
-            if (!cGenres.isEmpty()) {
-              candidateEnergy = estimateEnergyFromGenre(cGenres);
-            }
-          }
+        if (coldStart && ev.candidate.fromSeed(seed) && ev.candidate.radioPosition() >= 0) {
+          int rank = ev.candidate.radioPosition() + 1;
+          // With actual genre evidence the provider order is only a tie breaker.
+          double confidence = ev.hasGenre && !seedGenres.isEmpty() ? 0.25 : 1.0;
+          finalScore += coldRadioWeight * confidence / rank;
+          feat.put("seedRadioPosition", rank);
         }
 
-        // Only compare measured energies: unknown values must not be treated as silence.
-        Double energyMatch = energyTransitionMatch(seedEnergy, measuredCandidateEnergy);
-        if (energyMatch != null && transitionWeight > 0.0) {
-          finalScore = Math.max(0.0, Math.min(1.0,
-              finalScore + (energyMatch - 0.5) * transitionWeight));
+        if (recentRadioIds.contains(ev.candidate.track().id())) {
+          // Favor agreement between consecutive stations. A prior-only result is a
+          // softer bridge when the current list is dominated by one artist.
+          boolean overlap = ev.candidate.fromSeed(seed);
+          double agreement = overlap ? 0.12 : 0.055;
+          finalScore += evidence == null ? agreement : agreement * 0.5;
+          feat.put("recentRadio", overlap ? "both" : "previous");
+        }
+
+        if (ev.stationMatch >= 0.0) {
+          // Keep a soft preference for the original style. Recent artist penalties still apply.
+          finalScore += 0.12 * ev.stationMatch * ev.monopolyMultiplier;
+          feat.put("stationMatch", ev.stationMatch);
+        } else if (ev.artistBridge) {
+          finalScore += 0.04 * ev.quality;
+        }
+        if (ev.artistBridge) {
+          feat.put("relatedRadioArtist", true);
+          feat.put("artistBridgeConfirmed", ev.stationMatch >= 0);
+        }
+
+        var tf = batchFeatures.get(ev.candidate.track().id());
+        var transition = AudioTransition.compare(window, batchFeatures, tf);
+        Double moodMatch = null;
+        if (seedMood != null) {
+          Track track = ev.candidate.track();
+          Mood mood = Mood.from(track.title(), getCachedGenresForArtist(track.artist(), candidateGenreCache));
+          moodMatch = seedMood.match(mood, transition.activityMatch());
+        }
+        double adjustment = transition.adjustment(transitionWeight, tempoWeight, moodWeight, moodMatch);
+        if (energyEvidence != null && !AudioTransition.hasEnergy(tf)) {
+          Track t = ev.candidate.track();
+          var estimate = energyEvidence.estimate(t,
+              getCachedGenresForArtist(t.artist(), candidateGenreCache), ev.candidate.fromSeed(seed), profile);
+          if (estimate != null) {
+            adjustment += estimate.adjustment(transitionWeight);
+            feat.put("energyEstimateSource", estimate.source());
+            feat.put("estimatedEnergyMatch", estimate.match());
+            feat.put("energyEstimateConfidence", estimate.confidence());
+            feat.put("estimatedJumpRisk", estimate.jumpRisk());
+          }
+        }
+        double penalty = protectJump
+            ? AudioTransition.jumpPenalty(currentFeatures, tf, transitionWeight) : 0;
+        if (AudioTransition.hasEnergy(originFeatures) && measuredSeed && AudioTransition.hasEnergy(tf)) {
+          double delta = AudioTransition.stationAdjustment(originFeatures, currentFeatures, tf, stationWeight);
+          if (effectiveMode == RecommendationMode.EXPLORE) delta *= 0.65;
+          stationAdjustments.put(ev.candidate.track().id(), delta);
+          feat.put("stationEnergyAdjustment", delta);
+        }
+        adjustment = Math.clamp(adjustment - penalty, -0.15, 0.09);
+        feat.put("energyJumpPenalty", penalty);
+        // Let exploration take a slightly wider step without making tempo a hard filter.
+        if (effectiveMode == RecommendationMode.EXPLORE) adjustment *= 0.65;
+        finalScore = Math.max(0.0, finalScore + adjustment);
+
+        Double candidateEnergy = tf == null ? null : tf.energy();
+        if (candidateEnergy != null && (!Double.isFinite(candidateEnergy)
+            || candidateEnergy < 0 || candidateEnergy > 1)) candidateEnergy = null;
+        if (contextEnabled && candidateEnergy == null) {
+          candidateEnergy = estimateEnergyFromGenre(
+              getCachedGenresForArtist(ev.candidate.track().artist(), candidateGenreCache));
         }
 
         Double contextMatch = null;
@@ -2076,7 +2379,11 @@ public final class RecommendationEngine {
 
         feat.put("contextMatch", contextMatch);
         feat.put("candidateEnergy", candidateEnergy);
-        feat.put("energyTransitionMatch", energyMatch);
+        feat.put("energyTransitionMatch", transition.energyMatch());
+        feat.put("tempoTransitionMatch", transition.tempoMatch());
+        feat.put("activityMatch", transition.activityMatch());
+        feat.put("moodMatch", moodMatch);
+        feat.put("audioTransitionAdjustment", adjustment);
         feat.put("targetEnergy", contextSnapshot != null ? contextSnapshot.targetEnergy() : null);
 
         candidateLearnedScoresMap.put(ev.candidate.track().id(), learnedScore);
@@ -2112,8 +2419,11 @@ public final class RecommendationEngine {
 
     // MMR Diversity and Softmax Selection (Task 2.8)
     Collections.sort(scored);
+    List<RecommendationCandidate> shortlist = evidence == null ? scored
+        : reserveDiscoverySlots(scored, evidence.tracks(), topK);
     MmrSelection mmrSel =
-        selectViaMmrAndSoftmax(scored, scored, profile, candidateGenreCache, cfg, rng);
+        selectViaMmrAndSoftmax(shortlist, profile, candidateGenreCache, cfg, topK,
+            adaptiveVariety && effectiveMode != RecommendationMode.FAMILIAR, stationAdjustments, rng);
     List<CandidateSelector.MmrCandidate> mmrList = mmrSel.mmrList();
     RecommendationCandidate chosen = mmrSel.chosen();
     if (chosen == null) {
@@ -2215,7 +2525,7 @@ public final class RecommendationEngine {
               impressionId,
               System.currentTimeMillis(),
               profile != null ? profile.getPlayerUuid() : null,
-              null,
+              profile != null && !profile.getSourceProfiles().isEmpty() ? profile.getPlayerUuid() : null,
               seed != null ? seed.id() : null,
               "v2",
               modelVersion,
@@ -2241,7 +2551,7 @@ public final class RecommendationEngine {
     for (Track t : tracks) {
       if (t != null) {
         if (t.id() != null) keys.add(t.id());
-        String k = RecordingIdentity.compositionTitleKey(t.title(), t.artist());
+        String k = RecordingIdentity.compositionKey(t.title(), t.artist());
         if (!k.isEmpty()) keys.add(k);
       }
     }
@@ -2277,22 +2587,51 @@ public final class RecommendationEngine {
         featsJson);
   }
 
+  /** Keep the original list from filling every sampling slot when fresh results are competitive.
+   * No forced selections, and no lost slots on a sparse station. Input is sorted by score. */
+  static List<RecommendationCandidate> reserveDiscoverySlots(
+      List<RecommendationCandidate> scored, Set<String> stationIds, int topK) {
+    if (topK < 3 || scored.size() <= topK || stationIds.isEmpty()) return scored;
+    int reserved = topK / 3;
+    double floor = scored.get(topK - reserved - 1).score() - 0.18;
+    int alternatives = 0;
+    for (var c : scored) {
+      if (c.score() < floor || alternatives == reserved) break;
+      if (!stationIds.contains(c.track().id())) alternatives++;
+    }
+    if (alternatives == 0) return scored;
+    List<RecommendationCandidate> result = new ArrayList<>();
+    int remaining = topK - alternatives;
+    for (var c : scored) {
+      if (stationIds.contains(c.track().id())) {
+        if (remaining == 0) continue;
+        remaining--;
+      }
+      result.add(c);
+    }
+    return result;
+  }
+
   private MmrSelection selectViaMmrAndSoftmax(
-      List<RecommendationCandidate> genreCandidates,
       List<RecommendationCandidate> mmrPool,
       PlayerTasteProfile profile,
       Map<String, List<String>> candidateGenreCache,
       FileConfiguration cfg,
+      int softmaxTopK,
+      boolean adaptiveVariety,
+      Map<String, Double> stationAdjustments,
       Random rng) {
-    List<Track> lastFive = extractLastFive(profile);
+    List<Track> recentTracks = recentArtistWindow(profile, mmrPool, adaptiveVariety);
     Map<String, List<String>> artistGenreMap =
-        buildArtistGenreMap(genreCandidates, lastFive, candidateGenreCache);
-    double lambda = configDouble(cfg, "recommendations.mmr-lambda", 0.70);
+        buildArtistGenreMap(mmrPool, recentTracks, candidateGenreCache);
+    double lambda = Math.clamp(configDouble(cfg, "recommendations.mmr-lambda", 0.70), 0.0, 1.0);
     double softmaxTemp =
         (cfg != null) ? configDouble(cfg, "recommendations.softmax-temperature", 0.08) : 0.0;
-    int softmaxTopK = Math.max(1, configInt(cfg, "recommendations.softmax-top-k", 8));
     List<CandidateSelector.MmrCandidate> mmrList =
-        CandidateSelector.greedyMmr(mmrPool, lastFive, artistGenreMap, lambda, softmaxTopK);
+        CandidateSelector.greedyMmr(mmrPool, recentTracks, artistGenreMap, lambda, softmaxTopK,
+            adaptiveVariety && softmaxTemp > 0);
+    if (adaptiveVariety) mmrList = CandidateSelector.spreadCloseScores(mmrList, softmaxTemp);
+    mmrList = CandidateSelector.balanceStationEnergy(mmrList, stationAdjustments, softmaxTemp);
     RecommendationCandidate chosen = CandidateSelector.softmaxSample(mmrList, softmaxTemp, rng);
     if (chosen == null && !mmrList.isEmpty()) {
       chosen = mmrList.get(0).candidate();

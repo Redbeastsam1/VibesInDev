@@ -348,7 +348,7 @@ public class ProfileConfigWiringTest {
               allowHydrationFinish.await(2, TimeUnit.SECONDS);
               return null;
             });
-    when(cache.getRecentFatigueHistory(playerUuid, 50, 45 * 60_000L))
+    when(cache.getRecentFatigueHistory(playerUuid, 50, Long.MAX_VALUE))
         .thenReturn(Collections.emptyList());
     when(cache.getTopArtistsForPlayer(playerUuid, 50)).thenReturn(Map.of("daft punk", 12));
 
@@ -495,6 +495,86 @@ public class ProfileConfigWiringTest {
     manager.recordLike(playerUuid, t2);
     Thread.sleep(50L);
     assertEquals(1, calls.get());
+    manager.shutdown();
+  }
+
+  @Test
+  void rapidQuitPreservesLoadedTasteAndAppliesFeedbackOnce() throws Exception {
+    UUID id = UUID.randomUUID();
+    var plugin = mock(VibesInDevPlugin.class);
+    var cache = mock(TrackCache.class);
+    when(plugin.cache()).thenReturn(cache);
+    when(plugin.getConfig()).thenReturn(new YamlConfiguration());
+    var ready = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(cache.loadTasteProfile(id)).thenAnswer(inv -> {
+      ready.countDown();
+      assertTrue(release.await(5, TimeUnit.SECONDS));
+      return new TrackCache.TasteProfileSnapshot(Map.of("artist", 0.8), Map.of(), Map.of(),
+          Map.of(), 0L, Map.of(), Map.of(), Map.of("artist", System.currentTimeMillis()), 0.2);
+    });
+    var manager = new RecommendationManager(plugin);
+    var profile = manager.getOrCreateProfile(id);
+    assertTrue(ready.await(3, TimeUnit.SECONDS));
+    manager.recordLike(id, makeTrack("t", "Title", "Artist"));
+    manager.onPlayerQuit(id);
+    verify(cache, never()).saveTasteProfile(any(), anyString(), anyString(), anyString(),
+        anyString(), anyLong(), anyString(), anyString(), anyDouble());
+    release.countDown();
+    manager.shutdown();
+    assertEquals(0.85, profile.getArtistAffinity("artist"), 0.001);
+    verify(cache, atLeastOnce()).saveTasteProfile(eq(id), contains("artist"), anyString(),
+        anyString(), anyString(), anyLong(), anyString(), anyString(), anyDouble());
+  }
+
+  @Test
+  void failedLoadNeverSavesEmptyProfile() {
+    UUID id = UUID.randomUUID();
+    var plugin = mock(VibesInDevPlugin.class);
+    var cache = mock(TrackCache.class);
+    when(plugin.cache()).thenReturn(cache);
+    when(plugin.getConfig()).thenReturn(new YamlConfiguration());
+    when(cache.loadTasteProfile(id)).thenThrow(new IllegalStateException("read failed"));
+    var manager = new RecommendationManager(plugin);
+    assertThrows(java.util.concurrent.CompletionException.class, () -> manager.loadProfileAsync(id).join());
+    manager.onPlayerQuit(id);
+    manager.shutdown();
+    verify(cache, never()).saveTasteProfile(any(), anyString(), anyString(), anyString(),
+        anyString(), anyLong(), anyString(), anyString(), anyDouble());
+  }
+
+  @Test
+  void predictionDoesNotStealActiveOutcomeAndPartyCountsOnlyOnce() {
+    var plugin = mock(VibesInDevPlugin.class);
+    var cache = mock(TrackCache.class);
+    var engine = mock(RecommendationEngine.class);
+    when(plugin.cache()).thenReturn(cache);
+    when(plugin.getConfig()).thenReturn(new YamlConfiguration());
+    UUID id = UUID.randomUUID();
+    Track playing = makeTrack("one", "First", "First Artist");
+    Track next = makeTrack("two", "Second", "Second Artist");
+    var first = new RankedPick(playing, RecommendationMode.SIMILAR,
+        RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", 0.8, "first");
+    var second = new RankedPick(next, RecommendationMode.SIMILAR,
+        RecommendationCandidate.Source.YOUTUBE_RADIO, "Radio", 0.8, "second");
+    when(engine.recommendNextRanked(eq(playing), any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(List.of(second)));
+    var manager = new RecommendationManager(plugin, engine);
+    manager.recordStart(id, playing);
+    manager.activatePick(id, first);
+    manager.getOrPredictNextRanked(id, playing).join();
+    assertEquals(first, manager.getLastAutoplayPick(id));
+    manager.recordOutcome(id, next, 1000, 100000, RecommendationManager.Outcome.MANUAL_STOP);
+    manager.recordOutcome(id, playing, 100000, 100000, RecommendationManager.Outcome.COMPLETED);
+    manager.recordOutcome(id, playing, 1000, 100000, RecommendationManager.Outcome.SKIPPED_EARLY);
+    verify(cache).updateRecImpressionOutcome("first", 1.0, "COMPLETED");
+    verify(cache, never()).updateRecImpressionOutcome(eq("second"), anyDouble(), anyString());
+    UUID party = UUID.randomUUID();
+    Set<UUID> members = Set.of(id, UUID.randomUUID(), UUID.randomUUID());
+    manager.recordPartyStart(party, members, second);
+    manager.recordPartyOutcome(party, members, next, 180000, 180000, RecommendationManager.Outcome.COMPLETED);
+    verify(cache).updateRecImpressionOutcome("second", 1.0, "COMPLETED");
+    assertEquals(1, manager.getOrCreateSessionContext(party).completedTrackCount());
     manager.shutdown();
   }
 }

@@ -12,14 +12,14 @@ public final class CandidateFilter {
       Pattern.compile(
           "(?i)(?U)\\b(\\d+\\s*(hours?|hrs?)|1\\s*hour|full"
               + " album|compilation|playlist|mix\\b|reaction|tutorial|lesson|how"
-              + " to|karaoke|loop|nonstop|jukebox|top \\d+)\\b");
+              + " to (?:play|make|sing|learn|produce)|karaoke|loop|nonstop|jukebox|top \\d+)\\b");
 
   private static final Pattern VERSION_OR_LIVE =
       Pattern.compile(
-          "(?i)(?U)\\b(live|concert|session|acoustic|cover|remix|sped up|slowed|nightcore|8d)\\b");
+          "(?i)(?U)\\b(live(?=\\s*(?:$|[)\\]]|at\\b|from\\b|in\\b|on\\b|concert\\b|version\\b|\\d{4}))|concert|session|acoustic|cover|remix|sped up|slowed|nightcore|8d|instrumental|stripped)\\b");
 
   private static final List<Pattern> VERSION_GROUPS =
-      List.of("live|concert|session", "acoustic", "cover", "remix",
+      List.of("live(?=\\s*(?:$|[)\\]]|at\\b|from\\b|in\\b|on\\b|concert\\b|version\\b|\\d{4}))|concert|session", "acoustic|stripped", "cover", "remix", "instrumental",
               "sped up|nightcore", "slowed", "8d").stream()
           .map(group -> Pattern.compile("(?i)(?U)\\b(?:" + group + ")\\b"))
           .toList();

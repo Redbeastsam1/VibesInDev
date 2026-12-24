@@ -18,9 +18,7 @@ import java.util.concurrent.Executors;
 
 public final class YtDlpManager {
   private static final String PRINT_FORMAT =
-      "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s\t%(webpage_url)s";
-  private static final String PLAYLIST_PRINT_FORMAT =
-      "%(id)s\t%(title)s\t%(duration)s\t%(webpage_url)s";
+      "%(id)s\t%(title)s\t%(artist,uploader)s\t%(duration)s\t%(webpage_url)s";
   private static final String[][] PENALTIES = {
     {"translation", "700"},
     {"translated", "700"},
@@ -147,14 +145,14 @@ public final class YtDlpManager {
         () -> {
           ProcessRunner.Result result =
               executeYtDlp(
-                  baseArgs("--flat-playlist", "--print", PLAYLIST_PRINT_FORMAT, "--", input),
+                  baseArgs("--flat-playlist", "--print", PRINT_FORMAT, "--", input),
                   "yt-dlp playlist resolve failed",
                   true);
 
           List<Track> tracks = new ArrayList<>();
           for (String line : result.stdout().split("\\R")) {
             if (line.isBlank()) continue;
-            Track track = parseTrack(line, 4, false, null);
+            Track track = parseTrack(line, 5, true, null);
             if (track == null) continue;
             checkDuration(track.durationSeconds());
             tracks.add(track);
@@ -172,7 +170,7 @@ public final class YtDlpManager {
    * Resolves a YouTube Radio Mix playlist (RD{id}) to a list of candidate tracks.
    *
    * <p>Uses {@code --flat-playlist} so this is fast (~2 seconds) — it only fetches metadata, not
-   * audio. Returns tracks 2 through 8 (skips item 1 which is the seed itself).
+   * audio. Skip the seed and allow room for repeated artists and filtered versions.
    *
    * @param radioUrl full YouTube Radio Mix URL: {@code
    *     https://www.youtube.com/watch?v={id}&list=RD{id}}
@@ -181,6 +179,8 @@ public final class YtDlpManager {
    */
   public CompletableFuture<List<Track>> resolveRadioMix(
       String radioUrl, java.util.Set<String> recentIds) {
+    int count = Math.clamp(
+        plugin.getConfig().getInt("recommendations.candidate-pool.radio-limit", 20), 1, 40);
     return ProcessRunner.supplyCancellable(
         resolutionExecutor,
         () -> {
@@ -189,7 +189,7 @@ public final class YtDlpManager {
                   baseArgs(
                       "--flat-playlist",
                       "--playlist-items",
-                      "2-8",
+                      "2-" + (count + 1),
                       "--print",
                       PRINT_FORMAT,
                       "--",

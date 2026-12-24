@@ -2,6 +2,7 @@ package dev.redbeastsam.vibesindev.cache;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.recommendation.RecommendationManager.Outcome;
 import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -38,7 +39,16 @@ public final class TrackCache implements AutoCloseable {
       Map<String, Double> playGenreMass,
       Map<String, Double> spotifyGenreMass,
       Map<String, Long> affinityTimestamps,
-      Double exploreRatio) {}
+      Double exploreRatio,
+      Map<String, Map<String, Double>> lineageWeights) {
+    public TasteProfileSnapshot(Map<String, Double> affinities, Map<String, Double> genres,
+        Map<String, Long> dislikes, Map<String, Set<String>> lineage, long lastSync,
+        Map<String, Double> playGenreMass, Map<String, Double> spotifyGenreMass,
+        Map<String, Long> affinityTimestamps, Double exploreRatio) {
+      this(affinities, genres, dislikes, lineage, lastSync, playGenreMass, spotifyGenreMass,
+          affinityTimestamps, exploreRatio, Map.of());
+    }
+  }
 
   private static final String[] SCHEMA_DDL = {
     "PRAGMA journal_mode = WAL;",
@@ -78,6 +88,7 @@ public final class TrackCache implements AutoCloseable {
         + "dynamic_range REAL, "
         + "bpm REAL, "
         + "energy REAL, "
+        + "activity REAL, "
         + "computed_at INTEGER)",
     "CREATE TABLE IF NOT EXISTS rec_impressions ("
         + "impression_id TEXT PRIMARY KEY, "
@@ -137,6 +148,7 @@ public final class TrackCache implements AutoCloseable {
   };
 
   private static final String[] MIGRATION_ALTERS = {
+    "ALTER TABLE track_features ADD COLUMN activity REAL",
     "ALTER TABLE player_history ADD COLUMN liked INTEGER DEFAULT 0;",
     "ALTER TABLE player_history ADD COLUMN skipped INTEGER DEFAULT 0;",
     "ALTER TABLE player_taste_profiles ADD COLUMN genre_mass_json TEXT",
@@ -161,18 +173,27 @@ public final class TrackCache implements AutoCloseable {
   public TrackCache(VibesInDevPlugin plugin) {
     this.plugin = plugin;
 
-    root =
-        plugin
-            .getDataFolder()
-            .toPath()
-            .resolve(plugin.getConfig().getString("cache.directory", "cache"));
-
+    root = plugin.getDataFolder().toPath()
+        .resolve(plugin.getConfig().getString("cache.directory", "cache")).toAbsolutePath().normalize();
     audio = root.resolve("audio");
-    raw = root.resolve(plugin.getConfig().getString("cache.raw-directory", "raw"));
-
+    raw = root.resolve(plugin.getConfig().getString("cache.raw-directory", "raw")).normalize();
+    // Startup cleanup must never target the database, the audio cache or an external directory.
+    if (raw.equals(root) || !raw.startsWith(root) || raw.startsWith(audio)) {
+      throw new IllegalArgumentException("cache.raw-directory must be a separate cache subdirectory");
+    }
     try {
-      Files.createDirectories(audio);
-      Files.createDirectories(raw);
+      Files.createDirectories(root);
+      for (Path dir : List.of(audio, raw)) {
+        Path current = root;
+        for (Path part : root.relativize(dir)) {
+          current = current.resolve(part);
+          if (Files.isSymbolicLink(current)) {
+            throw new IllegalArgumentException("Cache subdirectory cannot be a symlink: " + current);
+          }
+        }
+        Files.createDirectories(dir);
+      }
+      if (Files.isSameFile(audio, raw)) throw new IllegalArgumentException("Overlapping cache directories");
     } catch (IOException e) {
       throw new RuntimeException("Could not create cache directories", e);
     }
@@ -205,6 +226,15 @@ public final class TrackCache implements AutoCloseable {
 
     try (Connection conn = getConnection()) {
       migratePlayerHistoryDropCascade(conn);
+      try (Statement stmt = conn.createStatement()) {
+        boolean hasOutcome = false;
+        try (ResultSet rs = stmt.executeQuery("PRAGMA table_info(player_history)")) {
+          while (rs.next()) hasOutcome |= "outcome".equalsIgnoreCase(rs.getString("name"));
+        }
+        if (!hasOutcome) stmt.execute("ALTER TABLE player_history ADD COLUMN outcome TEXT");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_history_track ON player_history(track_id)");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_impressions_ts ON rec_impressions(ts)");
+      }
     } catch (SQLException e) {
       plugin.getLogger().severe("Could not migrate TrackCache database: " + e.getMessage());
     }
@@ -353,7 +383,8 @@ public final class TrackCache implements AutoCloseable {
               continue;
             }
 
-            validIds.add(id);
+            if (id.isBlank() || id.trim().equals(".") || id.trim().equals("..")) continue;
+            if (id.equals(sanitizeFileId(id))) validIds.add(id);
           }
         }
       }
@@ -397,31 +428,7 @@ public final class TrackCache implements AutoCloseable {
           }
         }
 
-        // Purge corrupted tracks where title = artist from older Spotify regex bugs
-        try (Statement stmt = conn.createStatement();
-            ResultSet rs =
-                stmt.executeQuery(
-                    "SELECT id FROM tracks WHERE LOWER(TRIM(title)) = LOWER(TRIM(artist)) AND"
-                        + " (source LIKE '%spotify%' OR source LIKE 'spotify%')")) {
-          List<String> corruptIds = new ArrayList<>();
-          while (rs.next()) {
-            corruptIds.add(rs.getString("id"));
-          }
-          for (String cId : corruptIds) {
-            Files.deleteIfExists(audio(cId));
-            evictTrackMetadata(conn, cId);
-            cleaned++;
-          }
-          if (!corruptIds.isEmpty()) {
-            logInfo(
-                "Purged " + corruptIds.size() + " corrupted/stale Spotify cache entries.");
-          }
-        }
       }
-
-      // Clean up old .properties files if migrating
-      cleaned +=
-          deleteMatchingFiles(root, p -> p.getFileName().toString().endsWith(".properties"));
     } catch (IOException | SQLException e) {
       logWarning("Failed to validate audio cache: " + e.getMessage());
     }
@@ -683,6 +690,11 @@ public final class TrackCache implements AutoCloseable {
    * this just survives restarts.
    */
   public void persistHistory(java.util.UUID playerUuid, Track track) {
+    persistHistory(playerUuid, track, Outcome.COMPLETED);
+  }
+
+  public void persistHistory(java.util.UUID playerUuid, Track track,
+      Outcome outcome) {
     if (track == null || playerUuid == null) return;
 
     // Ensure the track exists in the tracks table first
@@ -696,7 +708,7 @@ public final class TrackCache implements AutoCloseable {
     } catch (java.io.IOException ignored) {
     }
 
-    int historyLimit = plugin.getConfig().getInt("playback.history-limit", 50);
+    int historyLimit = Math.max(0, plugin.getConfig().getInt("playback.history-limit", 50));
 
     try {
       pool.inTransaction(
@@ -704,11 +716,13 @@ public final class TrackCache implements AutoCloseable {
             // Insert the new row
             try (PreparedStatement ps =
                 conn.prepareStatement(
-                    "INSERT INTO player_history (player_uuid, track_id, played_at) VALUES (?, ?,"
-                        + " ?)")) {
+                    "INSERT INTO player_history (player_uuid, track_id, played_at, skipped, outcome)"
+                        + " VALUES (?, ?, ?, ?, ?)")) {
               ps.setString(1, playerUuid.toString());
               ps.setString(2, track.id());
               ps.setLong(3, System.currentTimeMillis());
+              ps.setInt(4, outcome == Outcome.SKIPPED_EARLY || outcome == Outcome.SKIPPED_LATE ? 1 : 0);
+              ps.setString(5, outcome.name());
               ps.executeUpdate();
             }
 
@@ -717,7 +731,7 @@ public final class TrackCache implements AutoCloseable {
                 conn.prepareStatement(
                     "DELETE FROM player_history WHERE player_uuid = ? AND row_id NOT IN ("
                         + "  SELECT row_id FROM player_history WHERE player_uuid = ?"
-                        + "  ORDER BY played_at DESC LIMIT ?"
+                        + "  ORDER BY played_at DESC, row_id DESC LIMIT ?"
                         + ")")) {
               ps.setString(1, playerUuid.toString());
               ps.setString(2, playerUuid.toString());
@@ -733,9 +747,10 @@ public final class TrackCache implements AutoCloseable {
   /** Records or updates whether a player liked a track in their listening history. */
   public void recordTrackLiked(UUID playerUuid, String trackId, boolean liked) {
     if (playerUuid == null || trackId == null) return;
-    String sql =
-        "UPDATE player_history SET liked = ? WHERE row_id = (  SELECT row_id FROM player_history"
-            + " WHERE player_uuid = ? AND track_id = ? ORDER BY played_at DESC LIMIT 1)";
+    String sql = liked
+        ? "UPDATE player_history SET liked = ? WHERE row_id = (SELECT row_id FROM player_history"
+            + " WHERE player_uuid = ? AND track_id = ? ORDER BY played_at DESC, row_id DESC LIMIT 1)"
+        : "UPDATE player_history SET liked = ? WHERE player_uuid = ? AND track_id = ?";
     try (Connection conn = getConnection();
         PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, liked ? 1 : 0);
@@ -746,8 +761,8 @@ public final class TrackCache implements AutoCloseable {
         // Not found in recent history - insert fresh record
         try (PreparedStatement insertPs =
             conn.prepareStatement(
-                "INSERT INTO player_history (player_uuid, track_id, played_at, liked, skipped)"
-                    + " VALUES (?, ?, ?, 1, 0)")) {
+                "INSERT INTO player_history (player_uuid, track_id, played_at, liked, skipped, outcome)"
+                    + " VALUES (?, ?, ?, 1, 0, 'LIKE_ONLY')")) {
           insertPs.setString(1, playerUuid.toString());
           insertPs.setString(2, trackId);
           insertPs.setLong(3, System.currentTimeMillis());
@@ -757,22 +772,6 @@ public final class TrackCache implements AutoCloseable {
     } catch (SQLException e) {
       logWarning("[VibesInDev] Could not record track like: " + e.getMessage());
     }
-  }
-
-  /** Records that a track was skipped early by a player. */
-  public void recordTrackSkipped(UUID playerUuid, String trackId) {
-    if (playerUuid == null || trackId == null) return;
-    String sql =
-        "UPDATE player_history SET skipped = 1 WHERE row_id = (  SELECT row_id FROM player_history"
-            + " WHERE player_uuid = ? AND track_id = ? ORDER BY played_at DESC LIMIT 1)";
-    pool.update(
-        sql,
-        ps -> {
-          ps.setString(1, playerUuid.toString());
-          ps.setString(2, trackId);
-        },
-        logger(),
-        "[VibesInDev] Could not record track skip");
   }
 
   /** Checks if a player has marked this track as liked. */
@@ -906,11 +905,20 @@ public final class TrackCache implements AutoCloseable {
   }
 
   public record TrackFeatures(
-      Double loudness, Double dynamicRange, Double bpm, Double energy, long computedAt) {}
+      Double loudness, Double dynamicRange, Double bpm, Double energy, Double activity, long computedAt) {
+    public TrackFeatures(Double loudness, Double dynamicRange, Double bpm, Double energy, long computedAt) {
+      this(loudness, dynamicRange, bpm, energy, null, computedAt);
+    }
+  }
 
   public void saveTrackFeatures(
       String trackId, Double loudness, Double dynamicRange, Double bpm, Double energy) {
-    recommendationDao.saveTrackFeatures(trackId, loudness, dynamicRange, bpm, energy);
+    saveTrackFeatures(trackId, loudness, dynamicRange, bpm, energy, null);
+  }
+
+  public void saveTrackFeatures(String trackId, Double loudness, Double dynamicRange,
+      Double bpm, Double energy, Double activity) {
+    recommendationDao.saveTrackFeatures(trackId, loudness, dynamicRange, bpm, energy, activity);
   }
 
   public TrackFeatures getTrackFeatures(String trackId) {

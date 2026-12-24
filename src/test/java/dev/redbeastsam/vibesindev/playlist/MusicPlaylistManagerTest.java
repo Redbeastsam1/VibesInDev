@@ -176,4 +176,28 @@ class MusicPlaylistManagerTest {
       }
     }
   }
+
+  @Test
+  void resavingOnlyRewardsNewDistinctSongsOnce(@TempDir Path dir) {
+    var plugin = mockPlugin(dir);
+    var recs = mock(dev.redbeastsam.vibesindev.recommendation.RecommendationManager.class);
+    when(plugin.recommendations()).thenReturn(recs);
+    UUID player = UUID.randomUUID();
+    Track first = new Track("a", "First", "A", 120, "url");
+    Track second = new Track("b", "Second", "B", 120, "url");
+    try (TrackCache cache = new TrackCache(plugin)) {
+      when(plugin.cache()).thenReturn(cache);
+      var manager = new MusicPlaylistManager(plugin);
+      try {
+        manager.savePlaylist(player, "Mix", List.of(first, first));
+        manager.savePlaylist(player, "Mix", List.of(first));
+        manager.savePlaylist(player, "Mix", List.of(first, second));
+        org.mockito.Mockito.verify(recs).recordPlaylistAdds(player, List.of(first));
+        org.mockito.Mockito.verify(recs).recordPlaylistAdds(player, List.of(second));
+        org.mockito.Mockito.verifyNoMoreInteractions(recs);
+      } finally {
+        manager.shutdown();
+      }
+    }
+  }
 }

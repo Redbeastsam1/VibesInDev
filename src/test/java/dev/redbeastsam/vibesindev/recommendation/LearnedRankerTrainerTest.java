@@ -195,4 +195,19 @@ public class LearnedRankerTrainerTest {
         score > 0.60,
         "IPS weighting (4 * 10.0 vs 10 * 1.0) should push prediction above 0.60, got " + score);
   }
+
+  @Test
+  void nonListeningOutcomesAndAmbiguousSkipsCannotTrainTheModel() {
+    var samples = new ArrayList<TrackCache.TrainingSample>();
+    for (String outcome : List.of("MANUAL_STOP", "DISCONNECTED", "AFK_OR_UNKNOWN",
+        "REPEATED", "REQUEUED", "UNKNOWN")) {
+      for (double completion : List.of(0.01, 0.99)) {
+        samples.add(new TrackCache.TrainingSample("{}", 0.5, completion, outcome));
+      }
+    }
+    samples.add(new TrackCache.TrainingSample("{}", 0.5, 0.65, "SKIPPED_LATE"));
+    var result = new LearnedRanker().trainFromSamples(samples, tempDir.resolve("weights.json").toFile());
+    assertEquals(0, result.sampleCount());
+    assertFalse(result.trained());
+  }
 }

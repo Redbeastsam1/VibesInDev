@@ -83,7 +83,8 @@ public class GenreResolver {
   private static boolean isExpired(GenreEntry entry, long now) {
     if (entry == null) return true;
     if (entry.genres().isEmpty()) {
-      return (now - entry.fetchedAt()) > NEGATIVE_CACHE_TTL_MS;
+      long ttl = "NEGATIVE_CACHE_ERROR".equals(entry.source()) ? 60_000L : NEGATIVE_CACHE_TTL_MS;
+      return (now - entry.fetchedAt()) > ttl;
     }
     return (now - entry.fetchedAt()) > POSITIVE_CACHE_TTL_MS;
   }
@@ -362,6 +363,7 @@ public class GenreResolver {
                           + ": "
                           + e.getMessage());
             }
+            throw new java.util.concurrent.CompletionException(e);
           }
           return Collections.emptyList();
         },

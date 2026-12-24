@@ -192,4 +192,11 @@ class MusicNetworkManagerTest {
     verify(recommendations).onPlayerQuit(playerId);
     verify(playlistsMenu).onPlayerQuit(playerId);
   }
+
+  @Test
+  void seekChunkEstimateClampsAndAvoidsLongMultiplicationOverflow() {
+    assertEquals(1000, MusicStreamer.requiredChunks(Long.MAX_VALUE, 180000, 4096000, 4096, 1000));
+    assertEquals(548, MusicStreamer.requiredChunks(90000, 180000, 4096000, 4096, 1000));
+    assertEquals(48, MusicStreamer.requiredChunks(0, 180000, 4096000, 4096, 1000));
+  }
 }

@@ -175,8 +175,8 @@ public final class NowPlayingMenu extends BaseMenu {
   protected void handleClick(
       Player player, Inventory top, MenuHolder holder, int slot, InventoryClickEvent event) {
     switch (slot) {
-      case 10 -> skip(player, top, false, ChatColor.YELLOW + "⏮ Previous track.");
-      case 16 -> skip(player, top, true, ChatColor.YELLOW + "⏭ Skipping to next track.");
+      case 10 -> skip(player, top, false);
+      case 16 -> skip(player, top, true);
       case 11 -> {
         if (!CommandUtils.requirePerm(player, "vibesindev.use")) return;
         Track cur = GuiUtils.resolvePlaybackContext(plugin, player).track();
@@ -211,19 +211,15 @@ public final class NowPlayingMenu extends BaseMenu {
             player.sendMessage(ChatColor.RED + "Only the party owner can control party playback.");
           } else if (party.isPaused()) {
             plugin.playback().partyResume(player);
-            player.sendMessage(ChatColor.GREEN + "▶ Resumed party music.");
           } else {
             plugin.playback().partyPause(player);
-            player.sendMessage(ChatColor.YELLOW + "⏸ Paused party music.");
           }
         } else if (!plugin.network().isPlaying(player)) {
           player.sendMessage(ChatColor.GRAY + "No music is playing.");
         } else if (plugin.network().isPaused(player)) {
           plugin.playback().resume(player);
-          player.sendMessage(ChatColor.GREEN + "▶ Resumed.");
         } else {
           plugin.playback().pause(player);
-          player.sendMessage(ChatColor.YELLOW + "⏸ Paused.");
         }
         refresh(top, player);
       }
@@ -246,7 +242,7 @@ public final class NowPlayingMenu extends BaseMenu {
     }
   }
 
-  private void skip(Player player, Inventory top, boolean forward, String message) {
+  private void skip(Player player, Inventory top, boolean forward) {
     if (!CommandUtils.requirePerm(player, "vibesindev.skip")) return;
     MusicParty party = plugin.parties().getPartyByPlayer(player.getUniqueId());
     if (party != null) {
@@ -260,7 +256,6 @@ public final class NowPlayingMenu extends BaseMenu {
       if (forward) plugin.playback().next(player);
       else plugin.playback().previous(player);
     }
-    player.sendMessage(message);
     refresh(top, player);
   }
 

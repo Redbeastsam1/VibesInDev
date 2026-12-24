@@ -326,6 +326,7 @@ public final class MusicNetwork {
       MusicStreamBuffer.StreamSession session = MusicStreamBuffer.current();
       UUID activeStreamId = MusicAudioPlayer.getCurrentStreamId();
       if (session != null
+          && sessionId.equals(activeStreamId)
           && session.streamId().equals(activeStreamId)
           && shouldResync(activeStreamId, positionMs)) {
         Minecraft.getInstance()

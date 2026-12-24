@@ -26,6 +26,7 @@ public final class TrackPreparationCoordinator {
   private final VibesInDevPlugin plugin;
   private final ConcurrentHashMap<String, CompletableFuture<Path>> activePreparations =
       new ConcurrentHashMap<>();
+  private final Set<String> measuringFeatures = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<String, Set<UUID>> preloadOwners = new ConcurrentHashMap<>();
 
   public TrackPreparationCoordinator(VibesInDevPlugin plugin) {
@@ -60,7 +61,9 @@ public final class TrackPreparationCoordinator {
       } else {
         plugin.getLogger().info("[VibesInDev] Cache HIT for track: " + track.id());
         plugin.metrics().incrementCacheHits();
-        return CompletableFuture.completedFuture(plugin.cache().audio(track.id()));
+        Path cachedPath = plugin.cache().audio(track.id());
+        scheduleFeatureMeasurement(track.id(), cachedPath);
+        return CompletableFuture.completedFuture(cachedPath);
       }
     }
 
@@ -172,7 +175,8 @@ public final class TrackPreparationCoordinator {
                             && s.getTrack() != null
                             && trackId.equals(s.getTrack().id())
                             && (s.getState() == PlaybackState.PREPARING
-                                || s.getState() == PlaybackState.PLAYING));
+                                || s.getState() == PlaybackState.PLAYING
+                                || s.getState() == PlaybackState.PAUSED));
 
     if (!hasPreloadOwner && !isProtected && !neededBySession) {
       CompletableFuture<Path> prep = activePreparations.get(trackId);
@@ -276,7 +280,7 @@ public final class TrackPreparationCoordinator {
                           throw new RuntimeException("Could not write track metadata", e);
                         }
 
-                        scheduleEnergyMeasurementIfNeeded(track.id(), path);
+                        scheduleFeatureMeasurement(track.id(), path);
                         return path;
                       });
             });
@@ -296,30 +300,27 @@ public final class TrackPreparationCoordinator {
     return pipeline;
   }
 
-  private void scheduleEnergyMeasurementIfNeeded(String trackId, Path path) {
-    if (trackId == null || path == null) {
-      return;
-    }
-    try {
-      var cache = plugin.cache();
-      var ffmpeg = plugin.ffmpeg();
-      if (cache == null || ffmpeg == null || cache.getTrackFeatures(trackId) != null) {
-        return;
-      }
-      CompletableFuture<Double> energyFuture = ffmpeg.measureEnergy(path);
-      if (energyFuture == null) {
-        return;
-      }
-      energyFuture.whenComplete(
-          (energy, error) -> {
-            if (error == null && energy != null) {
-              try {
-                cache.saveTrackFeatures(trackId, null, null, null, energy);
-              } catch (Exception ignored) {
-              }
-            }
+  private void scheduleFeatureMeasurement(String trackId, Path path) {
+    if (trackId == null || path == null || !measuringFeatures.add(trackId)) return;
+    // Even the cache read is off the playback path. Concurrent requests share the same analysis.
+    CompletableFuture.supplyAsync(() -> plugin.cache().getTrackFeatures(trackId))
+        .thenCompose(existing -> {
+          // A full measurement may have no reliable pulse. Don't repeat it on every play.
+          if (existing != null && existing.energy() != null && existing.loudness() != null
+              && existing.dynamicRange() != null && existing.activity() != null) {
+            return CompletableFuture.completedFuture(null);
+          }
+          return plugin.ffmpeg().measureFeatures(path).thenAccept(features -> {
+            if (features == null) return;
+            // Nulls preserve previously populated fields in the SQLite upsert.
+            plugin.cache().saveTrackFeatures(trackId,
+                existing == null || existing.loudness() == null ? features.loudness() : null,
+                existing == null || existing.dynamicRange() == null ? features.dynamicRange() : null,
+                existing == null || existing.bpm() == null ? features.bpm() : null,
+                existing == null || existing.energy() == null ? features.energy() : null,
+                existing == null || existing.activity() == null ? features.activity() : null);
           });
-    } catch (Exception ignored) {
-    }
+        })
+        .whenComplete((ignored, error) -> measuringFeatures.remove(trackId));
   }
 }

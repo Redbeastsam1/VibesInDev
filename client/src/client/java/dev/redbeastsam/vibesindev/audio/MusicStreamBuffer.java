@@ -12,6 +12,8 @@ public final class MusicStreamBuffer {
   private static final long READ_WAIT_MILLIS = 250L;
   private static final long MAX_UNDERRUN_WAIT_MILLIS = 15000L;
   private static final long MAX_STREAM_BYTES = 128L * 1024L * 1024L;
+  // The server sends at least 4096 bytes per full chunk. Bound allocation overhead as well.
+  private static final int MAX_CHUNKS = (int) (MAX_STREAM_BYTES / 4096);
   private static volatile StreamSession current;
 
   private MusicStreamBuffer() {}
@@ -58,7 +60,7 @@ public final class MusicStreamBuffer {
         return false;
       }
 
-      if (session.receivedBytes + length > MAX_STREAM_BYTES) {
+      if (session.nextSequence >= MAX_CHUNKS || session.receivedBytes + length > MAX_STREAM_BYTES) {
         VibesInDev.LOGGER.error(
             "Audio stream exceeded maximum buffer limit ("
                 + MAX_STREAM_BYTES

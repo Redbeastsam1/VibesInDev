@@ -5,6 +5,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
+import dev.redbeastsam.vibesindev.recommendation.PlayerTasteProfile;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -35,6 +36,7 @@ class RecommendationDaoBatchTest {
               + "dynamic_range REAL, "
               + "bpm REAL, "
               + "energy REAL, "
+              + "activity REAL, "
               + "computed_at INTEGER)");
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS rec_impressions ("
@@ -306,6 +308,30 @@ class RecommendationDaoBatchTest {
         assertEquals(1.0, samples.get(0).completion(), 1e-9);
         assertEquals("COMPLETED", samples.get(0).outcome());
       }
+    }
+  }
+
+  @Test
+  void weightedAndLegacyArtistLinksSurviveTheSameProfileRoundTrip(@TempDir Path dir)
+      throws Exception {
+    try (var pool = new SqliteConnectionPool(sqliteUrl(dir, "artist.db"))) {
+      try (var conn = pool.getConnection(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE player_taste_profiles (player_uuid TEXT PRIMARY KEY,"
+            + " affinities_json TEXT, genres_json TEXT, dislikes_json TEXT, lineage_json TEXT,"
+            + " last_sync INTEGER, genre_mass_json TEXT, affinity_ts_json TEXT, explore_ratio REAL)");
+      }
+      var dao = new RecommendationDao(pool, Logger.getAnonymousLogger());
+      var id = UUID.randomUUID();
+      var profile = new PlayerTasteProfile(id);
+      profile.registerLineage("Original", "Weak", 0.12);
+      profile.registerLineage("Original", "Strong");
+      dao.saveTasteProfile(id, "{}", "{}", "{}", profile.exportLineageJson(), 0, "{}", "{}", 0.2);
+      var after = new PlayerTasteProfile(id);
+      after.restoreFromSnapshot(dao.loadTasteProfile(id));
+      assertEquals(0.12, after.getConnectedArtistsWithStrengths("weak").get("original"));
+      assertEquals(0.12, after.getConnectedArtistsWithStrengths("original").get("weak"));
+      assertEquals(1.0, after.getConnectedArtistsWithStrengths("strong").get("original"));
+      assertEquals(1.0, after.getConnectedArtistsWithStrengths("original").get("strong"));
     }
   }
 }

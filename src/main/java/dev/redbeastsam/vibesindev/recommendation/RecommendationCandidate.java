@@ -12,8 +12,19 @@ import dev.redbeastsam.vibesindev.model.Track;
  * @param cachedLocally whether the audio file is already present in TrackCache
  */
 public record RecommendationCandidate(
-    Track track, double score, Source source, String reason, boolean cachedLocally)
+    Track track, double score, Source source, String reason, boolean cachedLocally,
+    String radioSeedId, int radioPosition)
     implements Comparable<RecommendationCandidate> {
+  public RecommendationCandidate(Track track, double score, Source source, String reason,
+      boolean cachedLocally) {
+    this(track, score, source, reason, cachedLocally, null, -1);
+  }
+
+  public boolean fromSeed(Track seed) {
+    return source == Source.YOUTUBE_RADIO && seed != null && seed.id() != null
+        && seed.id().equals(radioSeedId);
+  }
+
   public enum Source {
     /** Stream A: Seed artist top catalog tracks from Spotify. */
     SPOTIFY_ARTIST_TOP,

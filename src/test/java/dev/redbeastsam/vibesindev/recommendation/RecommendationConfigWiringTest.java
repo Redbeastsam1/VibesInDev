@@ -575,4 +575,40 @@ public class RecommendationConfigWiringTest {
         engine.scoreAndRankCandidatesV2(candidates, seed, profile, new Random(1));
     assertEquals("cand_novel", blendedPicks.get(0).track().id());
   }
+
+  @Test
+  void measuredShortlistWidensWithoutOverridingTheConfiguredLimit() {
+    config.set("recommendations.softmax-temperature", 0.08);
+    config.set("recommendations.telemetry.enabled", true);
+    config.set("recommendations.adaptive-variety", true);
+    engine = new RecommendationEngine(plugin);
+    var seed = makeTrack("seed", "Start", "First");
+    var pool = new ArrayList<RecommendationCandidate>();
+    var features = new java.util.HashMap<String, TrackCache.TrackFeatures>();
+    var measured = new TrackCache.TrackFeatures(null, null, null, 0.5, 0);
+    features.put(seed.id(), measured);
+    for (int i = 0; i < 18; i++) {
+      Track track = makeTrack("song" + i, "Track " + i, "Artist " + i);
+      pool.add(new RecommendationCandidate(track, 0, RecommendationCandidate.Source.DISCOVERY, "", true));
+      features.put(track.id(), measured);
+    }
+    when(cache.getTrackFeaturesBatch(anyCollection())).thenReturn(features);
+    List<Long> supported = new ArrayList<>();
+    doAnswer(invocation -> {
+      List<TrackCache.CandidateTelemetry> rows = invocation.getArgument(18);
+      supported.add(rows.stream().filter(row -> row.selectionProbability() > 0).count());
+      return null;
+    }).when(cache).logRecImpression(anyString(), anyLong(), any(), any(), any(), anyString(),
+        anyString(), anyString(), anyString(), anyDouble(), anyString(), anyInt(), anyInt(),
+        anyInt(), anyString(), anyString(), anyLong(), anyString(), anyList());
+
+    var profile = new PlayerTasteProfile(UUID.randomUUID());
+    engine.scoreAndRankCandidatesV2(pool, seed, profile, new Random(1));
+    features.remove("song1");
+    engine.scoreAndRankCandidatesV2(pool, seed, profile, new Random(1));
+    features.put("song1", measured);
+    config.set("recommendations.softmax-top-k", 8);
+    engine.scoreAndRankCandidatesV2(pool, seed, profile, new Random(1));
+    assertEquals(List.of(15L, 12L, 8L), supported);
+  }
 }

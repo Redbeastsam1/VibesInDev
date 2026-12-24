@@ -63,18 +63,18 @@ public final class LearnedRanker implements CandidateRanker {
           new FeatureMapping("novelty", "novelty"));
 
   private final Map<String, Double> weights = new HashMap<>();
-  private double intercept = 0.0;
-  private String version = "unknown";
-  private boolean loaded = false;
-  private boolean shadowMode = true;
-  private double blendAlpha = 0.50;
+  private volatile double intercept = 0.0;
+  private volatile String version = "unknown";
+  private volatile boolean loaded = false;
+  private volatile boolean shadowMode = true;
+  private volatile double blendAlpha = 0.50;
   private boolean warnedFailure = false;
 
   public LearnedRanker() {}
 
   public LearnedRanker(boolean shadowMode, double blendAlpha) {
     this.shadowMode = shadowMode;
-    this.blendAlpha = Math.max(0.0, Math.min(1.0, blendAlpha));
+    this.blendAlpha = Double.isFinite(blendAlpha) ? Math.clamp(blendAlpha, 0.0, 1.0) : 0.5;
   }
 
   private boolean failLoad(String warningMessage) {
@@ -119,21 +119,23 @@ public final class LearnedRanker implements CandidateRanker {
 
   private boolean parseJsonObject(JsonObject json) {
     if (json == null) return false;
-    this.weights.clear();
-    if (json.has("version")) {
-      this.version = json.get("version").getAsString();
+    if (!json.has("weights") || !json.get("weights").isJsonObject()) return failLoad("Missing model weights");
+    String nextVersion = json.has("version") ? json.get("version").getAsString() : "unknown";
+    double bias = json.has("intercept") ? json.get("intercept").getAsDouble() : 0.0;
+    if (!Double.isFinite(bias)) return failLoad("Invalid model intercept");
+    Map<String, Double> parsed = new HashMap<>();
+    for (var entry : json.getAsJsonObject("weights").entrySet()) {
+      double weight = entry.getValue().getAsDouble();
+      if (!Double.isFinite(weight)) return failLoad("Invalid model weight");
+      parsed.put(entry.getKey(), weight);
     }
-    if (json.has("intercept")) {
-      this.intercept = json.get("intercept").getAsDouble();
-    }
-    if (json.has("weights") && json.get("weights").isJsonObject()) {
-      JsonObject wObj = json.getAsJsonObject("weights");
-      for (String key : wObj.keySet()) {
-        this.weights.put(key, wObj.get(key).getAsDouble());
-      }
-    }
-    this.loaded = !this.weights.isEmpty();
-    return this.loaded;
+    if (parsed.isEmpty()) return failLoad("Empty model weights");
+    weights.clear();
+    weights.putAll(parsed);
+    version = nextVersion;
+    intercept = bias;
+    loaded = true;
+    return true;
   }
 
   public boolean isLoaded() {
@@ -149,7 +151,7 @@ public final class LearnedRanker implements CandidateRanker {
   }
 
   public void setBlendAlpha(double blendAlpha) {
-    this.blendAlpha = Math.max(0.0, Math.min(1.0, blendAlpha));
+    this.blendAlpha = Double.isFinite(blendAlpha) ? Math.clamp(blendAlpha, 0.0, 1.0) : 0.5;
   }
 
   public String getVersion() {
@@ -174,11 +176,11 @@ public final class LearnedRanker implements CandidateRanker {
     double z = this.intercept;
     for (Map.Entry<String, Double> entry : weights.entrySet()) {
       Double val = features.get(entry.getKey());
-      double featVal = (val != null) ? val : 0.50; // Neutral midpoint for missing features
+      double featVal = val != null && Double.isFinite(val) ? val : 0.50; // Neutral midpoint for missing features
       z += entry.getValue() * featVal;
     }
 
-    return sigmoid(z);
+    return Double.isFinite(z) ? sigmoid(z) : 0.50;
   }
 
   private static double sigmoid(double z) {
@@ -317,9 +319,10 @@ public final class LearnedRanker implements CandidateRanker {
     if ("COMPLETED".equalsIgnoreCase(outcome)) {
       return 1.0;
     }
-    if ("SKIPPED_EARLY".equalsIgnoreCase(outcome) || "SKIPPED_LATE".equalsIgnoreCase(outcome)) {
-      return 0.0;
-    }
+    if ("SKIPPED_EARLY".equalsIgnoreCase(outcome)) return 0.0;
+    if ("SKIPPED_LATE".equalsIgnoreCase(outcome)) return completion < 0.50 ? 0.0 : null;
+    // Only legacy samples without an explicit outcome can use the duration fallback.
+    if (outcome != null && !outcome.isBlank()) return null;
     if (Double.isFinite(completion)) {
       if (completion >= 0.80) {
         return 1.0;

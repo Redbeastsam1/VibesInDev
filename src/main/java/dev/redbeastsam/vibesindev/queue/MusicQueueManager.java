@@ -2,6 +2,7 @@ package dev.redbeastsam.vibesindev.queue;
 
 import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.model.Track;
+import dev.redbeastsam.vibesindev.recommendation.RecommendationManager.Outcome;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -159,7 +160,7 @@ public final class MusicQueueManager {
 
   private int getHistoryLimit() {
     var config = plugin.getConfig();
-    return config != null ? config.getInt("playback.history-limit", 50) : 50;
+    return config != null ? Math.max(0, config.getInt("playback.history-limit", 50)) : 50;
   }
 
   public RepeatMode getRepeatMode(UUID player) {
@@ -222,6 +223,10 @@ public final class MusicQueueManager {
   }
 
   public void addHistory(UUID player, Track track) {
+    addHistory(player, track, Outcome.MANUAL_STOP);
+  }
+
+  public void addHistory(UUID player, Track track, Outcome outcome) {
     if (player == null || track == null) {
       return;
     }
@@ -245,7 +250,7 @@ public final class MusicQueueManager {
         () -> {
           var cache = plugin.cache();
           if (cache != null) {
-            cache.persistHistory(playerCopy, trackCopy);
+            cache.persistHistory(playerCopy, trackCopy, outcome);
           }
         });
   }

@@ -4,6 +4,7 @@ import dev.redbeastsam.vibesindev.VibesInDevPlugin;
 import dev.redbeastsam.vibesindev.gui.GuiUtils;
 import dev.redbeastsam.vibesindev.model.Track;
 import dev.redbeastsam.vibesindev.party.MusicParty;
+import dev.redbeastsam.vibesindev.playback.PlaybackMessaging;
 import dev.redbeastsam.vibesindev.queue.RepeatMode;
 import dev.redbeastsam.vibesindev.recommendation.RankedPick;
 import java.util.Arrays;
@@ -91,20 +92,8 @@ final class PlaybackCommandHandler {
   void volume(Player player, String[] args) {
     if (args.length < 2) {
       float current = plugin.network().getVolume(player);
-      player.sendMessage(
-          ChatColor.GOLD
-              + "[VibesInDev] "
-              + ChatColor.YELLOW
-              + "Current volume: "
-              + ChatColor.AQUA
-              + Math.round(current * 100)
-              + "%"
-              + ChatColor.GRAY
-              + " (Use "
-              + ChatColor.WHITE
-              + "/music volume <0-100>"
-              + ChatColor.GRAY
-              + " to change)");
+      player.sendMessage(ChatColor.AQUA + "Volume " + Math.round(current * 100)
+          + "%" + ChatColor.GRAY + " · /music volume <0-100>");
       return;
     }
 
@@ -115,16 +104,7 @@ final class PlaybackCommandHandler {
         return;
       }
       plugin.network().setVolume(player, percent / 100.0F);
-      player.sendMessage(
-          ChatColor.GOLD
-              + "[VibesInDev] "
-              + ChatColor.GREEN
-              + "Volume set to "
-              + ChatColor.AQUA
-              + percent
-              + "%"
-              + ChatColor.GRAY
-              + " (saved persistently)");
+      plugin.playback().sendActionBarStatus(player, ChatColor.AQUA + "Volume " + percent + "%");
     } catch (NumberFormatException e) {
       player.sendMessage(ChatColor.RED + "Invalid volume percentage: " + args[1]);
     }
@@ -147,7 +127,7 @@ final class PlaybackCommandHandler {
         player.sendMessage(ChatColor.YELLOW + "No party music is currently playing.");
         return;
       }
-      sendNowPlaying(player, ChatColor.LIGHT_PURPLE + "♫ Party Now Playing", track);
+      player.sendMessage(PlaybackMessaging.formatNowPlayingSummary(track, true));
       return;
     }
 
@@ -156,14 +136,7 @@ final class PlaybackCommandHandler {
       player.sendMessage(ChatColor.YELLOW + "Nothing is currently playing.");
       return;
     }
-    sendNowPlaying(player, ChatColor.AQUA + "♫ Now Playing", track);
-  }
-
-  private void sendNowPlaying(Player player, String header, Track track) {
-    player.sendMessage(header);
-    player.sendMessage(ChatColor.WHITE + track.title());
-    player.sendMessage(ChatColor.GRAY + "Artist: " + ChatColor.WHITE + track.artist());
-    player.sendMessage(ChatColor.GRAY + "Duration: " + ChatColor.WHITE + track.durationText());
+    player.sendMessage(PlaybackMessaging.formatNowPlayingSummary(track, false));
   }
 
   void shuffle(Player player) {
@@ -265,7 +238,6 @@ final class PlaybackCommandHandler {
       return;
     }
     plugin.playback().pause(player);
-    player.sendMessage(ChatColor.YELLOW + ". Music paused.");
   }
 
   void resume(Player player) {
@@ -283,7 +255,6 @@ final class PlaybackCommandHandler {
       return;
     }
     plugin.playback().resume(player);
-    player.sendMessage(ChatColor.GREEN + "▶ Music resumed.");
   }
 
   void stop(Player player) {
@@ -315,32 +286,13 @@ final class PlaybackCommandHandler {
       return;
     }
 
-    player.sendMessage(ChatColor.LIGHT_PURPLE + "✦ Autoplay Recommendation Explanation ✦");
-    player.sendMessage(
-        ChatColor.GRAY
-            + "Track: "
-            + ChatColor.WHITE
-            + pick.track().title()
-            + ChatColor.GRAY
-            + " by "
-            + ChatColor.WHITE
-            + pick.track().artist());
-    player.sendMessage(
-        ChatColor.GRAY
-            + "Mode: "
-            + ChatColor.AQUA
-            + pick.mode().name()
-            + ChatColor.GRAY
-            + " | Source: "
-            + ChatColor.GREEN
-            + pick.source().name());
-    player.sendMessage(
-        ChatColor.GRAY
-            + "Final Score: "
-            + ChatColor.YELLOW
-            + String.format(Locale.ROOT, "%.3f", pick.score()));
-    if (pick.reason() != null && !pick.reason().isBlank()) {
-      player.sendMessage(ChatColor.GRAY + "Reason: " + ChatColor.GOLD + pick.reason());
-    }
+    player.sendMessage(PlaybackMessaging.formatNowPlayingSummary(pick.track(), false));
+    String prefix = pick.mode().name() + " mode via " + pick.source().name();
+    String reason = pick.reason() == null ? "" : pick.reason();
+    if (reason.startsWith(prefix)) reason = reason.substring(prefix.length()).trim();
+    player.sendMessage(ChatColor.AQUA + pick.mode().name().toLowerCase(Locale.ROOT)
+        + ChatColor.GRAY + " · " + pick.source().name().toLowerCase(Locale.ROOT).replace('_', ' ')
+        + (reason.isBlank() ? "" : " " + reason)
+        + String.format(Locale.ROOT, " · score %.3f", pick.score()));
   }
 }

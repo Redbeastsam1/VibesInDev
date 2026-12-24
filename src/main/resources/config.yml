@@ -120,16 +120,32 @@ recommendations:
   # Scoring bonus for tracks already present in local disk cache (prevents latency spikes)
   cache-bonus: 0.02
 
-  # Gentle preference for songs with measured energy close to the current track.
-  # Set to 0 to disable. Missing audio analysis leaves the score unchanged.
+  # Smooth changes from the current song and up to two previous completions.
+  # Each weight ranges from 0 (disabled) to 0.15.
   energy-transition-weight: 0.08
+  # After three previous tracks, gently steer back toward the manual pick (0 to 0.15).
+  # Set this or energy-transition-weight to 0 to disable station energy matching.
+  station-energy-weight: 0.12
+  # Estimate fit and the risk of a large jump from artist, genre, radio and session evidence.
+  # Applies to missing measurements only. Estimates never enter the audio cache.
+  estimate-unmeasured-energy: true
+  tempo-transition-weight: 0.10
+  # Rhythmic activity, brightness and explicit mood tags.
+  mood-transition-weight: 0.06
+  # Spread close picks across artists and reduce cache and provider-order bias.
+  adaptive-variety: true
+
+  # Small cold-start preference for earlier suggestions from the current song's radio.
+  cold-start-radio-weight: 0.12
 
   # Maximal Marginal Relevance (MMR) and Softmax candidate sampling
-  # mmr-lambda: 1.0 = pure relevance, 0.0 = maximal diversity against last 5 plays
+  # mmr-lambda: 1.0 = pure relevance, 0.0 = maximal diversity against recent plays
   mmr-lambda: 0.70
   # Temperature for Boltzmann softmax distribution (0.0 = greedy argmax, >0 = stochastic)
   softmax-temperature: 0.08
-  softmax-top-k: 8
+  # The default shortlist holds 12 songs, or 15 when adaptive variety has full
+  # energy coverage. Uncomment to set a fixed limit from 1 to 15.
+  # softmax-top-k: 12
 
   # Candidate sourcing timeouts (ms)
   stream-timeout-ms: 3000
@@ -159,6 +175,8 @@ recommendations:
   # Candidate pool limits
   genre-sample-temperature: 1.0
   candidate-pool:
+    # Number of radio results to consider per lookup (1 to 40, excluding the seed).
+    radio-limit: 20
     per-genre-limit: 12
     familiar-cap: 15
     max-total: 120

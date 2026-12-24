@@ -110,4 +110,12 @@ public class LearnedRankerTest {
     double expected = (0.60 * learned) + (0.40 * heuristic);
     assertEquals(expected, ranker.blend(heuristic, learned), 1e-6);
   }
+
+  @Test
+  void rejectsNonFiniteModelValues() {
+    var model = new LearnedRanker();
+    assertFalse(model.loadFromJson("{\"weights\":{\"quality\":\"NaN\"}}"));
+    assertFalse(model.isLoaded());
+    assertTrue(Double.isFinite(model.computeLearnedScore(java.util.Map.of("quality", 0.9))));
+  }
 }

@@ -234,10 +234,8 @@ public final class MusicMenu extends BaseMenu {
           player.sendMessage(ChatColor.YELLOW + "No music is currently playing.");
         } else if (plugin.network().isPaused(player)) {
           plugin.playback().resume(player);
-          player.sendMessage(ChatColor.GREEN + "Music resumed.");
         } else {
           plugin.playback().pause(player);
-          player.sendMessage(ChatColor.YELLOW + "Music paused.");
         }
         refresh(top, player);
       }
@@ -262,7 +260,6 @@ public final class MusicMenu extends BaseMenu {
             return;
           }
           plugin.playback().stop(player);
-          player.sendMessage(ChatColor.RED + "Music stopped.");
         }
         refresh(top, player);
       }
@@ -294,8 +291,7 @@ public final class MusicMenu extends BaseMenu {
   private void adjustVolume(Player player, Inventory top, float delta) {
     if (!CommandUtils.requirePerm(player, "vibesindev.use")) return;
     float v = plugin.network().changeVolume(player, delta);
-    player.sendMessage(
-        ChatColor.YELLOW + "Volume: " + ChatColor.WHITE + Math.round(v * 100) + "%");
+    plugin.playback().sendActionBarStatus(player, ChatColor.AQUA + "Volume " + Math.round(v * 100) + "%");
     refresh(top, player);
   }
 

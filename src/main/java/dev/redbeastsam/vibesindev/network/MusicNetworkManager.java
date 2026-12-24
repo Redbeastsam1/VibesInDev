@@ -611,62 +611,13 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
                       + " because member "
                       + player.getName()
                       + " rejoined.");
-          player.sendMessage(
-              org.bukkit.ChatColor.GOLD
-                  + "[VibesInDev] "
-                  + org.bukkit.ChatColor.GREEN
-                  + "Party music automatically resumed from where you left off!");
         }
 
         if (sendQueryReply) {
           sendReconnectStatus(player, status, positionMs, currentTrack, party);
         }
 
-        player.sendMessage(
-            org.bukkit.ChatColor.GOLD
-                + "[VibesInDev] "
-                + org.bukkit.ChatColor.GREEN
-                + "Reconnected to party! Resuming: "
-                + org.bukkit.ChatColor.AQUA
-                + currentTrack.title()
-                + org.bukkit.ChatColor.GRAY
-                + " by "
-                + org.bukkit.ChatColor.AQUA
-                + currentTrack.artist()
-                + org.bukkit.ChatColor.GRAY
-                + " ["
-                + formatMs(positionMs)
-                + "]");
-
-        try {
-          player
-              .spigot()
-              .sendMessage(
-                  net.md_5.bungee.api.ChatMessageType.ACTION_BAR,
-                  net.md_5.bungee.api.chat.TextComponent.fromLegacy(
-                      org.bukkit.ChatColor.GOLD
-                          + "🎵 Reconnected • Resumed: "
-                          + org.bukkit.ChatColor.AQUA
-                          + currentTrack.title()
-                          + org.bukkit.ChatColor.GRAY
-                          + " ["
-                          + formatMs(positionMs)
-                          + "]"));
-        } catch (Throwable ignored) {
-        }
-
-        for (UUID memberId : party.getMembers()) {
-          if (!memberId.equals(playerId)) {
-            Player other = plugin.getServer().getPlayer(memberId);
-            if (other != null && other.isOnline()) {
-              other.sendMessage(
-                  org.bukkit.ChatColor.YELLOW
-                      + player.getName()
-                      + " reconnected to the party and resumed music.");
-            }
-          }
-        }
-
+        // The party manager announces reconnects. Playback shows the track after sync succeeds.
         playback.syncNewPartyMember(player, party);
         return;
       }
@@ -712,11 +663,6 @@ public final class MusicNetworkManager implements PluginMessageListener, Listene
           .warning(
               "Failed to send OP_RECONNECT_STATUS to " + player.getName() + ": " + e.getMessage());
     }
-  }
-
-  private static String formatMs(long ms) {
-    long sec = ms / 1000;
-    return String.format("%02d:%02d", sec / 60, sec % 60);
   }
 
   @EventHandler

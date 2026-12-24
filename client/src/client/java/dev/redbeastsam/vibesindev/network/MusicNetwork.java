@@ -349,11 +349,7 @@ public final class MusicNetwork {
   private static boolean shouldResync(UUID activeStreamId, long positionMs) {
     return activeStreamId != null
         && activeStreamId.equals(MusicAudioPlayer.getCurrentStreamId())
-        && MusicAudioPlayer.isPlaying()
-        && !MusicAudioPlayer.isPaused()
-        && !MusicAudioPlayer.isRecovering()
-        && MusicAudioPlayer.getLastBytesPerSecond() > 0
-        && Math.abs(MusicAudioPlayer.getPositionMs() - positionMs) > 2000L;
+        && MusicAudioPlayer.shouldResync(positionMs);
   }
 
   /**

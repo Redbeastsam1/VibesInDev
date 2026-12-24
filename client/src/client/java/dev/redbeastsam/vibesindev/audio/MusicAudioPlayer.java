@@ -29,12 +29,6 @@ public final class MusicAudioPlayer {
 
   private static final long INITIAL_BUFFER_BYTES = 256L * 1024L;
 
-  /**
-   * Rewind amount when recovering from an unexpected sound stop (e.g. dimension switch). Set to
-   * 250ms (0.25s) to compensate for OpenAL's in-flight buffer queue without repeating audible music
-   * phrases or losing your place in the track.
-   */
-  private static final long RECOVERY_REWIND_MILLIS = 250L;
   private static final long RECOVERY_TIMEOUT_MILLIS = 12000L;
   private static final int MAX_RECOVERY_ATTEMPTS = 5;
 
@@ -57,7 +51,6 @@ public final class MusicAudioPlayer {
   private static volatile boolean paused;
   private static volatile boolean recovering;
   private static final AtomicLong PLAYBACK_GENERATION = new AtomicLong(0);
-  private static volatile long playedPcmBytes;
   private static volatile long recoveryTargetBytes;
   private static volatile long lastBytesPerSecond;
   private static volatile long recoveryStartedAtMillis;
@@ -90,13 +83,26 @@ public final class MusicAudioPlayer {
     return currentStreamId;
   }
 
-  /**
-   * Returns the current playback position in milliseconds, derived from decoded PCM bytes and the
-   * PCM byte-rate. Used by the HUD overlay.
-   */
+  private static PlaybackClock currentClock() {
+    StreamingSoundInstance sound = currentSound;
+    PositionTrackingAudioStream stream = sound == null ? null : sound.trackingStream;
+    return stream == null ? null : stream.clock;
+  }
+
+  private static long positionBytes() {
+    PlaybackClock clock = currentClock();
+    return clock == null ? recoveryTargetBytes : clock.positionBytes(System.nanoTime());
+  }
+
   public static long getPositionMs() {
     long bps = measuredBytesPerSecond();
-    return (bps > 0) ? (playedPcmBytes * 1000L / bps) : 0;
+    return bps > 0 ? positionBytes() * 1000L / bps : 0;
+  }
+
+  public static boolean shouldResync(long serverMs) {
+    PlaybackClock clock = currentClock();
+    return playing && !paused && !recovering && clock != null
+        && clock.shouldResync(serverMs, System.nanoTime());
   }
 
   private static long measuredBytesPerSecond() {
@@ -118,7 +124,6 @@ public final class MusicAudioPlayer {
   private static void resetCounters() {
     recovering = false;
     paused = false;
-    playedPcmBytes = 0;
     recoveryTargetBytes = 0;
     lastBytesPerSecond = 0;
     recoveryAttempts = 0;
@@ -207,7 +212,6 @@ public final class MusicAudioPlayer {
 
       if (savedPendingSeek > 0) {
         recoveryTargetBytes = savedPendingSeek * 176400L / 1000L;
-        playedPcmBytes = recoveryTargetBytes;
         pendingSeekPositionMs = savedPendingSeek;
       } else if (savedPendingSeek == 0) {
         pendingSeekPositionMs = 0L;
@@ -252,11 +256,7 @@ public final class MusicAudioPlayer {
       return;
     }
 
-    if (!recovering) {
-      recoveryTargetBytes = playedPcmBytes;
-    } else {
-      playedPcmBytes = recoveryTargetBytes;
-    }
+    recoveryTargetBytes = positionBytes();
     paused = true;
     recovering = false;
 
@@ -297,18 +297,6 @@ public final class MusicAudioPlayer {
 
     if (initialSeek >= 0) {
       recoveryTargetBytes = initialSeek * effectiveBytesPerSecond(176400L) / 1000L;
-      playedPcmBytes = recoveryTargetBytes;
-    } else {
-      /*
-       * Resume from the most recently paused or decoded PCM position.
-       * The decoder will rebuild from OGG byte 0 on the
-       * decoder executor and skip to this position.
-       */
-      recoveryTargetBytes =
-          Math.max(
-              0,
-              recoveryTargetBytes
-                  - Math.max(0, (lastBytesPerSecond * RECOVERY_REWIND_MILLIS) / 1000L));
     }
 
     launchSoundInstance(true, Math.max(0L, initialSeek), true, null);
@@ -387,7 +375,6 @@ public final class MusicAudioPlayer {
     recoveryTargetBytes = clampedMs * effectiveBytesPerSecond(176400L) / 1000L;
 
     if (paused) {
-      playedPcmBytes = recoveryTargetBytes;
       pendingSeekPositionMs = clampedMs;
       VibesInDev.LOGGER.info(
           "Updated paused seek position to "
@@ -515,10 +502,7 @@ public final class MusicAudioPlayer {
   }
 
   private static void startRecovery() {
-    long bytesPerSecond = effectiveBytesPerSecond(192000L);
-    long rewindBytes = Math.max(0, (bytesPerSecond * RECOVERY_REWIND_MILLIS) / 1000L);
-
-    recoveryTargetBytes = Math.max(0, playedPcmBytes - rewindBytes);
+    recoveryTargetBytes = positionBytes();
     recovering = true;
     recoveryAttempts++;
     recoveryStartedAtMillis = System.currentTimeMillis();
@@ -541,7 +525,7 @@ public final class MusicAudioPlayer {
   // ============================================================
 
   private static String formatPosition() {
-    return formatPosition(recovering ? recoveryTargetBytes : playedPcmBytes);
+    return formatPosition(positionBytes());
   }
 
   private static String formatPosition(long bytes) {
@@ -672,7 +656,6 @@ public final class MusicAudioPlayer {
 
               long startPos = 0;
               if (!resume) {
-                playedPcmBytes = 0;
                 VibesInDev.LOGGER.info("Audio format: " + format);
                 VibesInDev.LOGGER.info("PCM rate: " + bytesPerSecond + " bytes/sec");
               } else {
@@ -696,7 +679,6 @@ public final class MusicAudioPlayer {
                       "Sound instance superseded by newer seek or playback action.");
                 }
 
-                playedPcmBytes = target;
                 recoveryTargetBytes = target;
                 startPos = target;
 
@@ -766,12 +748,6 @@ public final class MusicAudioPlayer {
         }
 
         skipped += pcm.remaining();
-
-        /*
-         * Do not update playedPcmBytes while seeking.
-         * The replacement decoder starts counting only
-         * after it has reached the recovery position.
-         */
       }
     }
   }
@@ -784,7 +760,7 @@ public final class MusicAudioPlayer {
     private final StreamingSoundInstance owner;
     private final AudioStream delegate;
     private final MusicStreamBuffer.StreamInputStream input;
-    private long position;
+    private final PlaybackClock clock;
     private volatile boolean eofReached;
 
     private PositionTrackingAudioStream(
@@ -795,7 +771,7 @@ public final class MusicAudioPlayer {
       this.owner = owner;
       this.delegate = delegate;
       this.input = input;
-      this.position = initialPosition;
+      this.clock = new PlaybackClock(initialPosition, owner.bytesPerSecond);
     }
 
     @Override
@@ -820,12 +796,7 @@ public final class MusicAudioPlayer {
         return buffer;
       }
 
-      int amount = buffer.remaining();
-
-      position += amount;
-
-      playedPcmBytes = position;
-
+      clock.decoded(buffer.remaining(), System.nanoTime());
       return buffer;
     }
 
